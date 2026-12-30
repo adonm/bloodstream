@@ -290,11 +290,13 @@ pub fn DeviceProfile.dlna_4k() -> DeviceProfile {
 }
 
 pub fn DeviceProfile.airplay() -> DeviceProfile {
+    // Torrent HEVC MP4s almost always carry the 'hev1' FourCC (and Atmos/DTS audio) rather than
+    // Apple's required 'hvc1', causing Apple TV AVPlayer to refuse playback. Prefer H.264 MP4.
     DeviceProfile {
         max_resolution: .P2160,
-        allow_hevc: true,
+        allow_hevc: false,
         allow_av1: false,
-        allow_hdr: true,
+        allow_hdr: false,
         allow_mkv: false,
         prefer_mp4: true,
     }
