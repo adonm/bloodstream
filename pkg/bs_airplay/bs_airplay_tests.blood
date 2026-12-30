@@ -596,3 +596,25 @@ test "Loopback TCP socket pair exercises HAP-encrypted exchange_wire, /info, and
         assert reply.contains("Server: AirTunes/615.3\r\n")
     }
 }
+test "bs_airplay: pick_airplay_playable_item rejects MKV and accepts MP4/HLS or MP4 fallback" {
+    assert is_unsupported_airplay_media("https://cdn/movie.mkv", "video/x-matroska")
+    assert !is_unsupported_airplay_media("https://cdn/movie.mp4", "video/mp4")
+    assert !is_unsupported_airplay_media("https://manifest.googlevideo.com/index.m3u8", "application/x-mpegURL")
+
+    let mkv_only = bs_core.MediaItem {
+        url: "https://cdn/movie.mkv",
+        title: "Movie",
+        content_type: "video/x-matroska",
+    }
+    assert (try pick_airplay_playable_item(mkv_only)) is .Err(.Unsupported(_))
+
+    let mkv_with_mp4_fb = bs_core.MediaItem {
+        url: "https://cdn/movie.mkv",
+        fallback_url: .Some("https://cdn/movie.mp4"),
+        title: "Movie",
+        content_type: "video/x-matroska",
+    }
+    let chosen = pick_airplay_playable_item(mkv_with_mp4_fb)?
+    assert chosen.url == "https://cdn/movie.mp4"
+    assert chosen.content_type == "video/mp4"
+}

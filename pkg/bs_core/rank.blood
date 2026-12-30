@@ -84,6 +84,8 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
         let lower = ascii_lower(rel.name)
         if lower.contains("mp4") || lower.contains("m4v") || lower.contains("mov") {
             score += 1_500
+        } else if !profile.supports_container(.Mkv) && (lower.contains("yify") || lower.contains("yts")) {
+            score += 700
         } else if !profile.supports_container(.Mkv) && lower.contains("mkv") {
             score -= 1_200
         }

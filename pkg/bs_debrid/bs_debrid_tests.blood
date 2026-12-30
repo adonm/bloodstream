@@ -1070,3 +1070,35 @@ test "provider auth error mapping, queue_if_uncached on TorBox & AllDebrid, and 
     let decoded_acct = std.json.decode<AccountStatus>(std.json.encode(acct))?
     assert decoded_acct == acct
 }
+test "bs_debrid: is_compatible_video_file rejects raw MKV even when stream_link == link on AirPlay" {
+    let ap = bs_core.DeviceProfile.airplay()
+    let dlna = bs_core.DeviceProfile.dlna_4k()
+
+    let mkv_same = bs_core.TorrentFile {
+        index: 0,
+        path: "Show.S01E01.1080p.mkv",
+        size: 1_000_000,
+        link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+        stream_link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+    }
+    assert !is_compatible_video_file(mkv_same, ap)
+    assert is_compatible_video_file(mkv_same, dlna)
+
+    let mkv_mp4_transcode = bs_core.TorrentFile {
+        index: 0,
+        path: "Show.S01E01.1080p.mkv",
+        size: 1_000_000,
+        link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+        stream_link: "https://cdn.pm/Show.S01E01.1080p.mp4",
+    }
+    assert is_compatible_video_file(mkv_mp4_transcode, ap)
+
+    let native_mp4 = bs_core.TorrentFile {
+        index: 0,
+        path: "The.Matrix.1999.1080p.YIFY.mp4",
+        size: 1_800_000_000,
+        link: "https://cdn.pm/The.Matrix.1999.1080p.YIFY.mp4",
+        stream_link: "https://cdn.pm/The.Matrix.1999.1080p.YIFY.mp4",
+    }
+    assert is_compatible_video_file(native_mp4, ap)
+}

@@ -25,6 +25,7 @@ pub struct ProxyEntry {
     pub size_bytes: u64 = 0
     pub is_subtitle: bool = false
     pub convert_srt_to_vtt: bool = false
+    pub filter_hls_h264: bool = false
 }
 
 /// Parsed incoming proxy route.
@@ -125,6 +126,73 @@ pub fn ProxyRegistry.register_subtitle(
     }
     let base = strip_trailing_slash(base_lan_url)
     "$base/bloodstream/sub/$token/${bs_core.url_encode_component(base_name)}"
+}
+
+/// Filters a multi-variant HLS master playlist (such as YouTube's `VISIONOS` manifest)
+/// to strip VP9 (`vp09`/`vp9`) and AV1 (`av01`) video variants while keeping `#EXT-X-MEDIA`
+/// audio/subtitle groups and H.264/HEVC (`avc1`/`hvc1`) streams.
+///
+/// DLNA MediaRenderers (such as Sony Bravia TVs) can crash to `STOPPED` mid-playback when
+/// ABR steps up from initial H.264 to 4K VP9 variants inside HLS. If filtering would drop
+/// every `#EXT-X-STREAM-INF` variant, returns `raw` unchanged.
+pub fn filter_hls_master_h264(raw: str) -> str {
+    let lines = raw.split("\n")
+    let out: Vec<str> = []
+    let skip_next = false
+    let kept_variants: u64 = 0
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            let lower = bs_core.ascii_lower(line)
+            if lower.contains("vp09") || lower.contains("vp9") || lower.contains("av01") {
+                skip_next = true
+                continue
+            }
+            kept_variants += 1
+        }
+        out.push(line)
+    }
+    if kept_variants == 0 {
+        return raw.clone()
+    }
+    std.text.join(out, "\n")
+}
+
+/// Registers an upstream HLS master playlist so the proxy serves an H.264-compatible
+/// (non-VP9/AV1) master playlist at `base_lan_url` while keeping all media segments
+/// streaming directly from upstream CDN URLs.
+pub fn ProxyRegistry.register_hls_h264(
+    reg: ProxyRegistry,
+    upstream_url: str,
+    filename: str,
+    base_lan_url: str,
+) -> str {
+    let clean_name = if filename.is_empty() { "stream.m3u8" } else { bs_core.basename(filename) }
+    let token = reg.state.with { mut st =>
+        st.counter += 1
+        let tok = "m${st.counter}"
+        st.entries.insert(tok.clone(), ProxyEntry {
+            token: tok.clone(),
+            upstream_url: upstream_url.clone(),
+            filename: clean_name.clone(),
+            content_type: "application/x-mpegURL",
+            size_bytes: 0,
+            is_subtitle: false,
+            convert_srt_to_vtt: false,
+            filter_hls_h264: true,
+        })
+        tok
+    }
+    let base = strip_trailing_slash(base_lan_url)
+    "$base/bloodstream/media/$token/${bs_core.url_encode_component(clean_name)}"
 }
 
 pub fn ProxyRegistry.lookup(reg: ProxyRegistry, token: str) -> Option<ProxyEntry> {
@@ -316,6 +384,9 @@ pub fn handle_request(reg: ProxyRegistry, req: http.Request) -> http.Response ne
     if entry.is_subtitle {
         return serve_subtitle(entry, method)
     }
+    if entry.filter_hls_h264 {
+        return serve_filtered_hls(entry, method)
+    }
     serve_media(entry, method, req.header("Range"))
 }
 
@@ -341,6 +412,34 @@ priv fn serve_subtitle(entry: ProxyEntry, method: http.Method) -> http.Response 
     out.with_content_type(entry.content_type)
         .with_header("Access-Control-Allow-Origin", "*")
         .with_header("transferMode.dlna.org", "Background")
+}
+
+priv fn serve_filtered_hls(entry: ProxyEntry, method: http.Method) -> http.Response needs { http.Client } {
+    let creq = http.ClientRequest.get(entry.upstream_url)
+        .with_max_response_bytes(MAX_SUBTITLE_BYTES)
+    let creq = creq.with_header("User-Agent", "AppleCoreMedia/1.0.0.21O771") catch {
+        err => return http.Response.text(500u16, "invalid HLS request header: $err"),
+    }
+    let resp = http.execute_with_redirects(creq, http.RedirectConfig {}) catch {
+        err => return http.Response.text(502u16, "failed to fetch upstream HLS manifest: $err")
+    }
+    if !resp.is_ok() {
+        return http.Response.text(resp.status, "upstream HLS manifest error")
+    }
+    let raw_text = resp.text() catch {
+        err => return http.Response.text(502u16, "upstream HLS manifest not valid UTF-8: $err")
+    }
+    let body = filter_hls_master_h264(raw_text)
+    let out = if method == .Head {
+        http.Response.empty(200u16)
+            .with_header("Content-Length", "${body.len()}")
+    } else {
+        http.Response.text(200u16, body)
+    }
+    out.with_content_type("application/x-mpegURL")
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("transferMode.dlna.org", "Streaming")
+        .with_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
 }
 
 priv fn serve_media(entry: ProxyEntry, method: http.Method, range_hdr: Option<str>) -> http.Response needs { http.Client } {

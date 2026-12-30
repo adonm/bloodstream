@@ -192,6 +192,7 @@ pub enum Codec {
     H264,
     Hevc,
     Av1,
+    Vp9,
 }
 
 pub fn Codec.label(c: Codec) -> str {
@@ -199,6 +200,7 @@ pub fn Codec.label(c: Codec) -> str {
         .H264 => "h264",
         .Hevc => "hevc",
         .Av1 => "av1",
+        .Vp9 => "vp9",
     }
 }
 
@@ -323,6 +325,7 @@ pub fn DeviceProfile.youtube_lounge() -> DeviceProfile {
 pub fn DeviceProfile.supports_quality(p: DeviceProfile, q: Quality) -> bool {
     if q.codec == .Some(.Hevc) && !p.allow_hevc { return false }
     if q.codec == .Some(.Av1) && !p.allow_av1 { return false }
+    if q.codec == .Some(.Vp9) && !p.allow_mkv { return false }
     true
 }
 

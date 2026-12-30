@@ -1754,15 +1754,62 @@ priv fn AirPlaySession.play_via_queue(
 
 /// Starts playback of `item` over `/play` (classic) or Unified Media Control
 /// PlayQueue, automatically falling back from `/play` HTTP 404 to `PlayQueue` in `.Auto` mode.
+/// Returns `true` if `url` / `content_type` explicitly names a container that Apple TV
+/// `AVPlayer` cannot play over AirPlay (such as Matroska `.mkv`, `.avi`, `.wmv`, `.webm`).
+pub fn is_unsupported_airplay_media(url: str, content_type: str) -> bool {
+    let ct = bs_core.ascii_lower(bs_core.trim_ascii(content_type))
+    if ct.contains("matroska") || ct.contains("x-msvideo") || ct.contains("x-ms-wmv") || ct.contains("webm") {
+        return true
+    }
+    let clean = match (try url.find("?")) {
+        .Ok(idx) => url[0..idx].clone(),
+        .Err(_) => url.clone(),
+    }
+    match bs_core.file_type_of(clean) {
+        .Some(ft) => match ft.container {
+            .Some(.Mkv) | .Some(.Avi) | .Some(.Wmv) | .Some(.WebM) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn pick_airplay_playable_item(item: bs_core.MediaItem) -> bs_core.MediaItem fails { bs_core.StreamError } {
+    if !is_unsupported_airplay_media(item.url, item.content_type) {
+        return item.clone()
+    }
+    if item.fallback_url is .Some(fb) {
+        if !fb.is_empty() && !is_unsupported_airplay_media(fb, "") {
+            let clean = match (try fb.find("?")) {
+                .Ok(idx) => fb[0..idx].clone(),
+                .Err(_) => fb.clone(),
+            }
+            return bs_core.MediaItem {
+                url: fb.clone(),
+                fallback_url: .None,
+                title: item.title.clone(),
+                content_type: bs_core.mime_of_path(clean),
+                size_bytes: item.size_bytes,
+                duration_secs: item.duration_secs,
+                is_film: item.is_film,
+                start_position_secs: item.start_position_secs,
+                subtitles: item.subtitles.clone(),
+            }
+        }
+    }
+    fail .Unsupported("AirPlay cannot play Matroska/AVI streams directly ('${item.content_type}') — choose an MP4/HLS release or cast via DLNA/Chromecast")
+}
+
 pub fn AirPlaySession.play(
     mut s: AirPlaySession,
     item: bs_core.MediaItem,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let playable = pick_airplay_playable_item(item)?
     if s.active_mode == .PlayQueue {
-        return s.play_via_queue(item)?
+        return s.play_via_queue(playable)?
     }
 
-    let body = encode_play_v1_plist(item, s.session_id)?
+    let body = encode_play_v1_plist(playable, s.session_id)?
     let resp = s.send_http(
         "POST",
         "/play",
@@ -1774,7 +1821,7 @@ pub fn AirPlaySession.play(
     )?
     if resp.status_code == 404u16 && s.mode == .Auto {
         s.active_mode = .PlayQueue
-        return s.play_via_queue(item)?
+        return s.play_via_queue(playable)?
     }
     if resp.status_code != 200u16 {
         fail .Protocol("AirPlay /play rejected with HTTP ${resp.status_code}")

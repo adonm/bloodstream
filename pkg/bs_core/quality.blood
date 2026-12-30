@@ -45,6 +45,7 @@ pub fn parse_quality(name: str) -> Quality {
             "x265" | "h265" | "hevc" => codec = .Some(.Hevc),
             "x264" | "h264" | "avc" => codec = .Some(.H264),
             "av1" => codec = .Some(.Av1),
+            "vp9" | "vp09" => codec = .Some(.Vp9),
             "h" => {
                 if next == "265" {
                     codec = .Some(.Hevc)
@@ -101,6 +102,9 @@ pub fn file_type_of(path: str) -> Option<FileType> {
 
 /// Returns the MIME type for a path, defaulting to `"video/mp4"` if unknown.
 pub fn mime_of_path(path: str) -> str {
+    if extension(path) == "m3u8" {
+        return "application/x-mpegURL"
+    }
     match file_type_of(path) {
         .Some(ft) => ft.mime,
         .None => "video/mp4",

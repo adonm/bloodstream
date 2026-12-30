@@ -1,7 +1,7 @@
 /// Shared HTTP, JSON, timestamp, and release helpers used across `bs_debrid` providers.
 namespace bs_debrid
 
-priv const MAX_RESOLVE_ATTEMPTS: u64 = 6
+priv const MAX_RESOLVE_ATTEMPTS: u64 = 12
 priv const DEFAULT_USER_AGENT: str = "bloodstream/0.1.0"
 
 /// Maps an `http.ClientError` into a typed `bs_core.StreamError`.
@@ -323,7 +323,7 @@ priv fn make_resolved_stream(
         video_file.stream_link.clone()
     }
     if url.is_empty() { return .None }
-    let stream_url: Option<str> = if !video_file.stream_link.is_empty() {
+    let stream_url: Option<str> = if !video_file.stream_link.is_empty() && video_file.stream_link != url {
         .Some(video_file.stream_link.clone())
     } else {
         .None
@@ -340,4 +340,37 @@ priv fn make_resolved_stream(
         mime,
         cached,
     })
+}
+
+/// Returns `true` when `video_file` (either directly or via a genuine container-compatible
+/// `stream_link`) can be played by `profile`.
+///
+/// Note: Premiumize populates `stream_link == link` even for raw `.mkv` files when no
+/// MP4/HLS transcode exists, so checking `!stream_link.is_empty()` alone is insufficient.
+pub fn is_compatible_video_file(video_file: bs_core.TorrentFile, profile: bs_core.DeviceProfile) -> bool {
+    let direct_ok = match bs_core.file_type_of(video_file.path) {
+        .Some(ft) => match ft.container {
+            .Some(c) => profile.supports_container(c),
+            .None => true,
+        },
+        .None => true,
+    }
+    if direct_ok { return true }
+    if video_file.stream_link.is_empty() { return false }
+    let clean = strip_url_query_part(video_file.stream_link)
+    let ext = bs_core.extension(clean)
+    if ext == "m3u8" { return true }
+    if bs_core.file_type_of(clean) is .Some(ft) {
+        if ft.container is .Some(c) {
+            return profile.supports_container(c)
+        }
+    }
+    video_file.stream_link != video_file.link
+}
+
+priv fn strip_url_query_part(url: str) -> str {
+    match (try url.find("?")) {
+        .Ok(idx) => url[0..idx].clone(),
+        .Err(_) => url.clone(),
+    }
 }

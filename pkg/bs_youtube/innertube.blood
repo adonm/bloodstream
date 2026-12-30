@@ -392,6 +392,7 @@ pub fn browse_feed(
 priv fn call_visionos_player(
     video_id: str,
     visitor_data: str,
+    send_visitor_header: bool = true,
 ) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -423,7 +424,7 @@ priv fn call_visionos_player(
         ("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION),
         ("Origin", "https://www.youtube.com"),
     ]
-    if !visitor_data.is_empty() {
+    if send_visitor_header && !visitor_data.is_empty() && !visitor_data.contains("%") {
         hdrs.push(("X-Goog-Visitor-Id", visitor_data.clone()))
     }
     let resp = yt_post_json("$INNERTUBE_BASE/player?prettyPrint=false", w.finish(), hdrs)?
@@ -558,12 +559,24 @@ pub fn resolve_stream(
     let primary_err: Option<bs_core.StreamError> = .None
 
     let v_res = try {
-        let root = call_visionos_player(vid, visitor_data)?
+        let root = call_visionos_player(vid, visitor_data, false)?
         parse_player_response(root, vid, start_secs)?
     }
     match v_res {
         .Ok(stream) => return stream,
         .Err(e) => primary_err = .Some(e),
+    }
+
+    // Retry once with a fresh visitorData token on transient HTTP 400 / unplayable responses.
+    let fresh_vd = fetch_visitor_data()
+    if !fresh_vd.is_empty() && fresh_vd != visitor_data {
+        let v_retry = try {
+            let root = call_visionos_player(vid, fresh_vd, false)?
+            parse_player_response(root, vid, start_secs)?
+        }
+        if v_retry is .Ok(stream) {
+            return stream
+        }
     }
 
     if access_token is .Some(tok) {

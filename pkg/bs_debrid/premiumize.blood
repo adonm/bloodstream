@@ -392,13 +392,7 @@ pub fn premiumize_resolve_cached(
                 }
             }
         }
-        let compatible = match bs_core.file_type_of(video_file.path) {
-            .Some(ft) => match ft.container {
-                .Some(c) => profile.supports_container(c) || !video_file.stream_link.is_empty(),
-                .None => true,
-            },
-            .None => true,
-        }
+        let compatible = is_compatible_video_file(video_file, profile)
         if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
             if compatible {
                 return stream
