@@ -1,0 +1,585 @@
+/// YouTube InnerTube client: authenticated `TVHTML5` search & personal feeds,
+/// anonymous `WEB` search, and `VISIONOS` HLS + authenticated stream resolution.
+namespace bs_youtube
+
+pub const INNERTUBE_BASE: str = "https://www.youtube.com/youtubei/v1"
+priv const VISITOR_DATA_URL: str = "https://www.youtube.com/sw.js_data"
+priv const WEB_CLIENT_VERSION: str = "2.20251120.01.00"
+priv const WEB_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+priv const VISIONOS_CLIENT_VERSION: str = "0.1"
+priv const VISIONOS_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+priv fn write_tv_client_context(mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("client")
+    w.begin_object()
+    w.field_str("clientName", "TVHTML5")
+    w.field_str("clientVersion", YOUTUBE_TV_CLIENT_VERSION)
+    w.field_str("userAgent", YOUTUBE_TV_USER_AGENT)
+    w.field_str("hl", "en")
+    w.field_str("gl", "US")
+    w.end_object()
+    w.end_object()
+}
+
+priv fn innertube_tv_call(
+    endpoint: str,
+    json_body: str,
+    access_token: str,
+) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let tok = bs_core.trim_ascii(access_token)
+    if tok.is_empty() {
+        fail .Auth("YouTube sign-in is required for this action")
+    }
+    let url = "$INNERTUBE_BASE/$endpoint?prettyPrint=false"
+    let resp = yt_post_json(
+        url,
+        json_body,
+        [
+            ("User-Agent", YOUTUBE_TV_USER_AGENT),
+            ("Authorization", "Bearer $tok"),
+            ("X-YouTube-Client-Name", "7"),
+            ("X-YouTube-Client-Version", YOUTUBE_TV_CLIENT_VERSION),
+            ("Origin", "https://www.youtube.com"),
+        ],
+    )?
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail .Auth("YouTube InnerTube rejected credentials (HTTP ${resp.status})")
+    }
+    if !resp.is_ok() {
+        fail .Network("YouTube InnerTube $endpoint returned HTTP ${resp.status}")
+    }
+    decode_json_obj("YouTube InnerTube $endpoint", resp.body.view_of())?
+}
+
+priv fn innertube_web_call(
+    endpoint: str,
+    json_body: str,
+) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let url = "$INNERTUBE_BASE/$endpoint?prettyPrint=false"
+    let resp = yt_post_json(
+        url,
+        json_body,
+        [
+            ("User-Agent", WEB_UA),
+            ("X-YouTube-Client-Name", "1"),
+            ("X-YouTube-Client-Version", WEB_CLIENT_VERSION),
+            ("Origin", "https://www.youtube.com"),
+        ],
+    )?
+    if !resp.is_ok() {
+        fail .Network("YouTube WEB $endpoint returned HTTP ${resp.status}")
+    }
+    decode_json_obj("YouTube WEB $endpoint", resp.body.view_of())?
+}
+
+/// Fetches a fresh YouTube `visitorData` token from `youtube.com/sw.js_data` (best-effort).
+pub fn fetch_visitor_data() -> str needs { http.Client } {
+    let resp_res = try {
+        http.Client.get(
+            VISITOR_DATA_URL,
+            http.RequestOptions { headers: [("User-Agent", WEB_UA), ("Accept-Encoding", "identity")] },
+        )?
+    }
+    let .Ok(resp) = resp_res else { return "" }
+    if !resp.is_ok() { return "" }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    extract_visitor_data_token(text)
+}
+
+/// Pure scanner extracting `"Cg..."` visitorData from YouTube's `sw.js_data` payload.
+pub fn extract_visitor_data_token(raw: str) -> str {
+    let pos: u64 = 0
+    while pos + 14 < raw.len() {
+        let found = match (try raw.find_from("\"Cg", pos)) {
+            .Ok(idx) => idx,
+            .Err(_) => return "",
+        }
+        let start = found + 1
+        let end = match (try raw.find_from("\"", start)) {
+            .Ok(idx) => idx,
+            .Err(_) => return "",
+        }
+        let len = end - start
+        if len >= 14 && len <= 2048 {
+            let cand: str = raw[start..end].clone()
+            let valid = for i in 0..cand.len() {
+                let b = cand.byte(i)
+                if !(bs_core.is_ascii_alnum(b) || b == '-' || b == '_' || b == '%' || b == '=') {
+                    break false
+                }
+            } else { true }
+            if valid { return cand }
+        }
+        pos = end + 1
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Video item parsers (`videoRenderer` for WEB, `tileRenderer` for TVHTML5)
+// ---------------------------------------------------------------------------
+
+priv fn parse_web_video_renderer(v: view std.json.Value) -> Option<YouTubeVideo> {
+    let vid = json_str(v, "videoId")
+    if !is_valid_video_id(vid) { return .None }
+    let title = match v.get_view("title") {
+        .Some(t) => yt_text(t),
+        .None => "",
+    }
+    if title.is_empty() { return .None }
+    let channel = match v.get_view("ownerText") {
+        .Some(t) => yt_text(t),
+        .None => match v.get_view("shortBylineText") {
+            .Some(t) => yt_text(t),
+            .None => match v.get_view("longBylineText") {
+                .Some(t) => yt_text(t),
+                .None => "",
+            },
+        },
+    }
+    let duration_text = match v.get_view("lengthText") {
+        .Some(t) => yt_text(t),
+        .None => "",
+    }
+    let view_count_text = match v.get_view("shortViewCountText") {
+        .Some(t) => yt_text(t),
+        .None => match v.get_view("viewCountText") {
+            .Some(t) => yt_text(t),
+            .None => "",
+        },
+    }
+    let published_text = match v.get_view("publishedTimeText") {
+        .Some(t) => yt_text(t),
+        .None => "",
+    }
+    let thumb = match v.get_view("thumbnail") {
+        .Some(t) => yt_best_thumb(t),
+        .None => "",
+    }
+    let is_live = duration_text.is_empty() && bs_core.ascii_lower(view_count_text).contains("watching")
+    .Some(YouTubeVideo {
+        video_id: vid.clone(),
+        title,
+        channel,
+        duration_text: if is_live && duration_text.is_empty() { "LIVE" } else { duration_text },
+        view_count_text,
+        published_text,
+        thumbnail_url: if thumb.is_empty() { thumbnail_for_video_id(vid) } else { thumb },
+        is_live,
+    })
+}
+
+priv fn parse_tv_tile_renderer(v: view std.json.Value) -> Option<YouTubeVideo> {
+    let ctype = json_str(v, "contentType")
+    if !ctype.is_empty() && ctype != "TILE_CONTENT_TYPE_VIDEO" {
+        return .None
+    }
+    let vid = json_str(v, "contentId")
+    if !is_valid_video_id(vid) {
+        if v.get_view("onSelectCommand") is .Some(osc) {
+            if osc.get_view("watchEndpoint") is .Some(we) {
+                vid = json_str(we, "videoId")
+            }
+        }
+    }
+    if !is_valid_video_id(vid) { return .None }
+    let .Some(meta_wrap) = v.get_view("metadata") else { return .None }
+    let .Some(meta) = meta_wrap.get_view("tileMetadataRenderer") else { return .None }
+    let title = match meta.get_view("title") {
+        .Some(t) => yt_text(t),
+        .None => "",
+    }
+    if title.is_empty() { return .None }
+
+    let parts: Vec<str> = []
+    if meta.get_view("lines") is .Some(lines) {
+        if lines.is_array() {
+            for i in 0..lines.len() {
+                let .Some(line) = lines.at_view(i) else { continue }
+                let .Some(lr) = line.get_view("lineRenderer") else { continue }
+                let .Some(items) = lr.get_view("items") else { continue }
+                if !items.is_array() { continue }
+                for j in 0..items.len() {
+                    let .Some(it) = items.at_view(j) else { continue }
+                    let r_opt: Option<view std.json.Value> = match it.get_view("lineItemRenderer") {
+                        .Some(lir) => .Some(lir),
+                        .None => .Some(it),
+                    }
+                    if r_opt is .Some(r) {
+                        let tx = match r.get_view("text") {
+                            .Some(t) => bs_core.trim_ascii(yt_text(t)),
+                            .None => "",
+                        }
+                        if !tx.is_empty() {
+                            parts.push(tx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let channel = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let view_count_text = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let published_text = if parts.len() > 2 { parts[2].clone() } else { "" }
+
+    let thumb = ""
+    let duration_text = ""
+    let is_live = false
+    if v.get_view("header") is .Some(hdr) {
+        if hdr.get_view("tileHeaderRenderer") is .Some(thr) {
+            if thr.get_view("thumbnail") is .Some(t) {
+                thumb = yt_best_thumb(t)
+            }
+            if json_find_first_key(thr, "thumbnailOverlayTimeStatusRenderer") is .Some(ov) {
+                if ov.get_view("text") is .Some(t) {
+                    duration_text = bs_core.trim_ascii(yt_text(t))
+                }
+                if json_str(ov, "style") == "LIVE" {
+                    is_live = true
+                }
+            }
+        }
+    }
+
+    .Some(YouTubeVideo {
+        video_id: vid.clone(),
+        title,
+        channel,
+        duration_text: if is_live && duration_text.is_empty() { "LIVE" } else { duration_text },
+        view_count_text,
+        published_text,
+        thumbnail_url: if thumb.is_empty() { thumbnail_for_video_id(vid) } else { thumb },
+        is_live,
+    })
+}
+
+priv fn should_skip_branch(key: str) -> bool {
+    key == "frameworkUpdates"
+        || key == "topbar"
+        || key == "header"
+        || key == "engagementPanels"
+        || key == "playerOverlays"
+        || key == "menu"
+        || key == "endScreen"
+        || key == "onResponseReceivedCommands"
+}
+
+priv fn collect_videos_walk(
+    v: view std.json.Value,
+    mut out: Vec<YouTubeVideo>,
+    mut seen: Map<str, bool>,
+    limit: u64,
+    depth: u64,
+) {
+    if out.len() >= limit || depth > 24 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if out.len() >= limit { return }
+                let k = keys[i]
+                if should_skip_branch(k) { continue }
+                if k == "tileRenderer" {
+                    if parse_tv_tile_renderer(values[i]) is .Some(vid) {
+                        if !seen.contains_str(vid.video_id) {
+                            seen.insert(vid.video_id.clone(), true)
+                            out.push(vid)
+                        }
+                    }
+                    continue
+                }
+                if k == "videoRenderer"
+                    || k == "gridVideoRenderer"
+                    || k == "compactVideoRenderer"
+                    || k == "playlistVideoRenderer"
+                {
+                    if parse_web_video_renderer(values[i]) is .Some(vid) {
+                        if !seen.contains_str(vid.video_id) {
+                            seen.insert(vid.video_id.clone(), true)
+                            out.push(vid)
+                        }
+                    }
+                    continue
+                }
+                collect_videos_walk(values[i], mut out, mut seen, limit, depth + 1)
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if out.len() >= limit { return }
+                collect_videos_walk(items[i], mut out, mut seen, limit, depth + 1)
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Extracts up to `limit` unique videos from any InnerTube `search` or `browse` JSON tree.
+pub fn extract_videos(root: view std.json.Value, limit: u64 = 20) -> Vec<YouTubeVideo> {
+    let eff = if limit == 0 { 20 } else if limit > 50 { 50 } else { limit }
+    let out: Vec<YouTubeVideo> = []
+    let seen: Map<str, bool> = Map.new()
+    collect_videos_walk(root, mut out, mut seen, eff, 0)
+    out
+}
+
+/// Searches YouTube for `query` (using authenticated `TVHTML5` when `access_token` is provided,
+/// with automatic fallback to anonymous `WEB` search).
+pub fn search(
+    query: str,
+    access_token: Option<str> = .None,
+    limit: u64 = 15,
+) -> Vec<YouTubeVideo> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() {
+        fail .InvalidInput("YouTube search query cannot be empty")
+    }
+    if access_token is .Some(tok) {
+        if !bs_core.trim_ascii(tok).is_empty() {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("context")
+            write_tv_client_context(mut w)
+            w.field_str("query", trimmed)
+            w.end_object()
+            if (try innertube_tv_call("search", w.finish(), tok)) is .Ok(root) {
+                let vids = extract_videos(root, limit)
+                if !vids.is_empty() {
+                    return vids
+                }
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    w.begin_object()
+    w.key("client")
+    w.begin_object()
+    w.field_str("clientName", "WEB")
+    w.field_str("clientVersion", WEB_CLIENT_VERSION)
+    w.field_str("hl", "en")
+    w.field_str("gl", "US")
+    w.end_object()
+    w.end_object()
+    w.field_str("query", trimmed)
+    w.end_object()
+    let root = innertube_web_call("search", w.finish())?
+    extract_videos(root, limit)
+}
+
+/// Fetches a signed-in user's personal YouTube feed (`Home`, `Subscriptions`, `History`, `Library`).
+pub fn browse_feed(
+    feed: YouTubeFeed,
+    access_token: str,
+    limit: u64 = 24,
+) -> Vec<YouTubeVideo> needs { http.Client } fails { bs_core.StreamError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    write_tv_client_context(mut w)
+    w.field_str("browseId", feed.browse_id())
+    w.end_object()
+    let root = innertube_tv_call("browse", w.finish(), access_token)?
+    extract_videos(root, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Stream resolution (`VISIONOS` HLS + authenticated `TVHTML5` fallback)
+// ---------------------------------------------------------------------------
+
+priv fn call_visionos_player(
+    video_id: str,
+    visitor_data: str,
+) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    w.begin_object()
+    w.key("client")
+    w.begin_object()
+    w.field_str("clientName", "VISIONOS")
+    w.field_str("clientVersion", VISIONOS_CLIENT_VERSION)
+    w.field_str("deviceMake", "Apple")
+    w.field_str("deviceModel", "RealityDevice14,1")
+    w.field_str("osName", "visionOS")
+    w.field_str("osVersion", "1.3.21O771")
+    w.field_str("hl", "en")
+    w.field_str("gl", "US")
+    if !visitor_data.is_empty() {
+        w.field_str("visitorData", visitor_data)
+    }
+    w.end_object()
+    w.end_object()
+    w.field_str("videoId", video_id)
+    w.field_bool("contentCheckOk", true)
+    w.field_bool("racyCheckOk", true)
+    w.end_object()
+
+    let hdrs: Vec<(str, str)> = [
+        ("User-Agent", VISIONOS_UA),
+        ("X-YouTube-Client-Name", "101"),
+        ("X-YouTube-Client-Version", VISIONOS_CLIENT_VERSION),
+        ("Origin", "https://www.youtube.com"),
+    ]
+    if !visitor_data.is_empty() {
+        hdrs.push(("X-Goog-Visitor-Id", visitor_data.clone()))
+    }
+    let resp = yt_post_json("$INNERTUBE_BASE/player?prettyPrint=false", w.finish(), hdrs)?
+    if !resp.is_ok() {
+        fail .Network("YouTube VISIONOS player returned HTTP ${resp.status}")
+    }
+    decode_json_obj("YouTube VISIONOS player", resp.body.view_of())?
+}
+
+priv fn call_tv_auth_player(
+    video_id: str,
+    access_token: str,
+) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    write_tv_client_context(mut w)
+    w.field_str("videoId", video_id)
+    w.field_bool("contentCheckOk", true)
+    w.field_bool("racyCheckOk", true)
+    w.end_object()
+    innertube_tv_call("player", w.finish(), access_token)?
+}
+
+priv fn pick_progressive_mp4_url(streaming_data: view std.json.Value) -> str {
+    let .Some(formats) = streaming_data.get_view("formats") else { return "" }
+    if !formats.is_array() { return "" }
+    let best_url = ""
+    let best_height: u64 = 0
+    for i in 0..formats.len() {
+        let .Some(fmt) = formats.at_view(i) else { continue }
+        let url = json_str(fmt, "url")
+        if url.is_empty() { continue }
+        let mime = bs_core.ascii_lower(json_str(fmt, "mimeType"))
+        if !mime.contains("video/mp4") { continue }
+        let h = json_u64_field(fmt, "height", 0)
+        if best_url.is_empty() || h >= best_height {
+            best_url = url
+            best_height = h
+        }
+    }
+    best_url
+}
+
+priv fn parse_player_response(
+    root: view std.json.Value,
+    video_id: str,
+    start_secs: f64,
+) -> YouTubeResolvedStream fails { bs_core.StreamError } {
+    if root.get_view("playabilityStatus") is .Some(ps) {
+        let st = json_str(ps, "status")
+        if !st.is_empty() && st != "OK" {
+            let reason = json_str(ps, "reason")
+            let msg = if !reason.is_empty() { reason } else { "YouTube video unplayable ($st)" }
+            if st == "LOGIN_REQUIRED" {
+                fail .Auth(msg)
+            }
+            fail .NotFound(msg)
+        }
+    }
+    let .Some(sd) = root.get_view("streamingData") else {
+        fail .NotFound("YouTube player response missing streamingData")
+    }
+    let hls_url = json_str(sd, "hlsManifestUrl")
+    let direct_mp4_url = pick_progressive_mp4_url(sd)
+    if hls_url.is_empty() && direct_mp4_url.is_empty() {
+        fail .NotFound("YouTube returned no direct HLS or MP4 stream for video '$video_id'")
+    }
+
+    let title = "YouTube ($video_id)"
+    let author = ""
+    let duration_secs: f64 = 0.0
+    let thumb = thumbnail_for_video_id(video_id)
+    if root.get_view("videoDetails") is .Some(vd) {
+        let t = json_str(vd, "title")
+        if !t.is_empty() { title = t }
+        author = json_str(vd, "author")
+        let ls = json_u64_field(vd, "lengthSeconds", 0)
+        if ls > 0 { duration_secs = ls.to_f64() }
+        if vd.get_view("thumbnail") is .Some(th) {
+            let b = yt_best_thumb(th)
+            if !b.is_empty() { thumb = b }
+        }
+    }
+
+    let use_hls = !hls_url.is_empty()
+    let primary_url = if use_hls { hls_url.clone() } else { direct_mp4_url.clone() }
+    let fallback_url: Option<str> = if use_hls && !direct_mp4_url.is_empty() {
+        .Some(direct_mp4_url.clone())
+    } else {
+        .None
+    }
+    let content_type = if use_hls { "application/x-mpegURL" } else { "video/mp4" }
+    let item = bs_core.MediaItem {
+        url: primary_url,
+        fallback_url,
+        title: title.clone(),
+        content_type,
+        size_bytes: 0,
+        duration_secs: if duration_secs > 0.0 { .Some(duration_secs) } else { .None },
+        is_film: false,
+        start_position_secs: if start_secs < 0.0 { 0.0 } else { start_secs },
+        subtitles: [],
+    }
+    YouTubeResolvedStream {
+        video_id: video_id.clone(),
+        title,
+        author,
+        duration_secs,
+        thumbnail_url: thumb,
+        hls_url,
+        direct_mp4_url,
+        item,
+    }
+}
+
+/// Resolves a playable HLS/MP4 stream for `video_id` suitable for AirPlay 2, DLNA, or Cast.
+///
+/// Prefers the `VISIONOS` multi-resolution HLS stream (which plays natively on Apple TV
+/// AirPlay 2 and modern DLNA/Cast TVs with AAC audio) and falls back to authenticated
+/// `TVHTML5` when `access_token` is supplied and `VISIONOS` is unavailable or login-gated.
+pub fn resolve_stream(
+    video_id: str,
+    access_token: Option<str> = .None,
+    start_secs: f64 = 0.0,
+) -> YouTubeResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let vid = bs_core.trim_ascii(video_id)
+    if !is_valid_video_id(vid) {
+        fail .InvalidInput("invalid YouTube video ID '$vid'")
+    }
+    let visitor_data = fetch_visitor_data()
+    let primary_err: Option<bs_core.StreamError> = .None
+
+    let v_res = try {
+        let root = call_visionos_player(vid, visitor_data)?
+        parse_player_response(root, vid, start_secs)?
+    }
+    match v_res {
+        .Ok(stream) => return stream,
+        .Err(e) => primary_err = .Some(e),
+    }
+
+    if access_token is .Some(tok) {
+        if !bs_core.trim_ascii(tok).is_empty() {
+            let tv_res = try {
+                let root = call_tv_auth_player(vid, tok)?
+                parse_player_response(root, vid, start_secs)?
+            }
+            if tv_res is .Ok(stream) {
+                return stream
+            }
+        }
+    }
+
+    match primary_err {
+        .Some(e) => fail e,
+        .None => fail .NotFound("failed to resolve YouTube stream for '$vid'"),
+    }
+}

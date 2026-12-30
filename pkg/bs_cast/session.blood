@@ -538,6 +538,26 @@ priv fn wait_media_command_reply(
     }
 }
 
+/// Launches the native YouTube Cast app (`233637DE`), queries `urn:x-cast:com.google.youtube.mdx`
+/// for `getMdxSessionStatus`, and returns the TV's YouTube Lounge `screenId`.
+pub fn launch_youtube_screen_id(
+    mut s: CastSession,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let tid = ensure_media_app(mut s, YOUTUBE_APP_ID)?
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    send_cast(mut s, tid, NS_YOUTUBE_MDX, json_youtube_get_mdx_status(), deadline_ns)?
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns == NS_YOUTUBE_MDX {
+            if msg.payload_utf8 is .Some(body) {
+                if parse_youtube_mdx_screen_id(body) is .Some(screen_id) {
+                    return screen_id
+                }
+            }
+        }
+    }
+}
+
 /// Ensures the Default Media Receiver is running and loads `item` for playback.
 pub fn load(
     mut s: CastSession,

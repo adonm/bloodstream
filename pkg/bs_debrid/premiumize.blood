@@ -350,6 +350,7 @@ pub fn premiumize_resolve_cached(
 
     let attempts: u64 = 0
     let last_err: Option<bs_core.StreamError> = .None
+    let fallback_stream: Option<ResolvedStream> = .None
     for rel in ranked {
         if rel.cached != .Some(true) { continue }
         if attempts >= MAX_RESOLVE_ATTEMPTS { break }
@@ -391,9 +392,24 @@ pub fn premiumize_resolve_cached(
                 }
             }
         }
-        if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
-            return stream
+        let compatible = match bs_core.file_type_of(video_file.path) {
+            .Some(ft) => match ft.container {
+                .Some(c) => profile.supports_container(c) || !video_file.stream_link.is_empty(),
+                .None => true,
+            },
+            .None => true,
         }
+        if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
+            if compatible {
+                return stream
+            }
+            if fallback_stream.is_none() {
+                fallback_stream = .Some(stream)
+            }
+        }
+    }
+    if fallback_stream is .Some(stream) {
+        return stream
     }
 
     if queue_if_uncached {

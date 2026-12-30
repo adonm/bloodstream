@@ -9,8 +9,8 @@ namespace bs_proxy
 /// Standard DLNA 1.5 contentFeatures header advertising byte-range seeking and streaming mode.
 pub const DLNA_CONTENT_FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
-/// Maximum buffered media chunk size for a single proxied range request (16 MiB).
-pub const MAX_PROXY_CHUNK_BYTES: u64 = 16 * 1024 * 1024
+/// Maximum buffered media chunk size for a single proxied range request (2 MiB).
+pub const MAX_PROXY_CHUNK_BYTES: u64 = 2 * 1024 * 1024
 
 /// Maximum subtitle body size (4 MiB).
 pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024

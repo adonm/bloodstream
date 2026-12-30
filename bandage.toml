@@ -9,6 +9,7 @@ public_packages = [
     "bs_cast",
     "bs_airplay",
     "bs_proxy",
+    "bs_youtube",
     "bloodstream",
 ]
 
@@ -32,6 +33,7 @@ deny = [
     "bs_cast",
     "bs_airplay",
     "bs_proxy",
+    "bs_youtube",
     "bloodstream",
     "bs_cli",
     "http",
@@ -70,7 +72,11 @@ deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_prox
 
 [[boundary]]
 from = "bs_proxy"
-deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_youtube", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_youtube"
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 # External protocol codecs stay encapsulated in their owning protocol package.
 [[boundary]]

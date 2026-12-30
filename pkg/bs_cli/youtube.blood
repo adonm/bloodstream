@@ -1,0 +1,314 @@
+/// Standalone CLI subcommands for YouTube OAuth device login, TV-code Lounge pairing,
+/// search, personal feeds, and casting (`bloodstream youtube ...`).
+namespace bs_cli
+
+/// Subcommand action under `bloodstream youtube`.
+@derive(Eq, Show)
+pub enum YouTubeAction {
+    Login,
+    Status,
+    Logout,
+    Pair { code: str, name: str = "" },
+    Search { query: str, limit: u64 = 10 },
+    Feed { feed: bs_youtube.YouTubeFeed = .Home, limit: u64 = 15 },
+    Cast {
+        target: str,
+        device_query: str = "",
+        protocol: Option<bs_core.CastProtocol> = .None,
+        creds_path: str = "",
+        timeout_ms: u64 = 10_000,
+        hold_secs: u64 = 0,
+    },
+}
+
+priv fn parse_youtube(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    if args.len() < 2 {
+        return .YouTube { action: .Status }
+    }
+    let sub = bs_core.ascii_lower(args[1])
+    if sub == "login" || sub == "signin" || sub == "auth" {
+        return .YouTube { action: .Login }
+    }
+    if sub == "status" || sub == "whoami" || sub == "account" {
+        return .YouTube { action: .Status }
+    }
+    if sub == "logout" || sub == "signout" {
+        return .YouTube { action: .Logout }
+    }
+    if sub == "pair" || sub == "link" {
+        let code_parts: Vec<str> = []
+        let name = ""
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--name" || a == "-n" {
+                name = need_arg(args, i, a)?
+                i += 2
+            } else if a.starts_with("--") {
+                fail .InvalidInput("unknown flag '$a' for youtube pair")
+            } else {
+                code_parts.push(a.clone())
+                i += 1
+            }
+        }
+        let code = std.text.join(code_parts, "")
+        if code.is_empty() {
+            fail .InvalidInput("youtube pair requires a 12-digit TV code (YouTube TV Settings -> Link with TV code)")
+        }
+        return .YouTube { action: .Pair { code, name } }
+    }
+    if sub == "search" {
+        let parts: Vec<str> = []
+        let limit: u64 = 10
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--limit" || a == "-n" {
+                limit = parse_u64_flag(need_arg(args, i, a)?, a)?
+                i += 2
+            } else if a.starts_with("--") {
+                fail .InvalidInput("unknown flag '$a' for youtube search")
+            } else {
+                parts.push(a.clone())
+                i += 1
+            }
+        }
+        let query = std.text.join(parts, " ")
+        if query.is_empty() {
+            fail .InvalidInput("youtube search requires a query")
+        }
+        return .YouTube { action: .Search { query, limit } }
+    }
+    if sub == "feed" || sub == "home" || sub == "subscriptions" || sub == "subs" || sub == "history" || sub == "library" {
+        let feed: bs_youtube.YouTubeFeed = match bs_youtube.parse_feed_name(sub) {
+            .Some(f) => f,
+            .None => .Home,
+        }
+        let limit: u64 = 15
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--limit" || a == "-n" {
+                limit = parse_u64_flag(need_arg(args, i, a)?, a)?
+                i += 2
+            } else if a.starts_with("--") {
+                fail .InvalidInput("unknown flag '$a' for youtube feed")
+            } else if bs_youtube.parse_feed_name(a) is .Some(f) {
+                feed = f
+                i += 1
+            } else {
+                fail .InvalidInput("unknown YouTube feed '$a' (expected home, subscriptions, history, or library)")
+            }
+        }
+        return .YouTube { action: .Feed { feed, limit } }
+    }
+    if sub == "cast" || sub == "play" {
+        let parts: Vec<str> = []
+        let device_query = ""
+        let protocol: Option<bs_core.CastProtocol> = .None
+        let creds_path = ""
+        let timeout_ms: u64 = 10_000
+        let hold_secs: u64 = 0
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--to" {
+                device_query = need_arg(args, i, a)?
+                i += 2
+            } else if a == "--protocol" || a == "-p" {
+                protocol = .Some(parse_proto_flag(need_arg(args, i, a)?, a)?)
+                i += 2
+            } else if a == "--creds" {
+                creds_path = need_arg(args, i, a)?
+                i += 2
+            } else if a == "--timeout" {
+                timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+                i += 2
+            } else if a == "--hold" {
+                hold_secs = parse_u64_flag(need_arg(args, i, a)?, a)?
+                i += 2
+            } else if a.starts_with("--") {
+                fail .InvalidInput("unknown flag '$a' for youtube cast")
+            } else {
+                parts.push(a.clone())
+                i += 1
+            }
+        }
+        let target = std.text.join(parts, " ")
+        if target.is_empty() {
+            fail .InvalidInput("youtube cast requires a YouTube URL, video ID, or search query")
+        }
+        return .YouTube { action: .Cast { target, device_query, protocol, creds_path, timeout_ms, hold_secs } }
+    }
+    fail .InvalidInput("unknown youtube subcommand '$sub' (expected login, status, logout, pair, search, feed, or cast)")
+}
+
+priv fn load_fresh_youtube_token(
+    mut config: StandaloneConfig,
+) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let .Some(creds) = config.youtube_auth else { return .None }
+    match (try bs_youtube.ensure_fresh_credentials(creds)) {
+        .Ok((fresh, did_refresh)) => {
+            if did_refresh {
+                config.youtube_auth = .Some(fresh.clone())
+                let _ = (try save_standalone_config(config)).ok()
+            }
+            .Some(fresh.access_token)
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn print_youtube_videos(videos: [bs_youtube.YouTubeVideo]) needs { std.sys.Stdio } fails { bs_core.StreamError } {
+    if videos.is_empty() {
+        write_stdout("No YouTube videos found.\n")?
+        return
+    }
+    for i in 0u64..videos.len() {
+        let v = videos[i]
+        let meta_parts: Vec<str> = []
+        if !v.channel.is_empty() { meta_parts.push(v.channel.clone()) }
+        if !v.duration_text.is_empty() { meta_parts.push(v.duration_text.clone()) }
+        if !v.view_count_text.is_empty() { meta_parts.push(v.view_count_text.clone()) }
+        let meta = if meta_parts.is_empty() { "" } else { "  (${std.text.join(meta_parts, " · ")})" }
+        write_stdout("${i + 1}. [${v.video_id}] ${v.title}$meta\n")?
+    }
+}
+
+priv fn pick_device_or_youtube_screen(
+    config: StandaloneConfig,
+    device_query: str,
+    protocol: Option<bs_core.CastProtocol>,
+    timeout_ms: u64,
+) -> bs_core.CastDevice needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let want_q = bs_core.ascii_lower(bs_core.trim_ascii(device_query))
+    let want_yt = protocol == .Some(.YouTubeLounge)
+    if want_yt || (!want_q.is_empty() && protocol.is_none()) {
+        for sc in config.youtube_screens {
+            let matches = want_q.is_empty()
+                || bs_core.ascii_lower(sc.name).contains(want_q)
+                || sc.screen_id == device_query
+            if matches {
+                return bs_core.CastDevice {
+                    id: sc.screen_id.clone(),
+                    name: sc.name.clone(),
+                    host: "youtube-lounge",
+                    port: 443u16,
+                    protocol: .YouTubeLounge,
+                    model: "YouTube TV",
+                    location_url: sc.lounge_token.clone(),
+                }
+            }
+        }
+        if want_yt {
+            fail .NotFound("no paired YouTube TV screen found (run `bloodstream youtube pair <code>`)")
+        }
+    }
+    pick_device_live(device_query, protocol, timeout_ms)?
+}
+
+priv fn run_youtube(
+    action: YouTubeAction,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let config = load_standalone_config()?
+    match action {
+        .Login => {
+            let started = bs_youtube.start_device_login()?
+            write_stdout("Open: ${started.verification_url}\n")?
+            write_stdout("Enter code: ${started.user_code}\n")?
+            write_stdout("Waiting for approval (expires in ${started.expires_in_secs}s)...\n")?
+            let interval_secs = if started.interval_secs < 2 { 5u64 } else { started.interval_secs }
+            let deadline_ns = std.sys.Clock.now() + started.expires_in_secs * 1_000_000_000u64
+            while std.sys.Clock.now() < deadline_ns {
+                std.sys.Clock.sleep(std.time.seconds(interval_secs.to_i64()))
+                match bs_youtube.poll_device_login(started.device_code)? {
+                    .Pending => (),
+                    .SlowDown => interval_secs += 3,
+                    .Authorized(creds) => {
+                        let acct_name = creds.account.name.clone()
+                        let acct_handle = creds.account.handle.clone()
+                        config.youtube_auth = .Some(creds)
+                        let path = save_standalone_config(config)?
+                        let handle_str = if !acct_handle.is_empty() { " ($acct_handle)" } else { "" }
+                        write_stdout("Signed in to YouTube as $acct_name$handle_str\nSaved to $path\n")?
+                        return
+                    }
+                }
+            }
+            fail .Timeout("YouTube sign-in timed out")
+        }
+        .Status => {
+            match config.youtube_auth {
+                .Some(creds) => {
+                    let h = if !creds.account.handle.is_empty() { " (${creds.account.handle})" } else { "" }
+                    write_stdout("YouTube account: ${creds.account.name}$h [signed in]\n")?
+                }
+                .None => {
+                    write_stdout("YouTube account: signed out (run `bloodstream youtube login`)\n")?
+                }
+            }
+            if config.youtube_screens.is_empty() {
+                write_stdout("Paired YouTube TV screens: none (run `bloodstream youtube pair <code>`)\n")?
+            } else {
+                write_stdout("Paired YouTube TV screens (${config.youtube_screens.len()}):\n")?
+                for sc in config.youtube_screens {
+                    write_stdout("  - ${sc.name}  [youtube screen_id=${sc.screen_id}]\n")?
+                }
+            }
+        }
+        .Logout => {
+            config.youtube_auth = .None
+            let path = save_standalone_config(config)?
+            write_stdout("Signed out of YouTube (updated $path)\n")?
+        }
+        .Pair { code, name } => {
+            let screen = bs_youtube.pair_tv_code(code)?
+            if !bs_core.trim_ascii(name).is_empty() {
+                screen.name = bs_core.trim_ascii(name)
+            }
+            upsert_youtube_screen(mut config, screen)
+            let path = save_standalone_config(config)?
+            write_stdout("Paired YouTube TV '${screen.name}' (screen_id=${screen.screen_id})\nSaved to $path\n")?
+        }
+        .Search { query, limit } => {
+            let tok = load_fresh_youtube_token(mut config)
+            let videos = bs_youtube.search(query, tok, limit)?
+            print_youtube_videos(videos)?
+        }
+        .Feed { feed, limit } => {
+            let .Some(tok) = load_fresh_youtube_token(mut config) else {
+                fail .Auth("YouTube sign-in required for personal feeds (run `bloodstream youtube login`)")
+            }
+            let videos = bs_youtube.browse_feed(feed, tok, limit)?
+            print_youtube_videos(videos)?
+        }
+        .Cast { target, device_query, protocol, creds_path, timeout_ms, hold_secs } => {
+            let tok = load_fresh_youtube_token(mut config)
+            let (vid, list_id, start_secs, display_title) = if bs_youtube.parse_youtube_url(target) is .Some(link) {
+                (link.video_id, link.list_id, link.start_secs, "YouTube (${link.video_id})")
+            } else if bs_youtube.is_valid_video_id(bs_core.trim_ascii(target)) {
+                let id = bs_core.trim_ascii(target)
+                (id.clone(), "", 0u64, "YouTube ($id)")
+            } else {
+                let vids = bs_youtube.search(target, tok, 5)?
+                if vids.is_empty() {
+                    fail .NotFound("no YouTube videos found for '$target'")
+                }
+                (vids[0].video_id.clone(), "", 0u64, vids[0].title.clone())
+            }
+            let eff_dev = if !device_query.is_empty() { device_query.clone() } else { config.default_device.clone() }
+            let eff_proto: Option<bs_core.CastProtocol> = match protocol {
+                .Some(p) => .Some(p),
+                .None => if config.default_protocol.is_empty() { .None } else { bloodstream.parse_protocol(config.default_protocol) },
+            }
+            let device = pick_device_or_youtube_screen(config, eff_dev, eff_proto, timeout_ms)?
+            let creds = load_airplay_creds_for_device(creds_path, device)?
+            let handle = bloodstream.CastHandle.connect(device, creds, timeout_ms)?
+            defer handle.close()
+            let played_title = handle.play_youtube(vid, list_id, start_secs, tok)?
+            let shown = if !played_title.is_empty() { played_title } else { display_title }
+            write_stdout("Casting YouTube '$shown' -> ${device.name} [${device.protocol.label()}]\n")?
+            hold_cast_session(mut handle, hold_secs)?
+        }
+    }
+}

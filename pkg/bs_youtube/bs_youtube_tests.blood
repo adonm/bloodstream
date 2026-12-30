@@ -1,0 +1,196 @@
+namespace bs_youtube
+
+test "parse_youtube_url recognizes watch, youtu.be, shorts, live, embed, playlists, and timestamps" {
+    assert parse_youtube_url("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PL123&t=1h2m3s")
+        == .Some(YouTubeLink { video_id: "aqz-KE-bpKQ", list_id: "PL123", start_secs: 3723 })
+    assert parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=42s")
+        == .Some(YouTubeLink { video_id: "dQw4w9WgXcQ", list_id: "", start_secs: 42 })
+    assert parse_youtube_url("https://m.youtube.com/shorts/abcdefghijk")
+        == .Some(YouTubeLink { video_id: "abcdefghijk", list_id: "", start_secs: 0 })
+    assert parse_youtube_url("https://music.youtube.com/watch?v=0123456789_")
+        == .Some(YouTubeLink { video_id: "0123456789_", list_id: "", start_secs: 0 })
+    assert parse_youtube_url("https://www.youtube.com/live/jNQXAC9IVRw?start=90")
+        == .Some(YouTubeLink { video_id: "jNQXAC9IVRw", list_id: "", start_secs: 90 })
+    assert parse_youtube_url("https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ")
+        == .Some(YouTubeLink { video_id: "aqz-KE-bpKQ", list_id: "", start_secs: 0 })
+    assert parse_youtube_url("https://vimeo.com/123456") == .None
+    assert parse_youtube_url("https://youtube.com/watch?v=short") == .None
+    assert parse_feed_name("subs") == .Some(.Subscriptions)
+    assert parse_feed_name("HOME") == .Some(.Home)
+    assert parse_feed_name("history") == .Some(.History)
+    assert parse_feed_name("library") == .Some(.Library)
+    assert parse_feed_name("unknown") == .None
+}
+
+test "OAuth TV device login start, pending/authorized poll, account lookup, and token refresh" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/o/oauth2/device/code" },
+            200u16,
+            r#"{"device_code":"dev-code-1","user_code":"ABC-DEF-GHIJ","verification_url":"https://www.google.com/device","interval":5,"expires_in":1800}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/o/oauth2/token" },
+            200u16,
+            r#"{"error":"authorization_pending"}"#,
+        )
+
+        let started = start_device_login()?
+        assert started.device_code == "dev-code-1"
+        assert started.user_code == "ABC-DEF-GHIJ"
+        assert started.verification_url == "https://www.google.com/device"
+        assert started.interval_secs == 5
+
+        let p1 = poll_device_login(started.device_code)?
+        assert p1 == .Pending
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/o/oauth2/token" },
+            200u16,
+            r#"{"access_token":"at-live-1","refresh_token":"rt-live-1","expires_in":3600}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/account/accounts_list" },
+            200u16,
+            r#"{"actions":[{"accountItem":{"accountName":{"simpleText":"Alex"},"channelHandle":{"simpleText":"@alex"},"accountPhoto":{"thumbnails":[{"url":"https://yt3.ggpht.com/a.jpg","width":88}]}}}]}"#,
+        )
+
+        let p2 = poll_device_login(started.device_code)?
+        match p2 {
+            .Authorized(creds) => {
+                assert creds.access_token == "at-live-1"
+                assert creds.refresh_token == "rt-live-1"
+                assert creds.account.name == "Alex"
+                assert creds.account.handle == "@alex"
+                assert creds.account.avatar_url == "https://yt3.ggpht.com/a.jpg"
+
+                let (same, did_ref) = ensure_fresh_credentials(creds)?
+                assert !did_ref && same.access_token == "at-live-1"
+
+                let expired = creds.clone()
+                expired.expires_at_unix = -100i64
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on(
+                    .Post,
+                    .Exact { path: "/o/oauth2/token" },
+                    200u16,
+                    r#"{"access_token":"at-live-2","expires_in":3600}"#,
+                )
+                let (fresh, did_ref2) = ensure_fresh_credentials(expired)?
+                assert did_ref2 && fresh.access_token == "at-live-2" && fresh.refresh_token == "rt-live-1"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "InnerTube search, personal browse feed, and VISIONOS HLS stream resolution" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/sw.js_data" },
+            200u16,
+            r#")]}'[["Cg00NEVsTzZqSVdiYyj4-tHZBjIKCg"]]"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/search" },
+            200u16,
+            r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"aqz-KE-bpKQ","title":{"runs":[{"text":"Big Buck Bunny 4K"}]},"ownerText":{"runs":[{"text":"Blender"}]},"lengthText":{"simpleText":"10:35"},"shortViewCountText":{"simpleText":"23M views"},"publishedTimeText":{"simpleText":"12 years ago"},"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/hq720.jpg","width":720}]}}}]}}]}}}}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/browse" },
+            200u16,
+            r#"{"contents":{"tvBrowseRenderer":{"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[{"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_VIDEO","contentId":"dQw4w9WgXcQ","header":{"tileHeaderRenderer":{"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg","width":480}]},"thumbnailOverlays":[{"thumbnailOverlayTimeStatusRenderer":{"text":{"simpleText":"3:33"}}}]}},"metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Subscribed Video"},"lines":[{"lineRenderer":{"items":[{"lineItemRenderer":{"text":{"simpleText":"Channel One"}}},{"lineItemRenderer":{"text":{"simpleText":"1.2M views"}}}]}}]}}}}]}}}}]}}}}}}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/player" },
+            200u16,
+            r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny 4K","author":"Blender","lengthSeconds":"635"},"streamingData":{"hlsManifestUrl":"https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8"}}"#,
+        )
+
+        let sr = search("big buck bunny", .None, 8)?
+        assert sr.len() == 1
+        assert sr[0].video_id == "aqz-KE-bpKQ"
+        assert sr[0].title == "Big Buck Bunny 4K"
+        assert sr[0].channel == "Blender"
+        assert sr[0].duration_text == "10:35"
+
+        let feed = browse_feed(.Subscriptions, "at-live-1", 10)?
+        assert feed.len() == 1
+        assert feed[0].video_id == "dQw4w9WgXcQ"
+        assert feed[0].title == "Subscribed Video"
+        assert feed[0].channel == "Channel One"
+        assert feed[0].duration_text == "3:33"
+
+        let stream = resolve_stream("aqz-KE-bpKQ", .None, 15.0)?
+        assert stream.title == "Big Buck Bunny 4K"
+        assert stream.hls_url.ends_with("index.m3u8")
+        assert stream.item.content_type == "application/x-mpegURL"
+        assert stream.item.start_position_secs == 15.0
+    }
+}
+
+test "YouTube Lounge TV-code pairing, BrowserChannel chunk parsing, and playback control" {
+    let chunk1 = r#"[[0,["c","SID-123","",8]],[1,["S","GSESS-456"]],[2,["nowPlaying",{"videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny","duration":"635","currentTime":"12","state":"1"}]],[3,["onVolumeChanged",{"volume":"42","muted":"false"}]]]"#
+    let framed = "${chunk1.len()}\n$chunk1\n"
+    let parsed = parse_lounge_chunks(framed)
+    assert parsed.len() == 4
+    assert parsed[0].name == "c"
+    assert parsed[1].name == "S"
+    assert parsed[2].name == "nowPlaying"
+    assert parsed[3].name == "onVolumeChanged"
+
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/lounge/pairing/get_screen" },
+            200u16,
+            r#"{"screen":{"name":"Apple TV YouTube","screenId":"scr-1","loungeToken":"ltok-1"}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/lounge/pairing/get_screen_availability" },
+            200u16,
+            r#"{"screens":[{"status":"online"}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/lounge/bc/bind" },
+            200u16,
+            framed,
+        )
+
+        let screen = pair_tv_code("123 456 789 012")?
+        assert screen.name == "Apple TV YouTube"
+        assert screen.screen_id == "scr-1"
+        assert screen.lounge_token == "ltok-1"
+        assert check_screen_online(screen.lounge_token)?
+
+        let sess = LoungeSession.connect(screen)?
+        assert sess.sid == "SID-123"
+        assert sess.gsession == "GSESS-456"
+        assert sess.last_status.state == .Playing
+        assert sess.last_status.volume == .Some(42u32)
+
+        sess.play_video("dQw4w9WgXcQ", "", 30)?
+        assert sess.current_video_id == "dQw4w9WgXcQ"
+        sess.pause()?
+        assert sess.last_status.state == .Paused
+        sess.resume()?
+        assert sess.last_status.state == .Playing
+        sess.seek(90.0)?
+        sess.set_volume(25u32)?
+        assert sess.last_status.volume == .Some(25u32)
+        sess.stop()?
+        assert sess.last_status.state == .Stopped
+        sess.disconnect()
+    }
+}

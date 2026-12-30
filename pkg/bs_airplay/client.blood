@@ -437,10 +437,13 @@ pub fn encode_play_v2_plist(
 pub fn encode_rtsp_setup_plist(
     session_uuid: str,
     timing_port: u16,
+    correlation_uuid: str = "",
 ) -> Vec<u8> fails { bs_core.StreamError } {
+    let corr = if correlation_uuid.is_empty() { session_uuid.clone() } else { correlation_uuid.clone() }
     let pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = [
         ("deviceID", .String("AA:BB:CC:DD:EE:FF")),
         ("sessionUUID", .String(session_uuid.clone())),
+        ("sessionCorrelationUUID", .String(corr)),
     ]
     if timing_port > 0u16 {
         pairs.push(("timingPort", .Integer(timing_port.to_i64())))
@@ -1182,6 +1185,7 @@ pub fn pair_pin_finish(
 pub linear struct AirPlaySession {
     priv fd: std.os.Fd
     priv event_fd: Option<std.os.Fd>
+    priv timing_fd: Option<std.os.Fd>
     priv event_cipher: Option<HapCipher>
     priv event_rx_wire: std.bytes.Bytes
     priv event_rx_plain: std.bytes.Bytes
@@ -1218,7 +1222,8 @@ priv fn close_optional_fd(move opt_fd: Option<std.os.Fd>) needs { std.sys.Net } 
 
 /// Closes the AirPlay control session and any associated event channel socket.
 pub fn AirPlaySession.close(move s: AirPlaySession) needs { std.sys.Net } {
-    let AirPlaySession { fd, event_fd, .. } = move s
+    let AirPlaySession { fd, event_fd, timing_fd, .. } = move s
+    close_optional_fd(move timing_fd)
     close_optional_fd(move event_fd)
     std.sys.Net.close_quiet(move fd)
 }
@@ -1231,11 +1236,17 @@ priv fn AirPlaySession.send_http(
     extra_headers: Vec<(str, str)>,
     body: [u8],
 ) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let has_ua = false
+    for h in extra_headers {
+        if bs_core.eq_ascii_case(h.0, "user-agent") { has_ua = true }
+    }
     let headers: Vec<(str, str)> = [
         ("Host", "${s.host}:${s.port}"),
-        ("User-Agent", "AirPlay/550.10"),
         ("X-Apple-Session-ID", s.session_id.clone()),
     ]
+    if !has_ua {
+        headers.push(("User-Agent", "AirPlay/870.14.1"))
+    }
     for h in extra_headers {
         headers.push(h.clone())
     }
@@ -1257,7 +1268,7 @@ priv fn AirPlaySession.send_rtsp(
         ("DACP-ID", s.dacp_id.clone()),
         ("Active-Remote", "${s.active_remote}"),
         ("Client-Instance", s.dacp_id.clone()),
-        ("User-Agent", "AirPlay/550.10"),
+        ("User-Agent", "AirPlay/870.14.1"),
         ("X-Apple-Session-ID", s.session_id.clone()),
     ]
     for h in extra_headers {
@@ -1296,14 +1307,34 @@ priv fn AirPlaySession.ensure_rtsp_session(
         | rand[3].to_u32()
     let local_ip = try {
         let addrs = std.sys.Net.local_addrs()?
-        if !addrs.is_empty() { addrs[0].text() } else { s.host.clone() }
+        let chosen = ""
+        for a in addrs {
+            let t = a.text()
+            if !t.starts_with("127.") && !t.contains(":") {
+                chosen = t
+                break
+            }
+        }
+        if !chosen.is_empty() { chosen } else if !addrs.is_empty() { addrs[0].text() } else { s.host.clone() }
     } catch {
         std.sys.IoError { .. } => s.host.clone()
     }
     s.rtsp_uri = "rtsp://$local_ip/$sid_num"
 
-    let setup_uuid = ascii_upper(generate_uuid_v4()?)
-    let setup_body = encode_rtsp_setup_plist(setup_uuid, 0u16)?
+    let timing_port: u16 = 0u16
+    if (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))) is .Ok(tfd) {
+        let tp = (try std.sys.Net.local_port(tfd)).ok() ?? 0u16
+        if tp > 0u16 {
+            timing_port = tp
+            let old_t = std.mem.replace(mut s.timing_fd, .Some(move tfd))
+            close_optional_fd(move old_t)
+        } else {
+            std.sys.Net.close_quiet(move tfd)
+        }
+    }
+
+    let corr_uuid = ascii_upper(generate_uuid_v4()?)
+    let setup_body = encode_rtsp_setup_plist(s.session_id, timing_port, corr_uuid)?
     let setup_resp = s.send_rtsp(
         "SETUP",
         s.rtsp_uri.clone(),
@@ -1324,12 +1355,18 @@ priv fn AirPlaySession.ensure_rtsp_session(
             | neotales.darwin.plist.PlistError.CyclicReference => .None
         }
         if ep_opt is .Some(ep) && ep > 0 && ep <= 65535 {
-            let _ = try {
-                s.connect_event_channel(ep.to_u16())?
-                true
-            } catch {
-                bs_core.StreamError.Network(_) | bs_core.StreamError.Timeout(_) => false,
-                _ => ?,
+            let attempt: u64 = 0
+            while attempt < 3 {
+                let ok_ev = try {
+                    s.connect_event_channel(ep.to_u16())?
+                    true
+                } catch {
+                    bs_core.StreamError.Network(_) | bs_core.StreamError.Timeout(_) => false,
+                    _ => ?,
+                }
+                if ok_ev { break }
+                attempt += 1
+                std.sys.Clock.sleep(std.time.millis(150i64))
             }
         }
     }
@@ -1384,6 +1421,7 @@ priv fn AirPlaySession.send_command_body(
     stream_id: i64,
     body: [u8],
 ) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    s.cseq += 1
     s.send_http(
         "POST",
         "/command",
@@ -1392,6 +1430,7 @@ priv fn AirPlaySession.send_command_body(
             ("User-Agent", "AirPlay/870.14.1"),
             ("X-Apple-ProtocolVersion", "1"),
             ("X-Apple-StreamID", "$stream_id"),
+            ("CSeq", "${s.cseq}"),
         ],
         body,
     )?
@@ -1412,11 +1451,12 @@ priv fn finalize_authenticated_session(
 ) -> AirPlaySession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
     let session = {
         errdefer std.sys.Net.close_quiet(move fd)
-        let session_id = generate_uuid_v4()?
+        let session_id = ascii_upper(generate_uuid_v4()?)
         let (dacp_id, active_remote) = generate_rtsp_ids()?
         AirPlaySession {
             fd: move fd,
             event_fd: .None,
+            timing_fd: .None,
             event_cipher: .None,
             event_rx_wire: std.bytes.Bytes.new(),
             event_rx_plain: std.bytes.Bytes.new(),
@@ -1466,7 +1506,7 @@ priv fn finalize_authenticated_session(
 
     if mode == .Auto {
         if session.info is .Some(info) {
-            if info.features.unified_media_control && !info.features.video_v1 {
+            if info.features.unified_media_control {
                 session.active_mode = .PlayQueue
             }
         }
@@ -1706,6 +1746,10 @@ priv fn AirPlaySession.play_via_queue(
         fail .Protocol("AirPlay setRate(1.0) rejected with HTTP ${rate_resp.status_code}")
     }
     s.current_rate = 1.0
+    let _ = try { s.drain_events(300)?; true } catch {
+        bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+        _ => ?,
+    }
 }
 
 /// Starts playback of `item` over `/play` (classic) or Unified Media Control
@@ -1842,6 +1886,87 @@ pub fn AirPlaySession.stop(
         fail .Protocol("AirPlay /stop rejected with HTTP ${resp.status_code}")
     }
     s.current_rate = 0.0
+}
+
+/// Drains and acknowledges (`200 OK`) any pending receiver-initiated event-channel
+/// requests on `event_fd` for up to `wait_ms` milliseconds (`0` = non-blocking poll).
+priv fn AirPlaySession.drain_events(
+    mut s: AirPlaySession,
+    wait_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    let .Some(efd) = std.mem.take(mut s.event_fd) else { return }
+    defer {
+        let old = std.mem.replace(mut s.event_fd, .Some(move efd))
+        close_optional_fd(move old)
+    }
+
+    let first_pass = true
+    while first_pass || std.sys.Clock.now() < deadline_ns {
+        first_pass = false
+        if std.mem.take(mut s.event_cipher) is .Some(ec) {
+            if s.event_rx_wire.len() >= 2 {
+                let _ = ec.decrypt_into(mut s.event_rx_wire, mut s.event_rx_plain)?
+            }
+            s.event_cipher = .Some(ec)
+        }
+        while s.event_rx_plain.len() > 0 {
+            let .Some(ev_req) = try_parse_event_request(s.event_rx_plain.view_of())? else {
+                break
+            }
+            s.event_rx_plain.consume(ev_req.consumed)
+            let reply_plain = build_event_reply(ev_req)
+            if std.mem.take(mut s.event_cipher) is .Some(ec) {
+                let enc_reply = ec.encrypt(reply_plain)
+                s.event_cipher = .Some(ec)
+                let write_dl = std.sys.Clock.now() + 2_000_000_000u64
+                let _ = try { write_all_timed(efd, enc_reply, write_dl)?; true } catch {
+                    bs_core.StreamError.Network(_) | bs_core.StreamError.Timeout(_) => false,
+                    _ => ?,
+                }
+            }
+        }
+        if wait_ms == 0 || std.sys.Clock.now() >= deadline_ns {
+            // Try one non-blocking read to drain any already-buffered bytes.
+            let got_nb: bool = try {
+                let n = std.sys.Net.recv_upto(efd, mut s.event_rx_wire, 16384)?
+                n > 0
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !got_nb { break }
+            continue
+        }
+        let got = try {
+            read_some_timed(efd, mut s.event_rx_wire, deadline_ns)?
+        } catch {
+            bs_core.StreamError.Timeout(_) => break,
+            bs_core.StreamError.Network(_) => break,
+            e => fail e,
+        }
+        if !got { break }
+    }
+}
+
+/// Sends an AirPlay 2 `POST /feedback` heartbeat and acknowledges any pending
+/// inbound event-channel messages so Apple TV / Smart TV receivers keep the session alive.
+pub fn AirPlaySession.keepalive(
+    mut s: AirPlaySession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue && s.rtsp_ready {
+        let empty: [u8; 0] = []
+        let _ = try {
+            let _ = s.send_rtsp("POST", "/feedback", [], empty)?
+            true
+        } catch {
+            bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+            e => fail e,
+        }
+        let _ = try { s.drain_events(20)?; true } catch {
+            bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+            _ => ?,
+        }
+    }
 }
 
 /// Polls the AirPlay 2 event channel for a `playbackInfo` response matching `message_id`,

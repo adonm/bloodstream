@@ -309,6 +309,17 @@ pub fn DeviceProfile.chromecast() -> DeviceProfile {
     }
 }
 
+pub fn DeviceProfile.youtube_lounge() -> DeviceProfile {
+    DeviceProfile {
+        max_resolution: .P2160,
+        allow_hevc: true,
+        allow_av1: true,
+        allow_hdr: true,
+        allow_mkv: false,
+        prefer_mp4: true,
+    }
+}
+
 pub fn DeviceProfile.supports_quality(p: DeviceProfile, q: Quality) -> bool {
     if q.codec == .Some(.Hevc) && !p.allow_hevc { return false }
     if q.codec == .Some(.Av1) && !p.allow_av1 { return false }
@@ -362,6 +373,7 @@ pub enum CastProtocol {
     Dlna,
     GoogleCast,
     AirPlay,
+    YouTubeLounge,
 }
 
 pub fn CastProtocol.label(p: CastProtocol) -> str {
@@ -369,6 +381,7 @@ pub fn CastProtocol.label(p: CastProtocol) -> str {
         .Dlna => "dlna",
         .GoogleCast => "googlecast",
         .AirPlay => "airplay",
+        .YouTubeLounge => "youtube",
     }
 }
 

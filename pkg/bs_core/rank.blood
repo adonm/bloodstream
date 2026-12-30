@@ -79,11 +79,15 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
         if profile.allow_hdr { score += 120 } else { score -= 250 }
     }
 
-    // Prefer MP4/H264 slightly when receiver prefers MP4 (e.g. AirPlay).
+    // Strongly prefer MP4/H264 when receiver requires MP4/HLS (e.g. AirPlay cannot play MKV).
     if profile.prefer_mp4 {
         let lower = ascii_lower(rel.name)
-        if lower.contains("mp4") { score += 150 }
-        if rel.quality.codec == .Some(.H264) { score += 100 }
+        if lower.contains("mp4") || lower.contains("m4v") || lower.contains("mov") {
+            score += 1_500
+        } else if !profile.supports_container(.Mkv) && lower.contains("mkv") {
+            score -= 1_200
+        }
+        if rel.quality.codec == .Some(.H264) { score += 150 }
     }
 
     // Avoid ultra-bloated remuxes over Wi-Fi unless requested, still keep high quality high.
