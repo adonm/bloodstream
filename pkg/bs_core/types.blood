@@ -204,12 +204,48 @@ pub fn Codec.label(c: Codec) -> str {
     }
 }
 
+/// Audio codec parsed from a release name.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AudioCodec {
+    Aac,
+    Ac3,
+    Eac3,
+    Flac,
+    Alac,
+    Dts,
+    TrueHd,
+    Opus,
+}
+
+pub fn AudioCodec.label(c: AudioCodec) -> str {
+    match c {
+        .Aac => "aac",
+        .Ac3 => "ac3",
+        .Eac3 => "eac3",
+        .Flac => "flac",
+        .Alac => "alac",
+        .Dts => "dts",
+        .TrueHd => "truehd",
+        .Opus => "opus",
+    }
+}
+
+/// Returns `true` if Apple TV `AVPlayer` decodes this audio codec natively in fMP4/HLS.
+pub fn AudioCodec.is_apple_native(c: AudioCodec) -> bool {
+    match c {
+        .Aac | .Ac3 | .Eac3 | .Flac | .Alac => true,
+        .Dts | .TrueHd | .Opus => false,
+    }
+}
+
 /// Quality metadata parsed from a release name.
 @derive(Copy, Eq, Show, std.Json)
 pub struct Quality {
     pub resolution: Option<Resolution> = .None
     pub codec: Option<Codec> = .None
+    pub audio: Option<AudioCodec> = .None
     pub hdr: bool = false
+    pub hi10p: bool = false
     pub cam: bool = false
     pub remux: bool = false
 }
@@ -276,6 +312,7 @@ pub struct DeviceProfile {
     pub allow_hdr: bool = true
     pub allow_mkv: bool = true
     pub prefer_mp4: bool = false
+    pub allow_dts: bool = true
 }
 
 pub fn DeviceProfile.dlna_4k() -> DeviceProfile {
@@ -290,8 +327,7 @@ pub fn DeviceProfile.dlna_4k() -> DeviceProfile {
 }
 
 pub fn DeviceProfile.airplay() -> DeviceProfile {
-    // Torrent HEVC MP4s almost always carry the 'hev1' FourCC (and Atmos/DTS audio) rather than
-    // Apple's required 'hvc1', causing Apple TV AVPlayer to refuse playback. Prefer H.264 MP4.
+    // Direct (non-remuxed) AirPlay: avoid raw MKV and raw hev1 HEVC MP4s.
     DeviceProfile {
         max_resolution: .P2160,
         allow_hevc: false,
@@ -299,6 +335,22 @@ pub fn DeviceProfile.airplay() -> DeviceProfile {
         allow_hdr: false,
         allow_mkv: false,
         prefer_mp4: true,
+        allow_dts: false,
+    }
+}
+
+/// Apple TV 4K / AirPlay 2 profile when backed by `bs_remux` (MKV/MP4 -> HLS VOD fMP4):
+/// unlocks MKV, 4K HEVC 8/10-bit (`hev1` -> `hvc1`), and HDR10 while steering away from
+/// DTS/TrueHD-only audio and H.264 10-bit (Hi10P).
+pub fn DeviceProfile.airplay_remux() -> DeviceProfile {
+    DeviceProfile {
+        max_resolution: .P2160,
+        allow_hevc: true,
+        allow_av1: false,
+        allow_hdr: true,
+        allow_mkv: true,
+        prefer_mp4: false,
+        allow_dts: false,
     }
 }
 
@@ -328,6 +380,7 @@ pub fn DeviceProfile.supports_quality(p: DeviceProfile, q: Quality) -> bool {
     if q.codec == .Some(.Hevc) && !p.allow_hevc { return false }
     if q.codec == .Some(.Av1) && !p.allow_av1 { return false }
     if q.codec == .Some(.Vp9) && !p.allow_mkv { return false }
+    if q.hi10p && !p.allow_dts { return false }
     true
 }
 

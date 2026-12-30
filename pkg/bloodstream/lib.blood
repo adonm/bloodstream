@@ -47,6 +47,14 @@ pub fn profile_for_device(device: bs_core.CastDevice) -> bs_core.DeviceProfile {
     }
 }
 
+/// Returns the `DeviceProfile` for `device` when backed by the `bs_remux` HLS fMP4 remuxer.
+pub fn profile_for_device_remux(device: bs_core.CastDevice) -> bs_core.DeviceProfile {
+    match device.protocol {
+        .AirPlay => bs_core.DeviceProfile.airplay_remux(),
+        _ => profile_for_device(device),
+    }
+}
+
 /// Parses a natural-language watch query into a clean title string and optional `Episode`.
 ///
 /// Examples:

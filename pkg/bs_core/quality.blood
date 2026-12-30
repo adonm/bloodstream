@@ -30,11 +30,13 @@ pub fn parse_quality(name: str) -> Quality {
     let tags = tokenize_tags(name)
     let q = Quality {}
     let saw_dv = false
+    let saw_10bit = false
     for i in 0..tags.len() {
         let tag = tags[i]
         let next = if i + 1 < tags.len() { tags[i + 1] } else { "" }
         let res: Option<Resolution> = .None
         let codec: Option<Codec> = .None
+        let audio: Option<AudioCodec> = .None
         match tag {
             "2160p" | "4k" | "uhd" => res = .Some(.P2160),
             "1080p" | "1080i" | "fhd" => res = .Some(.P1080),
@@ -53,6 +55,25 @@ pub fn parse_quality(name: str) -> Quality {
                     codec = .Some(.H264)
                 }
             }
+            "hi10p" | "hi10" => q.hi10p = true,
+            "10bit" => saw_10bit = true,
+            "ddp" | "ddp5" | "ddp51" | "ddp2" | "ddp20" | "ddp7" | "ddp71" | "ddplus" | "eac3" | "ec3" => {
+                audio = .Some(.Eac3)
+            }
+            "dd" => {
+                if next == "plus" {
+                    audio = .Some(.Eac3)
+                } else if next == "5" || next == "2" {
+                    audio = .Some(.Ac3)
+                }
+            }
+            "ac3" | "dd5" | "dd51" | "dd2" | "dd20" | "dolbydigital" => audio = .Some(.Ac3),
+            "aac" | "aac2" | "aac20" | "aac5" | "aac51" => audio = .Some(.Aac),
+            "flac" => audio = .Some(.Flac),
+            "alac" => audio = .Some(.Alac),
+            "dts" | "dtshd" | "dtsx" | "dtsma" | "dtshdma" => audio = .Some(.Dts),
+            "truehd" => audio = .Some(.TrueHd),
+            "opus" => audio = .Some(.Opus),
             "hdr" | "hdr10" | "hdr10plus" | "dovi" => q.hdr = true,
             "dolby" => if next == "vision" { q.hdr = true },
             "dv" => saw_dv = true,
@@ -62,9 +83,22 @@ pub fn parse_quality(name: str) -> Quality {
         }
         if q.resolution.is_none() { q.resolution = res }
         if q.codec.is_none() { q.codec = codec }
+        if audio is .Some(ac) {
+            // Prefer recording an Apple-native compatibility audio track when a release lists both
+            // (e.g. "TrueHD.Atmos.AC3" or "DTS-HD.AAC").
+            match q.audio {
+                .None => q.audio = .Some(ac),
+                .Some(prev) => if !prev.is_apple_native() && ac.is_apple_native() {
+                    q.audio = .Some(ac)
+                },
+            }
+        }
     }
     if saw_dv && (q.resolution == .Some(.P2160) || q.codec == .Some(.Hevc)) {
         q.hdr = true
+    }
+    if saw_10bit && q.codec == .Some(.H264) {
+        q.hi10p = true
     }
     q
 }
@@ -74,6 +108,7 @@ pub fn format_quality(q: Quality) -> str {
     let parts: Vec<str> = []
     if q.resolution is .Some(r) { parts.push(r.label()) }
     if q.codec is .Some(c) { parts.push(c.label()) }
+    if q.audio is .Some(a) { parts.push(a.label()) }
     if q.hdr { parts.push("hdr") }
     if q.remux { parts.push("remux") }
     if q.cam { parts.push("cam") }

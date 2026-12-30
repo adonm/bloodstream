@@ -15,6 +15,14 @@ pub const MAX_PROXY_CHUNK_BYTES: u64 = 2 * 1024 * 1024
 /// Maximum subtitle body size (4 MiB).
 pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024
 
+/// Companion WebVTT subtitle registered alongside a remuxed HLS stream.
+@derive(Eq, Show)
+pub struct ProxySubtitleRef {
+    pub url: str
+    pub language: str
+    pub label: str
+}
+
 /// Registered upstream media or subtitle target.
 @derive(Eq, Show)
 pub struct ProxyEntry {
@@ -26,6 +34,8 @@ pub struct ProxyEntry {
     pub is_subtitle: bool = false
     pub convert_srt_to_vtt: bool = false
     pub filter_hls_h264: bool = false
+    pub remux_hls: bool = false
+    pub remux_subtitles: Vec<ProxySubtitleRef> = []
 }
 
 /// Parsed incoming proxy route.
@@ -33,6 +43,7 @@ pub struct ProxyEntry {
 pub enum ProxyRoute {
     Media { token: str, filename: str },
     Subtitle { token: str, filename: str },
+    Remux { token: str, resource: str },
 }
 
 /// Internal mutex-guarded registry state.
@@ -195,6 +206,94 @@ pub fn ProxyRegistry.register_hls_h264(
     "$base/bloodstream/media/$token/${bs_core.url_encode_component(clean_name)}"
 }
 
+/// Registers an upstream MKV/MP4 video stream for on-the-fly pure-Blood HLS VOD fMP4 remuxing
+/// at `<base_lan_url>/bloodstream/remux/<token>/master.m3u8`.
+pub fn ProxyRegistry.register_remux_hls(
+    reg: ProxyRegistry,
+    upstream_url: str,
+    filename: str,
+    content_type: str,
+    size_bytes: u64,
+    base_lan_url: str,
+    subtitles: Vec<ProxySubtitleRef> = [],
+) -> str {
+    let clean_name = if filename.is_empty() { "video.mkv" } else { bs_core.basename(filename) }
+    let token = reg.state.with { mut st =>
+        st.counter += 1
+        let tok = "r${st.counter}"
+        st.entries.insert(tok.clone(), ProxyEntry {
+            token: tok.clone(),
+            upstream_url: upstream_url.clone(),
+            filename: clean_name.clone(),
+            content_type: content_type.clone(),
+            size_bytes,
+            is_subtitle: false,
+            convert_srt_to_vtt: false,
+            filter_hls_h264: false,
+            remux_hls: true,
+            remux_subtitles: subtitles.clone(),
+        })
+        tok
+    }
+    let base = strip_trailing_slash(base_lan_url)
+    "$base/bloodstream/remux/$token/master.m3u8"
+}
+
+/// Rewrites an upstream MKV/MP4 `MediaItem` (and its companion subtitles as WebVTT) into a
+/// LAN HLS VOD fMP4 remux master playlist URL for Apple TV AirPlay playback.
+pub fn ProxyRegistry.rewrite_media_item_remux_hls(
+    reg: ProxyRegistry,
+    item: bs_core.MediaItem,
+    base_lan_url: str,
+) -> bs_core.MediaItem {
+    let ext = match bs_core.file_type_of(item.url) {
+        .Some(ft) => ft.ext,
+        .None => if item.content_type.contains("matroska") { "mkv" } else { "mp4" },
+    }
+    let media_name = "${sanitize_filename(item.title)}.$ext"
+    let proxied_subs: Vec<bs_core.SubtitleTrack> = []
+    let sub_refs: Vec<ProxySubtitleRef> = []
+    for sub in item.subtitles {
+        let sub_url = reg.register_subtitle(
+            sub.url,
+            "${sanitize_filename(item.title)}.${sub.language}.${sub.format}",
+            sub.format,
+            true,
+            base_lan_url,
+        )
+        proxied_subs.push(bs_core.SubtitleTrack {
+            url: sub_url.clone(),
+            language: sub.language.clone(),
+            label: sub.label.clone(),
+            format: "vtt",
+        })
+        sub_refs.push(ProxySubtitleRef {
+            url: sub_url,
+            language: sub.language.clone(),
+            label: sub.label.clone(),
+        })
+    }
+    let master_url = reg.register_remux_hls(
+        item.url,
+        media_name,
+        item.content_type,
+        item.size_bytes,
+        base_lan_url,
+        sub_refs,
+    )
+    bs_core.MediaItem {
+        url: master_url,
+        fallback_url: .None,
+        title: item.title.clone(),
+        content_type: "application/x-mpegURL",
+        size_bytes: item.size_bytes,
+        duration_secs: item.duration_secs,
+        is_film: item.is_film,
+        start_position_secs: item.start_position_secs,
+        subtitles: proxied_subs,
+    }
+}
+
 pub fn ProxyRegistry.lookup(reg: ProxyRegistry, token: str) -> Option<ProxyEntry> {
     reg.state.with { mut st => st.entries.get_cloned(token) }
 }
@@ -272,6 +371,20 @@ pub fn ProxyRegistry.rewrite_media_item(
 pub fn parse_route(path: str) -> Option<ProxyRoute> {
     let media_prefix = "/bloodstream/media/"
     let sub_prefix = "/bloodstream/sub/"
+    let remux_prefix = "/bloodstream/remux/"
+    if path.starts_with(remux_prefix) {
+        let rest = path[remux_prefix.len()..path.len()].clone()
+        return match bs_core.split_byte(rest, '/') {
+            .Some(pair) => {
+                if pair.0.is_empty() || pair.1.is_empty() {
+                    .None
+                } else {
+                    .Some(.Remux { token: pair.0, resource: pair.1 })
+                }
+            }
+            .None => .None,
+        }
+    }
     if path.starts_with(media_prefix) {
         let rest = path[media_prefix.len()..path.len()].clone()
         return match bs_core.split_byte(rest, '/') {
@@ -374,9 +487,13 @@ pub fn handle_request(reg: ProxyRegistry, req: http.Request) -> http.Response ne
     let .Some(route) = parse_route(path_str) else {
         return http.Response.text(404u16, "not a bloodstream proxy route")
     }
+    if route is .Remux { .. } {
+        return http.Response.text(501u16, "remux route requires bs_remux handler")
+    }
     let token = match route {
         .Media { token, .. } => token,
         .Subtitle { token, .. } => token,
+        .Remux { token, .. } => token,
     }
     let .Some(entry) = reg.lookup(token) else {
         return http.Response.text(404u16, "unknown proxy token")

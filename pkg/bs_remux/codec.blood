@@ -1,0 +1,587 @@
+/// Codec bitstream helpers: RFC 6381 HLS codec strings, AVC/HEVC profile & parameter-set
+/// handling (`hev1` -> `hvc1`), AAC AudioSpecificConfig synthesis, AC-3 `dac3`, E-AC-3 `dec3`,
+/// FLAC `dfLa`, and ALAC config parsing.
+namespace bs_remux
+
+/// Big-endian bit cursor over a byte slice.
+@derive(Copy)
+priv struct BitCursor {
+    pos: u64 = 0u64
+}
+
+priv fn BitCursor.read_bits(mut c: BitCursor, data: [u8], count: u64) -> Option<u64> {
+    if count == 0u64 {
+        return .Some(0u64)
+    }
+    if count > 64u64 || c.pos + count > data.len() * 8u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for _ in 0u64..count {
+        let byte_idx = c.pos / 8u64
+        let bit_shift = 7u64 - (c.pos % 8u64)
+        let bit = ((data[byte_idx] >> bit_shift.to_u8()) & 1u8).to_u64()
+        val = (val << 1u64) | bit
+        c.pos += 1u64
+    }
+    .Some(val)
+}
+
+priv fn BitCursor.skip_bits(mut c: BitCursor, data: [u8], count: u64) -> bool {
+    if c.pos + count > data.len() * 8u64 {
+        return false
+    }
+    c.pos += count
+    true
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn hex2_lower(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(hex_digit_lower((v >> 4u8) & 0x0Fu8))
+    b.push_byte(hex_digit_lower(v & 0x0Fu8))
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn hex_u32_upper_unpadded(v: u32) -> str {
+    if v == 0u32 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u32 {
+        digits.push(hex_digit_upper((x & 0x0Fu32).to_u8()))
+        x = x >> 4u32
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex_u8_upper_unpadded(v: u8) -> str {
+    hex_u32_upper_unpadded(v.to_u32())
+}
+
+/// Formats an RFC 6381 H.264 codec string (`avc1.PPCCLL`) from an `avcC` record.
+pub fn avc_codec_string(avcc: [u8]) -> str {
+    if avcc.len() < 4u64 {
+        return "avc1.640028"
+    }
+    "avc1.${hex2_lower(avcc[1u64])}${hex2_lower(avcc[2u64])}${hex2_lower(avcc[3u64])}"
+}
+
+/// Returns `false` for H.264 10-bit / 4:2:2 / 4:4:4 profiles that Apple hardware decoders reject.
+pub fn avc_is_8bit_apple_compatible(avcc: [u8]) -> bool {
+    if avcc.len() < 4u64 {
+        return true
+    }
+    let profile = avcc[1u64]
+    profile != 110u8 && profile != 122u8 && profile != 244u8 && profile != 44u8
+}
+
+/// Returns the NAL unit length field size in bytes (`1`, `2`, or `4`) from an `avcC` record.
+pub fn avc_nal_length_size(avcc: [u8]) -> u8 {
+    if avcc.len() < 5u64 {
+        return 4u8
+    }
+    let n = (avcc[4u64] & 0x03u8) + 1u8
+    if n == 3u8 { 4u8 } else { n }
+}
+
+/// Formats an ISO/IEC 14496-15 Annex E.3 `hvc1.*` RFC 6381 codec string from an `hvcC` record.
+pub fn hevc_codec_string(hvcc: [u8]) -> str {
+    if hvcc.len() < 13u64 {
+        return "hvc1.1.6.L120.90"
+    }
+    let b1 = hvcc[1u64]
+    let space = (b1 >> 6u8) & 0x03u8
+    let tier = (b1 >> 5u8) & 0x01u8
+    let profile_idc = b1 & 0x1Fu8
+
+    let space_prefix = match space {
+        1u8 => "A",
+        2u8 => "B",
+        3u8 => "C",
+        _ => "",
+    }
+    let compat: u32 = (hvcc[2u64].to_u32() << 24u32)
+        | (hvcc[3u64].to_u32() << 16u32)
+        | (hvcc[4u64].to_u32() << 8u32)
+        | hvcc[5u64].to_u32()
+    let rev: u32 = 0u32
+    for bit in 0u32..32u32 {
+        if ((compat >> bit) & 1u32) != 0u32 {
+            rev = rev | (1u32 << (31u32 - bit))
+        }
+    }
+    let tier_ch = if tier == 1u8 { "H" } else { "L" }
+    let level_idc = hvcc[12u64]
+
+    let last_nz: i64 = -1i64
+    for i in 0u64..6u64 {
+        if hvcc[6u64 + i] != 0u8 {
+            last_nz = i.cast_signed()
+        }
+    }
+    let out = "hvc1.${space_prefix}${profile_idc}.${hex_u32_upper_unpadded(rev)}.${tier_ch}${level_idc}"
+    if last_nz < 0i64 {
+        out.push(".0")
+    } else {
+        for i in 0u64..=(last_nz.cast_unsigned()) {
+            out.push(".")
+            out.push(hex_u8_upper_unpadded(hvcc[6u64 + i]))
+        }
+    }
+    out
+}
+
+/// Returns the NAL unit length field size in bytes (`1`, `2`, or `4`) from an `hvcC` record.
+pub fn hevc_nal_length_size(hvcc: [u8]) -> u8 {
+    if hvcc.len() < 22u64 {
+        return 4u8
+    }
+    let n = (hvcc[21u64] & 0x03u8) + 1u8
+    if n == 3u8 { 4u8 } else { n }
+}
+
+/// Returns `true` if `hvcc` carries at least one parameter set array (`numOfArrays > 0`).
+pub fn hevc_hvcc_has_param_sets(hvcc: [u8]) -> bool {
+    hvcc.len() >= 23u64 && hvcc[22u64] > 0u8
+}
+
+priv fn read_nal_len(data: [u8], pos: u64, nal_len_size: u8) -> Option<u64> {
+    let sz = nal_len_size.to_u64()
+    if pos + sz > data.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..sz {
+        acc = (acc << 8u64) | data[pos + i].to_u64()
+    }
+    .Some(acc)
+}
+
+/// Populates an empty `hvcC` (`numOfArrays == 0`, common in `hev1` MP4s) by extracting
+/// VPS (32), SPS (33), and PPS (34) NAL units from the first keyframe sample.
+pub fn hevc_populate_hvcc_from_sample(hvcc: [u8], sample: [u8], nal_len_size: u8) -> Vec<u8> {
+    if hvcc.len() < 23u64 || hvcc[22u64] > 0u8 {
+        let copy = std.bytes.Bytes.with_capacity(hvcc.len())
+        copy.push_bytes(hvcc)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let len_sz = if nal_len_size == 1u8 || nal_len_size == 2u8 || nal_len_size == 4u8 {
+        nal_len_size
+    } else {
+        4u8
+    }
+    let pos: u64 = 0u64
+    while pos + len_sz.to_u64() <= sample.len() {
+        let .Some(nlen) = read_nal_len(sample, pos, len_sz) else { break }
+        pos += len_sz.to_u64()
+        if nlen == 0u64 || pos + nlen > sample.len() { break }
+        let nal_type = (sample[pos] >> 1u8) & 0x3Fu8
+        if nal_type == 32u8 || nal_type == 33u8 || nal_type == 34u8 {
+            let nal = std.bytes.Bytes.with_capacity(nlen)
+            nal.push_bytes(sample[pos..pos + nlen])
+            let vec = std.bytes.Bytes.into_vec(move nal)
+            if nal_type == 32u8 {
+                vps.push(move vec)
+            } else if nal_type == 33u8 {
+                sps.push(move vec)
+            } else {
+                pps.push(move vec)
+            }
+        }
+        pos += nlen
+    }
+    let num_arrays: u8 = 0u8
+    if !vps.is_empty() { num_arrays += 1u8 }
+    if !sps.is_empty() { num_arrays += 1u8 }
+    if !pps.is_empty() { num_arrays += 1u8 }
+    if num_arrays == 0u8 {
+        let copy = std.bytes.Bytes.with_capacity(hvcc.len())
+        copy.push_bytes(hvcc)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let out = std.bytes.Bytes.with_capacity(hvcc.len() + 128u64)
+    out.push_bytes(hvcc[0u64..22u64])
+    out.push_byte(num_arrays)
+    if !vps.is_empty() { push_hevc_nal_array(mut out, 32u8, vps) }
+    if !sps.is_empty() { push_hevc_nal_array(mut out, 33u8, sps) }
+    if !pps.is_empty() { push_hevc_nal_array(mut out, 34u8, pps) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_hevc_nal_array(mut out: std.bytes.Bytes, nal_type: u8, nalus: Vec<Vec<u8>>) {
+    // array_completeness = 1 (bit 7), reserved = 0, NAL_unit_type = bits 5..0
+    out.push_byte(0x80u8 | (nal_type & 0x3Fu8))
+    out.push_u16_be(nalus.len().to_u16())
+    for n in nalus {
+        out.push_u16_be(n.len().to_u16())
+        out.push_bytes(n.view_of())
+    }
+}
+
+/// Strips in-band HEVC VPS(32)/SPS(33)/PPS(34) NAL units from a length-prefixed sample so
+/// `hvc1` samples strictly obey ISO/IEC 14496-15 §8.4.1.1.1 (Apple `AVPlayer` requirement).
+pub fn strip_inband_hevc_param_sets(sample: [u8], nal_len_size: u8) -> Vec<u8> {
+    strip_inband_nal_types(sample, nal_len_size, true)
+}
+
+/// Strips in-band H.264 SPS(7)/PPS(8) NAL units when converting `avc3` -> `avc1`.
+pub fn strip_inband_avc_param_sets(sample: [u8], nal_len_size: u8) -> Vec<u8> {
+    strip_inband_nal_types(sample, nal_len_size, false)
+}
+
+priv fn is_param_set_nal(first_byte: u8, is_hevc: bool) -> bool {
+    if is_hevc {
+        let nt = (first_byte >> 1u8) & 0x3Fu8
+        nt == 32u8 || nt == 33u8 || nt == 34u8
+    } else {
+        let nt = first_byte & 0x1Fu8
+        nt == 7u8 || nt == 8u8
+    }
+}
+
+priv fn strip_inband_nal_types(sample: [u8], nal_len_size: u8, is_hevc: bool) -> Vec<u8> {
+    let len_sz = if nal_len_size == 1u8 || nal_len_size == 2u8 || nal_len_size == 4u8 {
+        nal_len_size
+    } else {
+        4u8
+    }
+    let lsz = len_sz.to_u64()
+    // Fast scan to check whether any parameter-set NAL exists in this sample.
+    let found_param = false
+    let pos: u64 = 0u64
+    let valid_framing = true
+    while pos < sample.len() {
+        let .Some(nlen) = read_nal_len(sample, pos, len_sz) else {
+            valid_framing = false
+            break
+        }
+        let body_start = pos + lsz
+        if nlen == 0u64 || body_start + nlen > sample.len() {
+            valid_framing = false
+            break
+        }
+        if is_param_set_nal(sample[body_start], is_hevc) {
+            found_param = true
+        }
+        pos = body_start + nlen
+    }
+    if !valid_framing || !found_param {
+        let copy = std.bytes.Bytes.with_capacity(sample.len())
+        copy.push_bytes(sample)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let out = std.bytes.Bytes.with_capacity(sample.len())
+    let p2: u64 = 0u64
+    while p2 < sample.len() {
+        let .Some(nlen) = read_nal_len(sample, p2, len_sz) else { break }
+        let body_start = p2 + lsz
+        let next_p = body_start + nlen
+        if !is_param_set_nal(sample[body_start], is_hevc) {
+            out.push_bytes(sample[p2..next_p])
+        }
+        p2 = next_p
+    }
+    if out.is_empty() {
+        let copy = std.bytes.Bytes.with_capacity(sample.len())
+        copy.push_bytes(sample)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Formats an RFC 6381 AAC codec string (`mp4a.40.<AOT>`) from an `AudioSpecificConfig`.
+pub fn aac_codec_string(asc: [u8]) -> str {
+    if asc.is_empty() {
+        return "mp4a.40.2"
+    }
+    let c = BitCursor {}
+    let .Some(raw_aot) = c.read_bits(asc, 5u64) else { return "mp4a.40.2" }
+    let aot = if raw_aot == 31u64 {
+        match c.read_bits(asc, 6u64) {
+            .Some(ext) => 32u64 + ext,
+            .None => 2u64,
+        }
+    } else if raw_aot == 0u64 {
+        2u64
+    } else {
+        raw_aot
+    }
+    "mp4a.40.${aot}"
+}
+
+/// Synthesizes a 2-byte MPEG-4 `AudioSpecificConfig` when Matroska omits `CodecPrivate`
+/// on an `A_AAC/*` track.
+pub fn synthesize_aac_asc(sample_rate: u32, channels: u16, profile_aot: u8) -> Vec<u8> {
+    let aot = if profile_aot == 0u8 || profile_aot > 30u8 { 2u8 } else { profile_aot }
+    let freq_idx: u8 = match sample_rate {
+        96_000u32 => 0u8,
+        88_200u32 => 1u8,
+        64_000u32 => 2u8,
+        48_000u32 => 3u8,
+        44_100u32 => 4u8,
+        32_000u32 => 5u8,
+        24_000u32 => 6u8,
+        22_050u32 => 7u8,
+        16_000u32 => 8u8,
+        12_000u32 => 9u8,
+        11_025u32 => 10u8,
+        8_000u32 => 11u8,
+        7_350u32 => 12u8,
+        _ => 3u8,
+    }
+    let ch_cfg: u8 = if channels == 8u16 {
+        7u8
+    } else if channels >= 1u16 && channels <= 6u16 {
+        channels.to_u8()
+    } else {
+        2u8
+    }
+    // 5 bits AOT | 4 bits samplingFrequencyIndex | 4 bits channelConfiguration | 3 bits 0
+    let b0: u8 = (aot << 3u8) | ((freq_idx >> 1u8) & 0x07u8)
+    let b1: u8 = ((freq_idx & 0x01u8) << 7u8) | ((ch_cfg & 0x0Fu8) << 3u8)
+    [b0, b1]
+}
+
+/// Parses an AC-3 sync frame header (`0x0B77`) into the 3-byte `dac3` box payload
+/// (ETSI TS 102 366 Annex F.4).
+pub fn parse_ac3_dac3(frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 8u64 || frame[0u64] != 0x0Bu8 || frame[1u64] != 0x77u8 {
+        return .None
+    }
+    let fscod = ((frame[4u64] >> 6u8) & 0x03u8).to_u32()
+    let frmsizecod = (frame[4u64] & 0x3Fu8).to_u32()
+    let bit_rate_code = (frmsizecod >> 1u32) & 0x1Fu32
+    let bsid = ((frame[5u64] >> 3u8) & 0x1Fu8).to_u32()
+    let bsmod = (frame[5u64] & 0x07u8).to_u32()
+    if bsid > 10u32 {
+        // E-AC-3 frame, not legacy AC-3.
+        return .None
+    }
+    let cur = BitCursor { pos: 48u64 }
+    let acmod = cur.read_bits(frame, 3u64)?.to_u32()
+    if (acmod & 1u32) != 0u32 && acmod != 1u32 {
+        if !cur.skip_bits(frame, 2u64) { return .None }
+    }
+    if (acmod & 4u32) != 0u32 {
+        if !cur.skip_bits(frame, 2u64) { return .None }
+    }
+    if acmod == 2u32 {
+        if !cur.skip_bits(frame, 2u64) { return .None }
+    }
+    let lfeon = cur.read_bits(frame, 1u64)?.to_u32()
+    let packed: u32 = (fscod << 22u32)
+        | (bsid << 17u32)
+        | (bsmod << 14u32)
+        | (acmod << 11u32)
+        | (lfeon << 10u32)
+        | (bit_rate_code << 5u32)
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_u24_be(packed)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses an E-AC-3 sync frame (`0x0B77`) into `(dec3_payload, frame_samples)` per
+/// ETSI TS 102 366 Annex F.6. Handles both standalone 5.1/stereo streams and multi-substream
+/// 7.1 / Atmos packets (independent + dependent substreams).
+pub fn parse_eac3_dec3(frame: [u8]) -> Option<(Vec<u8>, u32)> {
+    if frame.len() < 8u64 || frame[0u64] != 0x0Bu8 || frame[1u64] != 0x77u8 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let found_ind = false
+    let ind_fscod: u8 = 0u8
+    let ind_bsid: u8 = 16u8
+    let ind_bsmod: u8 = 0u8
+    let ind_acmod: u8 = 2u8
+    let ind_lfeon: u8 = 0u8
+    let ind_numblks: u32 = 6u32
+    let ind_sample_rate: u32 = 48_000u32
+    let num_dep_sub: u8 = 0u8
+    let chan_loc: u16 = 0u16
+    let total_frame_bytes: u64 = 0u64
+
+    while pos + 6u64 <= frame.len() {
+        if frame[pos] != 0x0Bu8 || frame[pos + 1u64] != 0x77u8 {
+            break
+        }
+        let b2 = frame[pos + 2u64]
+        let b3 = frame[pos + 3u64]
+        let b4 = frame[pos + 4u64]
+        let b5 = frame[pos + 5u64]
+        let strmtyp = (b2 >> 6u8) & 0x03u8
+        let frmsiz_words = ((((b2 & 0x07u8).to_u64()) << 8u64) | b3.to_u64()) + 1u64
+        let sub_bytes = frmsiz_words * 2u64
+        if sub_bytes < 6u64 || pos + sub_bytes > frame.len() {
+            if !found_ind {
+                // Single-frame packet whose buffer length matches; accept header fields.
+                total_frame_bytes = frame.len()
+            } else {
+                break
+            }
+        } else {
+            total_frame_bytes += sub_bytes
+        }
+
+        let fscod = (b4 >> 6u8) & 0x03u8
+        let numblkscod = (b4 >> 4u8) & 0x03u8
+        let acmod = (b4 >> 1u8) & 0x07u8
+        let lfeon = b4 & 0x01u8
+        let bsid = (b5 >> 3u8) & 0x1Fu8
+
+        let numblks: u32 = if fscod == 3u8 {
+            6u32
+        } else {
+            match numblkscod {
+                0u8 => 1u32,
+                1u8 => 2u32,
+                2u8 => 3u32,
+                _ => 6u32,
+            }
+        }
+        let sr: u32 = match fscod {
+            0u8 => 48_000u32,
+            1u8 => 44_100u32,
+            2u8 => 32_000u32,
+            _ => match numblkscod {
+                0u8 => 24_000u32,
+                1u8 => 22_050u32,
+                2u8 => 16_000u32,
+                _ => 48_000u32,
+            },
+        }
+
+        if !found_ind && (strmtyp == 0u8 || strmtyp == 2u8) {
+            found_ind = true
+            ind_fscod = fscod
+            ind_bsid = bsid
+            ind_acmod = acmod
+            ind_lfeon = lfeon
+            ind_numblks = numblks
+            ind_sample_rate = sr
+            // Legacy AC-3 frame wrapped inside an E-AC-3 track (`bsid <= 10`).
+            if bsid <= 10u8 {
+                ind_bsmod = b5 & 0x07u8
+            }
+        } else if found_ind && strmtyp == 1u8 {
+            if num_dep_sub < 15u8 {
+                num_dep_sub += 1u8
+            }
+            // Bit 0 of byte 4+ is lfeon; for dependent substreams check optional chanmape
+            // via acmod fallback mapping to standard 9-bit chan_loc mask (ETSI F.6.2).
+            if acmod == 2u8 {
+                chan_loc = chan_loc | 0x0080u16
+            } else if acmod == 7u8 {
+                chan_loc = chan_loc | 0x00C0u16
+            }
+        }
+
+        if pos + sub_bytes > frame.len() {
+            break
+        }
+        pos += sub_bytes
+    }
+
+    if !found_ind {
+        return .None
+    }
+
+    let frame_samples = ind_numblks * 256u32
+    let denom = frame_samples.to_u64() * 125u64
+    let raw_kbps = if denom > 0u64 {
+        (total_frame_bytes * ind_sample_rate.to_u64()) / denom
+    } else {
+        192u64
+    }
+    let data_rate: u16 = if raw_kbps == 0u64 {
+        192u16
+    } else if raw_kbps > 8191u64 {
+        8191u16
+    } else {
+        raw_kbps.to_u16()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    // 13-bit data_rate | 3-bit num_ind_sub (0 => 1 independent substream)
+    out.push_u16_be(data_rate << 3u16)
+    // byte 0 of ind_sub: fscod(2) | bsid(5) | reserved(1=0)
+    out.push_byte((ind_fscod << 6u8) | ((ind_bsid & 0x1Fu8) << 1u8))
+    // byte 1 of ind_sub: asvc(1=0) | bsmod(3) | acmod(3) | lfeon(1)
+    out.push_byte(((ind_bsmod & 0x07u8) << 4u8) | ((ind_acmod & 0x07u8) << 1u8) | (ind_lfeon & 0x01u8))
+    if num_dep_sub > 0u8 {
+        // reserved(3=0) | num_dep_sub(4) | chan_loc(9)
+        let tail: u16 = ((num_dep_sub & 0x0Fu8).to_u16() << 9u16) | (chan_loc & 0x01FFu16)
+        out.push_u16_be(tail)
+    } else {
+        // reserved(3=0) | num_dep_sub(4=0) | reserved(1=0)
+        out.push_byte(0u8)
+    }
+    .Some((std.bytes.Bytes.into_vec(move out), frame_samples))
+}
+
+/// Strips the 4-byte `"fLaC"` magic from Matroska `A_FLAC` `CodecPrivate` to form the
+/// metadata-block payload expected inside an ISO-BMFF `dfLa` fullbox.
+pub fn parse_flac_dfla(codec_private: [u8]) -> Option<Vec<u8>> {
+    if codec_private.len() < 42u64 {
+        return .None
+    }
+    let start: u64 = if codec_private[0u64] == 'f'
+        && codec_private[1u64] == 'L'
+        && codec_private[2u64] == 'a'
+        && codec_private[3u64] == 'C'
+    {
+        4u64
+    } else {
+        0u64
+    }
+    if codec_private.len() - start < 38u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(codec_private.len() - start)
+    out.push_bytes(codec_private[start..codec_private.len()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Extracts the 24-byte ALACSpecificConfig from Matroska `A_ALAC` `CodecPrivate` or an
+/// MP4 `alac` child box payload.
+pub fn parse_alac_config(codec_private: [u8]) -> Option<Vec<u8>> {
+    if codec_private.len() == 24u64 {
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        out.push_bytes(codec_private)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if codec_private.len() == 28u64 {
+        // Leading 4-byte fullbox version+flags.
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        out.push_bytes(codec_private[4u64..28u64])
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if codec_private.len() >= 36u64
+        && codec_private[4u64] == 'a'
+        && codec_private[5u64] == 'l'
+        && codec_private[6u64] == 'a'
+        && codec_private[7u64] == 'c'
+    {
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        out.push_bytes(codec_private[12u64..36u64])
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    .None
+}

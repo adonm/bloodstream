@@ -53,6 +53,17 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
         score -= 6_000
     }
 
+    // Audio codec preference when target device cannot decode DTS/TrueHD/Opus (e.g. Apple TV).
+    if !profile.allow_dts {
+        if rel.quality.audio is .Some(ac) {
+            if ac.is_apple_native() {
+                score += 700
+            } else {
+                score -= 4_500
+            }
+        }
+    }
+
     // Span specificity: exact episode > single season pack > multi-season > complete.
     if want_episode is .Some(ep) {
         match rel.span {

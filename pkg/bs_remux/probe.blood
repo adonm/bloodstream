@@ -1,0 +1,669 @@
+/// Sans-I/O range-driven `ProbeSession` and top-level remux orchestration.
+///
+/// Works identically for in-memory buffers (`probe_from_bytes` /
+/// `build_media_segment_from_bytes`) and remote multi-gigabyte HTTP files streamed over a
+/// byte-range cache (`ProbeSession` -> `next_request` / `feed` -> `build_media_segment`).
+namespace bs_remux
+
+priv const INITIAL_PROBE_BYTES: u64 = 262_144u64
+priv const MKV_META_PROBE_BYTES: u64 = 131_072u64
+priv const MKV_CUES_PROBE_BYTES: u64 = 1_048_576u64
+priv const MKV_TAIL_SCAN_BYTES: u64 = 524_288u64
+priv const MKV_AUDIO_PROBE_BYTES: u64 = 262_144u64
+priv const MAX_MOOV_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_CUES_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_PROBE_STEPS: u32 = 32u32
+
+@derive(Copy)
+priv enum ProbeKind {
+    Detect,
+    Matroska,
+    IsoBmff,
+    Ready,
+}
+
+/// Sans-I/O state machine that incrementally requests byte ranges until a `RemuxPlan` is ready.
+pub struct ProbeSession {
+    priv total_size: u64
+    priv config: RemuxConfig
+    priv kind: ProbeKind = .Detect
+    priv steps: u32 = 0u32
+    priv pending_req: Option<ByteSpan> = .None
+    priv ready_plan: Option<RemuxPlan> = .None
+
+    // Matroska probe state
+    priv mkv_seg_data_offset: u64 = 0u64
+    priv mkv_info_pos: Option<u64> = .None
+    priv mkv_tracks_pos: Option<u64> = .None
+    priv mkv_cues_pos: Option<u64> = .None
+    priv mkv_cues_abs: Option<u64> = .None
+    priv mkv_extra_seek_heads: Vec<u64> = []
+    priv mkv_seek_head_cursor: u64 = 0u64
+    priv mkv_info: Option<MkvInfo> = .None
+    priv mkv_tracks: Option<SelectedMkvTracks> = .None
+    priv mkv_cues: Option<Vec<MkvCuePoint>> = .None
+    priv mkv_tried_tail_scan: bool = false
+    priv mkv_first_cluster_abs: Option<u64> = .None
+    priv mkv_audio_probed: bool = false
+
+    // ISO-BMFF probe state
+    priv mp4_scan_offset: u64 = 0u64
+    priv mp4_parsed_moov: Option<ParsedMoov> = .None
+    priv mp4_waiting_keyframe: bool = false
+}
+
+/// Creates a new sans-I/O probe session for a media file of `total_size` bytes.
+pub fn ProbeSession.new(
+    total_size: u64,
+    config: RemuxConfig = RemuxConfig {},
+) -> ProbeSession {
+    let init_len = std.num.min(total_size, INITIAL_PROBE_BYTES)
+    ProbeSession {
+        total_size,
+        config,
+        pending_req: .Some(ByteSpan { offset: 0u64, length: init_len }),
+    }
+}
+
+/// Returns the next required byte range or the completed `RemuxPlan`.
+pub fn ProbeSession.next_request(s: ProbeSession) -> ProbeStep fails { bs_core.StreamError } {
+    if s.ready_plan is .Some(plan) {
+        return .Ready(plan.clone())
+    }
+    if s.pending_req is .Some(span) {
+        return .NeedRange(span)
+    }
+    fail .Protocol("ProbeSession reached invalid state with no pending request or ready plan")
+}
+
+/// Feeds a fetched byte slice starting at `offset` into the probe session.
+pub fn ProbeSession.feed(
+    mut s: ProbeSession,
+    offset: u64,
+    data: [u8],
+) fails { bs_core.StreamError } {
+    if s.ready_plan.is_some() {
+        return
+    }
+    s.steps += 1u32
+    if s.steps > MAX_PROBE_STEPS {
+        fail .Protocol("media remux probe exceeded maximum round-trip limit")
+    }
+    if data.is_empty() {
+        fail .Protocol("media remux probe received empty byte range at offset ${offset}")
+    }
+
+    match s.kind {
+        .Detect => {
+            if offset != 0u64 {
+                fail .Protocol("initial probe feed must start at offset 0")
+            }
+            if data.len() >= 4u64
+                && data[0u64] == 0x1Au8
+                && data[1u64] == 0x45u8
+                && data[2u64] == 0xDFu8
+                && data[3u64] == 0xA3u8
+            {
+                s.kind = .Matroska
+                feed_mkv_initial(mut s, data)?
+            } else if looks_like_mp4(data) {
+                s.kind = .IsoBmff
+                feed_mp4_chunk(mut s, offset, data)?
+            } else {
+                fail .Unsupported("unsupported media container (expected Matroska MKV or ISO-BMFF MP4)")
+            }
+        }
+        .Matroska => feed_mkv_followup(mut s, offset, data)?,
+        .IsoBmff => feed_mp4_chunk(mut s, offset, data)?,
+        .Ready => (),
+    }
+}
+
+priv fn feed_mkv_initial(mut s: ProbeSession, data: [u8]) fails { bs_core.StreamError } {
+    let .Some(ebml_el) = read_ebml_elem(data, 0u64) else {
+        fail .Protocol("malformed EBML header")
+    }
+    let .Some(ebml_end) = ebml_el.end_offset else {
+        fail .Protocol("EBML header has unknown size")
+    }
+    if ebml_el.id != EBML_ID_HEADER || ebml_end >= data.len() {
+        fail .Protocol("missing Matroska Segment after EBML header")
+    }
+    let .Some(seg_el) = read_ebml_elem(data, ebml_end) else {
+        fail .Protocol("malformed Matroska Segment header")
+    }
+    if seg_el.id != EBML_ID_SEGMENT {
+        fail .Protocol("expected Matroska Segment element")
+    }
+    s.mkv_seg_data_offset = seg_el.data_offset
+
+    // Scan top-level Segment elements already visible inside the initial window.
+    scan_mkv_elements_in_window(mut s, 0u64, data, seg_el.data_offset)?
+    advance_mkv_probe(mut s, 0u64, data)?
+}
+
+priv fn scan_mkv_elements_in_window(
+    mut s: ProbeSession,
+    win_offset: u64,
+    data: [u8],
+    start_abs: u64,
+) fails { bs_core.StreamError } {
+    if start_abs < win_offset { return }
+    let pos = start_abs - win_offset
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let elem_abs = win_offset + pos
+        let rel_pos = if elem_abs >= s.mkv_seg_data_offset {
+            elem_abs - s.mkv_seg_data_offset
+        } else {
+            0u64
+        }
+
+        if el.id == EBML_ID_CLUSTER {
+            if s.mkv_first_cluster_abs.is_none() {
+                s.mkv_first_cluster_abs = .Some(elem_abs)
+            }
+            // Stop scanning forward once we hit Clusters (unless we have an explicit size and want Info/Tracks).
+            break
+        }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() {
+            // Element starts here but extends past our current window: record its position so
+            // `advance_mkv_probe` fetches its full span.
+            if el.id == EBML_ID_INFO && s.mkv_info_pos.is_none() {
+                s.mkv_info_pos = .Some(rel_pos)
+            } else if el.id == EBML_ID_TRACKS && s.mkv_tracks_pos.is_none() {
+                s.mkv_tracks_pos = .Some(rel_pos)
+            } else if el.id == EBML_ID_CUES && s.mkv_cues_pos.is_none() {
+                s.mkv_cues_pos = .Some(rel_pos)
+                s.mkv_cues_abs = .Some(elem_abs)
+            }
+            break
+        }
+        let body = data[el.data_offset..end]
+        if el.id == EBML_ID_SEEK_HEAD {
+            merge_mkv_seek_head(mut s, parse_mkv_seek_head(body))
+        } else if el.id == EBML_ID_INFO && s.mkv_info.is_none() {
+            s.mkv_info = .Some(parse_mkv_info(body))
+        } else if el.id == EBML_ID_TRACKS && s.mkv_tracks.is_none() {
+            let raw = parse_mkv_tracks(body)
+            s.mkv_tracks = .Some(select_mkv_tracks(raw.view_of())?)
+        } else if el.id == EBML_ID_CUES && s.mkv_cues.is_none() {
+            s.mkv_cues = .Some(parse_mkv_cues(body))
+            s.mkv_cues_abs = .Some(elem_abs)
+        }
+        pos = end
+    }
+}
+
+priv fn merge_mkv_seek_head(mut s: ProbeSession, sh: MkvSeekPositions) {
+    if s.mkv_info_pos.is_none() && sh.info_pos.is_some() {
+        s.mkv_info_pos = sh.info_pos
+    }
+    if s.mkv_tracks_pos.is_none() && sh.tracks_pos.is_some() {
+        s.mkv_tracks_pos = sh.tracks_pos
+    }
+    if s.mkv_cues_pos.is_none() && sh.cues_pos.is_some() {
+        s.mkv_cues_pos = sh.cues_pos
+    }
+    for ep in sh.extra_seek_heads {
+        if !s.mkv_extra_seek_heads.contains(ep) {
+            s.mkv_extra_seek_heads.push(ep)
+        }
+    }
+}
+
+priv fn feed_mkv_followup(mut s: ProbeSession, offset: u64, data: [u8]) fails { bs_core.StreamError } {
+    // Check if we were waiting on an AC-3/E-AC-3 first audio frame probe.
+    if s.mkv_info.is_some() && s.mkv_tracks.is_some() && s.mkv_cues.is_some() && !s.mkv_audio_probed {
+        try_probe_mkv_audio_in_window(mut s, data)?
+        s.mkv_audio_probed = true
+        finalize_mkv_plan(mut s)?
+        return
+    }
+
+    // Check if this chunk starts directly on a requested element (SeekHead / Info / Tracks / Cues).
+    if read_ebml_elem(data, 0u64) is .Some(el) {
+        if el.id == EBML_ID_SEEK_HEAD || el.id == EBML_ID_INFO || el.id == EBML_ID_TRACKS || el.id == EBML_ID_CUES {
+            if el.end_offset is .Some(end) {
+                if end > data.len() {
+                    let cap = if el.id == EBML_ID_CUES { MAX_CUES_BYTES } else { 4u64 * 1024u64 * 1024u64 }
+                    if end > cap {
+                        fail .Protocol("Matroska metadata element exceeds safety limit (${end} bytes)")
+                    }
+                    let want = std.num.min(end, s.total_size - offset)
+                    s.pending_req = .Some(ByteSpan { offset, length: want })
+                    return
+                }
+                let body = data[el.data_offset..end]
+                if el.id == EBML_ID_SEEK_HEAD {
+                    merge_mkv_seek_head(mut s, parse_mkv_seek_head(body))
+                } else if el.id == EBML_ID_INFO {
+                    s.mkv_info = .Some(parse_mkv_info(body))
+                } else if el.id == EBML_ID_TRACKS {
+                    let raw = parse_mkv_tracks(body)
+                    s.mkv_tracks = .Some(select_mkv_tracks(raw.view_of())?)
+                } else if el.id == EBML_ID_CUES {
+                    s.mkv_cues = .Some(parse_mkv_cues(body))
+                    s.mkv_cues_abs = .Some(offset)
+                }
+                advance_mkv_probe(mut s, offset, data)?
+                return
+            }
+        }
+    }
+
+    // Tail scan fallback for `Cues` element (`1C 53 BB 6B`).
+    if s.mkv_cues.is_none() && s.mkv_tried_tail_scan {
+        if find_ebml_id_4(data, 0x1Cu8, 0x53u8, 0xBBu8, 0x6Bu8) is .Some(rel) {
+            if read_ebml_elem(data, rel) is .Some(cel) {
+                if cel.end_offset is .Some(cend) {
+                    if cend <= data.len() {
+                        s.mkv_cues = .Some(parse_mkv_cues(data[cel.data_offset..cend]))
+                        s.mkv_cues_abs = .Some(offset + rel)
+                    } else if cend - rel <= MAX_CUES_BYTES {
+                        let abs_cues = offset + rel
+                        s.mkv_cues_abs = .Some(abs_cues)
+                        s.pending_req = .Some(ByteSpan {
+                            offset: abs_cues,
+                            length: std.num.min(cend - rel, s.total_size - abs_cues),
+                        })
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    advance_mkv_probe(mut s, offset, data)?
+}
+
+priv fn find_ebml_id_4(data: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u64> {
+    if data.len() < 4u64 { return .None }
+    for i in 0u64..(data.len() - 3u64) {
+        if data[i] == b0 && data[i + 1u64] == b1 && data[i + 2u64] == b2 && data[i + 3u64] == b3 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn try_probe_mkv_audio_in_window(mut s: ProbeSession, data: [u8]) fails { bs_core.StreamError } {
+    let .Some(trks) = s.mkv_tracks else { return }
+    let .Some(aud) = trks.audio else { return }
+    let ts_scale = match s.mkv_info {
+        .Some(inf) => inf.timestamp_scale_ns,
+        .None => 1_000_000u64,
+    }
+    let .Some((frame, first_pts)) = probe_mkv_first_audio_frame(data, aud, ts_scale)? else {
+        return
+    }
+    let updated_aud = aud.clone()
+    updated_aud.base_pts_ticks = first_pts
+    if updated_aud.codec == .Ac3 {
+        if parse_ac3_dac3(frame.view_of()) is .Some(dac3) {
+            updated_aud.codec_config = dac3
+        }
+    } else if updated_aud.codec == .Eac3 {
+        if parse_eac3_dec3(frame.view_of()) is .Some((dec3, fs)) {
+            updated_aud.codec_config = dec3
+            updated_aud.frame_samples = fs
+        }
+    }
+    let updated_trks = trks.clone()
+    updated_trks.audio = .Some(updated_aud)
+    s.mkv_tracks = .Some(updated_trks)
+}
+
+priv fn advance_mkv_probe(mut s: ProbeSession, last_off: u64, last_data: [u8]) fails { bs_core.StreamError } {
+    // 1. Follow any secondary SeekHead if Info/Tracks/Cues offset is still missing.
+    if (s.mkv_info.is_none() && s.mkv_info_pos.is_none())
+        || (s.mkv_tracks.is_none() && s.mkv_tracks_pos.is_none())
+        || (s.mkv_cues.is_none() && s.mkv_cues_pos.is_none())
+    {
+        if s.mkv_seek_head_cursor < s.mkv_extra_seek_heads.len() {
+            let rel = s.mkv_extra_seek_heads[s.mkv_seek_head_cursor]
+            s.mkv_seek_head_cursor += 1u64
+            let abs_pos = s.mkv_seg_data_offset + rel
+            if abs_pos < s.total_size {
+                s.pending_req = .Some(ByteSpan {
+                    offset: abs_pos,
+                    length: std.num.min(MKV_META_PROBE_BYTES, s.total_size - abs_pos),
+                })
+                return
+            }
+        }
+    }
+
+    // 2. Fetch Info if missing.
+    if s.mkv_info.is_none() {
+        if s.mkv_info_pos is .Some(rel) {
+            let abs_pos = s.mkv_seg_data_offset + rel
+            if abs_pos < s.total_size {
+                s.pending_req = .Some(ByteSpan {
+                    offset: abs_pos,
+                    length: std.num.min(MKV_META_PROBE_BYTES, s.total_size - abs_pos),
+                })
+                return
+            }
+        }
+        // Fallback default Info if omitted.
+        s.mkv_info = .Some(MkvInfo {})
+    }
+
+    // 3. Fetch Tracks if missing.
+    if s.mkv_tracks.is_none() {
+        if s.mkv_tracks_pos is .Some(rel) {
+            let abs_pos = s.mkv_seg_data_offset + rel
+            if abs_pos < s.total_size {
+                s.pending_req = .Some(ByteSpan {
+                    offset: abs_pos,
+                    length: std.num.min(MKV_META_PROBE_BYTES, s.total_size - abs_pos),
+                })
+                return
+            }
+        }
+        fail .Protocol("Matroska file is missing Tracks element")
+    }
+
+    // 4. Fetch Cues if missing.
+    if s.mkv_cues.is_none() {
+        if s.mkv_cues_pos is .Some(rel) {
+            let abs_pos = s.mkv_seg_data_offset + rel
+            if abs_pos < s.total_size {
+                s.mkv_cues_abs = .Some(abs_pos)
+                s.pending_req = .Some(ByteSpan {
+                    offset: abs_pos,
+                    length: std.num.min(MKV_CUES_PROBE_BYTES, s.total_size - abs_pos),
+                })
+                return
+            }
+        }
+        if !s.mkv_tried_tail_scan && s.total_size > INITIAL_PROBE_BYTES {
+            s.mkv_tried_tail_scan = true
+            let tail_len = std.num.min(MKV_TAIL_SCAN_BYTES, s.total_size)
+            s.pending_req = .Some(ByteSpan {
+                offset: s.total_size - tail_len,
+                length: tail_len,
+            })
+            return
+        }
+        fail .Unsupported("Matroska file has no Cues index for HLS segmentation")
+    }
+
+    // 5. If audio is AC-3 / E-AC-3 (or we want exact first-frame probe), inspect Cluster 0.
+    if !s.mkv_audio_probed {
+        if s.mkv_tracks is .Some(trks) && trks.needs_audio_frame_probe {
+            // Try probing inside `last_data` if it already covers the first cluster.
+            if s.mkv_first_cluster_abs is .Some(fc) {
+                if fc >= last_off && fc < last_off + last_data.len() {
+                    try_probe_mkv_audio_in_window(mut s, last_data[fc - last_off..last_data.len()])?
+                    if s.mkv_tracks is .Some(t2) && t2.audio is .Some(a2) && !a2.codec_config.is_empty() {
+                        s.mkv_audio_probed = true
+                        finalize_mkv_plan(mut s)?
+                        return
+                    }
+                }
+            }
+            // Otherwise request the start of the first video cue cluster.
+            let probe_abs = match s.mkv_first_cluster_abs {
+                .Some(fc) => fc,
+                .None => match s.mkv_cues {
+                    .Some(cs) if !cs.is_empty() => s.mkv_seg_data_offset + cs[0u64].cluster_pos,
+                    _ => s.mkv_seg_data_offset,
+                },
+            }
+            if probe_abs < s.total_size {
+                s.pending_req = .Some(ByteSpan {
+                    offset: probe_abs,
+                    length: std.num.min(MKV_AUDIO_PROBE_BYTES, s.total_size - probe_abs),
+                })
+                return
+            }
+        }
+        s.mkv_audio_probed = true
+    }
+
+    finalize_mkv_plan(mut s)?
+}
+
+priv fn finalize_mkv_plan(mut s: ProbeSession) fails { bs_core.StreamError } {
+    let .Some(info) = s.mkv_info else { fail .Protocol("missing Matroska Info") }
+    let .Some(trks) = s.mkv_tracks else { fail .Protocol("missing Matroska Tracks") }
+    let .Some(cues) = s.mkv_cues else { fail .Unsupported("missing Matroska Cues") }
+
+    if trks.had_unsupported_audio_only {
+        fail .Unsupported("Matroska audio codec is not Apple-compatible (e.g. DTS/TrueHD/Opus without an AAC/AC-3/E-AC-3 track)")
+    }
+    if trks.audio is .Some(aud) {
+        if (aud.codec == .Ac3 && aud.codec_config.len() < 3u64)
+            || (aud.codec == .Eac3 && aud.codec_config.len() < 5u64)
+        {
+            fail .Protocol("failed to extract AC-3/E-AC-3 frame header from Matroska stream")
+        }
+    }
+
+    // Stop the final segment before trailing Cues when Cues lives at the end of the file.
+    let media_end = match s.mkv_cues_abs {
+        .Some(cabs) if cabs > s.mkv_seg_data_offset + 1024u64 && cabs < s.total_size => cabs,
+        _ => s.total_size,
+    }
+    let dur_secs = info.duration_secs()
+    let segments = build_mkv_segment_plans(
+        cues.view_of(),
+        trks.video.source_track_id,
+        s.mkv_seg_data_offset,
+        info.timestamp_scale_ns,
+        dur_secs,
+        media_end,
+        s.config,
+    )?
+
+    let final_dur = if dur_secs > 0.0 {
+        dur_secs
+    } else {
+        let sum: f64 = 0.0
+        for seg in segments { sum += seg.duration_secs }
+        sum
+    }
+    let bw = estimate_bandwidth_bps(s.total_size, final_dur)
+
+    s.ready_plan = .Some(RemuxPlan {
+        container: .Matroska,
+        total_size: s.total_size,
+        duration_secs: final_dur,
+        bandwidth_bps: bw,
+        video: trks.video.clone(),
+        audio: trks.audio.clone(),
+        segments,
+        mkv: .Some(MkvIndex {
+            segment_data_offset: s.mkv_seg_data_offset,
+            timestamp_scale_ns: info.timestamp_scale_ns,
+            media_end_offset: media_end,
+        }),
+    })
+    s.pending_req = .None
+    s.kind = .Ready
+}
+
+priv fn feed_mp4_chunk(mut s: ProbeSession, offset: u64, data: [u8]) fails { bs_core.StreamError } {
+    if s.mp4_waiting_keyframe {
+        let .Some(pm) = s.mp4_parsed_moov else {
+            fail .Protocol("internal MP4 probe state error")
+        }
+        let updated_video = pm.video.clone()
+        let populated = hevc_populate_hvcc_from_sample(
+            updated_video.codec_config.view_of(),
+            data,
+            updated_video.nal_length_size,
+        )
+        updated_video.codec_config = populated.clone()
+        updated_video.codec_string = hevc_codec_string(populated.view_of())
+        let updated_pm = pm.clone()
+        updated_pm.video = updated_video
+        s.mp4_parsed_moov = .Some(updated_pm)
+        s.mp4_waiting_keyframe = false
+        finalize_mp4_plan(mut s)?
+        return
+    }
+
+    // Walk top-level ISO-BMFF boxes starting from `s.mp4_scan_offset`.
+    let win_end = offset + data.len()
+    while s.mp4_scan_offset < s.total_size {
+        if s.mp4_scan_offset < offset || s.mp4_scan_offset + 8u64 > win_end {
+            let rem = s.total_size - s.mp4_scan_offset
+            s.pending_req = .Some(ByteSpan {
+                offset: s.mp4_scan_offset,
+                length: std.num.min(rem, INITIAL_PROBE_BYTES),
+            })
+            return
+        }
+        let rel = s.mp4_scan_offset - offset
+        let rem_file = s.total_size - s.mp4_scan_offset
+        let .Some(hdr) = read_mp4_box_header(data, rel, rem_file) else {
+            // Could be a 16-byte largesize header straddling end of window.
+            if win_end - s.mp4_scan_offset < 16u64 && rem_file >= 16u64 {
+                s.pending_req = .Some(ByteSpan {
+                    offset: s.mp4_scan_offset,
+                    length: std.num.min(rem_file, INITIAL_PROBE_BYTES),
+                })
+                return
+            }
+            fail .Protocol("malformed ISO-BMFF top-level box at offset ${s.mp4_scan_offset}")
+        }
+        if hdr.box_type == fourcc('m', 'o', 'o', 'v') {
+            if hdr.total_size > MAX_MOOV_BYTES {
+                fail .Protocol("MP4 moov box exceeds safety limit (${hdr.total_size} bytes)")
+            }
+            let moov_end = s.mp4_scan_offset + hdr.total_size
+            if moov_end > win_end {
+                s.pending_req = .Some(ByteSpan {
+                    offset: s.mp4_scan_offset,
+                    length: std.num.min(hdr.total_size, rem_file),
+                })
+                return
+            }
+            let moov_body = data[rel + hdr.header_size..rel + hdr.total_size]
+            let pm = parse_mp4_moov(moov_body)?
+            // If `hev1` MP4 had empty `hvcC`, fetch first video keyframe to populate `hvcC`.
+            if pm.video.codec == .Hevc && !hevc_hvcc_has_param_sets(pm.video.codec_config.view_of()) {
+                if pm.first_video_sample_span is .Some(span) && span.length > 0u64 {
+                    s.mp4_parsed_moov = .Some(pm)
+                    s.mp4_waiting_keyframe = true
+                    s.pending_req = .Some(span)
+                    return
+                }
+            }
+            s.mp4_parsed_moov = .Some(pm)
+            finalize_mp4_plan(mut s)?
+            return
+        }
+        if hdr.total_size == 0u64 || s.mp4_scan_offset > std.u64.MAX - hdr.total_size {
+            fail .Protocol("invalid ISO-BMFF box size at offset ${s.mp4_scan_offset}")
+        }
+        s.mp4_scan_offset += hdr.total_size
+    }
+    fail .Protocol("MP4 file contains no moov box")
+}
+
+priv fn finalize_mp4_plan(mut s: ProbeSession) fails { bs_core.StreamError } {
+    let .Some(pm) = s.mp4_parsed_moov else { fail .Protocol("missing parsed moov") }
+    let segments = build_mp4_segment_plans(pm.index, s.config)?
+    let final_dur = if pm.duration_secs > 0.0 {
+        pm.duration_secs
+    } else {
+        let sum: f64 = 0.0
+        for seg in segments { sum += seg.duration_secs }
+        sum
+    }
+    let bw = estimate_bandwidth_bps(s.total_size, final_dur)
+    s.ready_plan = .Some(RemuxPlan {
+        container: .IsoBmff,
+        total_size: s.total_size,
+        duration_secs: final_dur,
+        bandwidth_bps: bw,
+        video: pm.video.clone(),
+        audio: pm.audio.clone(),
+        segments,
+        mp4: .Some(pm.index.clone()),
+    })
+    s.pending_req = .None
+    s.kind = .Ready
+}
+
+priv fn estimate_bandwidth_bps(total_size: u64, duration_secs: f64) -> u64 {
+    if duration_secs <= 0.1 || total_size == 0u64 {
+        return 8_000_000u64
+    }
+    let bps = std.f64.round((total_size.to_f64() * 8.0) / duration_secs).to_u64()
+    if bps < 500_000u64 { 500_000u64 } else { bps }
+}
+
+/// Probes a complete in-memory MKV or MP4 byte slice into a `RemuxPlan`.
+pub fn probe_from_bytes(
+    data: [u8],
+    config: RemuxConfig = RemuxConfig {},
+) -> RemuxPlan fails { bs_core.StreamError } {
+    let sess = ProbeSession.new(data.len(), config)
+    loop {
+        match sess.next_request()? {
+            .Ready(plan) => return plan,
+            .NeedRange(span) => {
+                if span.offset >= data.len() {
+                    fail .Protocol("probe requested out-of-bounds offset ${span.offset}")
+                }
+                let end = std.num.min(span.offset + span.length, data.len())
+                sess.feed(span.offset, data[span.offset..end])?
+            }
+        }
+    }
+}
+
+/// Builds fMP4 media segment `seg_idx` from `plan` and the caller-fetched `ByteSlice` chunks
+/// covering `plan.segment_byte_spans(seg_idx)`.
+pub fn build_media_segment(
+    plan: RemuxPlan,
+    seg_idx: u64,
+    chunks: [ByteSlice],
+) -> Vec<u8> fails { bs_core.StreamError } {
+    if seg_idx >= plan.segments.len() {
+        fail .InvalidInput("segment index ${seg_idx} out of range")
+    }
+    let demuxed = match plan.container {
+        .Matroska => {
+            let seg = plan.segments[seg_idx]
+            if seg.byte_spans.is_empty() {
+                fail .Protocol("Matroska segment ${seg_idx} has no byte span")
+            }
+            let sp = seg.byte_spans[0u64]
+            let .Some(seg_bytes) = read_from_slices(chunks, sp.offset, sp.length) else {
+                fail .Protocol("missing Matroska segment bytes at offset ${sp.offset} (len ${sp.length})")
+            }
+            demux_mkv_segment_clusters(plan, seg_bytes.view_of())?
+        }
+        .IsoBmff => extract_mp4_segment_samples(plan, seg_idx, chunks)?,
+    }
+    build_media_segment_from_samples(plan, seg_idx, demuxed)?
+}
+
+/// Convenience helper that builds segment `seg_idx` directly from a complete in-memory file buffer.
+pub fn build_media_segment_from_bytes(
+    plan: RemuxPlan,
+    seg_idx: u64,
+    full_file: [u8],
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let .Some(spans) = plan.segment_byte_spans(seg_idx) else {
+        fail .InvalidInput("segment index ${seg_idx} out of range")
+    }
+    let slices: Vec<ByteSlice> = []
+    for sp in spans {
+        if sp.offset >= full_file.len() {
+            fail .Protocol("segment byte span ${sp.offset} exceeds buffer len ${full_file.len()}")
+        }
+        let end = std.num.min(sp.offset + sp.length, full_file.len())
+        let b = std.bytes.Bytes.with_capacity(end - sp.offset)
+        b.push_bytes(full_file[sp.offset..end])
+        slices.push(ByteSlice { offset: sp.offset, data: std.bytes.Bytes.into_vec(move b) })
+    }
+    build_media_segment(plan, seg_idx, slices.view_of())?
+}

@@ -151,3 +151,47 @@ test "extract_info_hash handles hex and base32 magnet links" {
     // RFC 4648 base32 for 20 zero bytes is 32 'A's
     assert extract_info_hash("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") == .Some("0000000000000000000000000000000000000000")
 }
+
+test "parse_quality and rank_releases prefer Apple-native audio and reject DTS/Hi10P on airplay_remux" {
+    let q_ddp = parse_quality("Movie.2024.2160p.WEB-DL.DDP5.1.HDR.HEVC.mkv")
+    assert q_ddp.resolution == .Some(.P2160)
+    assert q_ddp.codec == .Some(.Hevc)
+    assert q_ddp.audio == .Some(.Eac3)
+    assert q_ddp.hdr
+    assert !q_ddp.hi10p
+
+    let q_dts = parse_quality("Movie.2024.2160p.BluRay.DTS-HD.MA.5.1.x265.mkv")
+    assert q_dts.audio == .Some(.Dts)
+
+    let q_dual = parse_quality("Movie.2024.2160p.BluRay.TrueHD.Atmos.AC3.x265.mkv")
+    assert q_dual.audio == .Some(.Ac3)
+
+    let q_hi10 = parse_quality("[Group] Anime - 01 [1080p 10bit x264 AAC].mkv")
+    assert q_hi10.hi10p
+
+    let ap = DeviceProfile.airplay_remux()
+    assert ap.allow_mkv && ap.allow_hevc && ap.allow_hdr && !ap.allow_dts
+    assert ap.supports_quality(q_ddp)
+    assert !ap.supports_quality(q_hi10)
+
+    let rels: Vec<Release> = [
+        Release {
+            name: "Movie.2024.2160p.BluRay.DTS-HD.MA.5.1.x265.mkv",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "",
+            seeders: 200,
+            quality: q_dts,
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.2160p.WEB-DL.DDP5.1.HDR.HEVC.mkv",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "",
+            seeders: 40,
+            quality: q_ddp,
+            cached: .Some(true),
+        },
+    ]
+    let ranked = rank_releases(rels, .None, ap)
+    assert ranked[0].info_hash == "2222222222222222222222222222222222222222"
+}

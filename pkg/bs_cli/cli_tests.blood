@@ -51,6 +51,11 @@ test "parse_args handles discover, info, account, search, resolve, cast, pair-ai
         queue_if_uncached: false,
         timeout_ms: 10_000,
     }
+    assert parse_args(["remux", "/tmp/in.mkv", "/tmp/out", "--seg-secs", "4"])? == .Remux {
+        input_path: "/tmp/in.mkv",
+        output_dir: "/tmp/out",
+        seg_secs: 4,
+    }
     assert parse_args(["pair-airplay", "192.168.8.135", "--out", "/tmp/atv.json"])? == .PairAirPlay {
         host: "192.168.8.135",
         port: 7000,

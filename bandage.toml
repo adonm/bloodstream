@@ -10,6 +10,7 @@ public_packages = [
     "bs_airplay",
     "bs_proxy",
     "bs_youtube",
+    "bs_remux",
     "bloodstream",
 ]
 
@@ -34,6 +35,7 @@ deny = [
     "bs_airplay",
     "bs_proxy",
     "bs_youtube",
+    "bs_remux",
     "bloodstream",
     "bs_cli",
     "http",
@@ -73,6 +75,10 @@ deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_prox
 [[boundary]]
 from = "bs_proxy"
 deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_youtube", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_remux"
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bs_youtube", "bloodstream", "bs_cli", "http", "tls", "tls12", "proto", "xml", "dns_wire", "neotales.darwin.plist"]
 
 [[boundary]]
 from = "bs_youtube"
