@@ -826,28 +826,76 @@ pub fn mp4_sample_byte_span(tbl: Mp4TrackTable, target_idx: u64) -> Option<ByteS
     .None
 }
 
-/// Computes the byte spans covering samples `[start_idx, end_idx)` of `tbl` (one span per chunk).
-priv fn mp4_range_chunk_spans(tbl: Mp4TrackTable, start_idx: u64, end_idx: u64, mut out: Vec<ByteSpan>) {
+@derive(Copy)
+priv struct Mp4ChunkCursor {
+    chunk_idx: u64 = 0u64
+    stsc_idx: u64 = 0u64
+    sample_i: u64 = 0u64
+}
+
+/// Seeks directly to the chunk containing `target_sample` in O(`stsc.len()`) time.
+priv fn mp4_seek_chunk_for_sample(tbl: Mp4TrackTable, target_sample: u64) -> Mp4ChunkCursor {
+    let n_chunks = tbl.chunk_offsets.len()
+    let n_stsc = tbl.stsc.len()
+    if n_chunks == 0u64 || n_stsc == 0u64 {
+        return Mp4ChunkCursor {}
+    }
+    let sample_i: u64 = 0u64
+    for si in 0u64..n_stsc {
+        let start_chunk = if tbl.stsc[si].first_chunk >= 1u32 {
+            (tbl.stsc[si].first_chunk - 1u32).to_u64()
+        } else {
+            0u64
+        }
+        let end_chunk = if si + 1u64 < n_stsc && tbl.stsc[si + 1u64].first_chunk >= 1u32 {
+            std.num.min((tbl.stsc[si + 1u64].first_chunk - 1u32).to_u64(), n_chunks)
+        } else {
+            n_chunks
+        }
+        if start_chunk >= end_chunk { continue }
+        let spc = tbl.stsc[si].samples_per_chunk.to_u64()
+        if spc == 0u64 { continue }
+        let run_chunks = end_chunk - start_chunk
+        let run_samples = run_chunks * spc
+        if target_sample < sample_i + run_samples {
+            let off_chunks = (target_sample - sample_i) / spc
+            return Mp4ChunkCursor {
+                chunk_idx: start_chunk + off_chunks,
+                stsc_idx: si,
+                sample_i: sample_i + off_chunks * spc,
+            }
+        }
+        sample_i += run_samples
+    }
+    Mp4ChunkCursor { chunk_idx: n_chunks, stsc_idx: n_stsc - 1u64, sample_i }
+}
+
+/// Appends byte spans covering `[start_idx, end_idx)` of `tbl`, advancing `cur` so planning
+/// all segments stays strictly O(total_chunks + segments) even for 20+ GB feature films.
+priv fn mp4_range_chunk_spans_cursor(
+    tbl: Mp4TrackTable,
+    start_idx: u64,
+    end_idx: u64,
+    mut cur: Mp4ChunkCursor,
+    mut out: Vec<ByteSpan>,
+) {
     if start_idx >= end_idx || tbl.stsc.is_empty() || tbl.chunk_offsets.is_empty() {
         return
     }
     let clamped_end = std.num.min(end_idx, tbl.sample_count)
-    let sample_i: u64 = 0u64
     let n_chunks = tbl.chunk_offsets.len()
-    let stsc_idx: u64 = 0u64
-    for chunk_idx in 0u64..n_chunks {
-        if sample_i >= clamped_end { break }
-        let chunk_num_1 = chunk_idx + 1u64
-        while stsc_idx + 1u64 < tbl.stsc.len() && tbl.stsc[stsc_idx + 1u64].first_chunk.to_u64() <= chunk_num_1 {
-            stsc_idx += 1u64
+    while cur.chunk_idx < n_chunks && cur.sample_i < clamped_end {
+        let chunk_num_1 = cur.chunk_idx + 1u64
+        while cur.stsc_idx + 1u64 < tbl.stsc.len() && tbl.stsc[cur.stsc_idx + 1u64].first_chunk.to_u64() <= chunk_num_1 {
+            cur.stsc_idx += 1u64
         }
-        let spc = tbl.stsc[stsc_idx].samples_per_chunk.to_u64()
-        let chunk_end_sample = std.num.min(sample_i + spc, tbl.sample_count)
+        let spc = tbl.stsc[cur.stsc_idx].samples_per_chunk.to_u64()
+        let chunk_end_sample = std.num.min(cur.sample_i + spc, tbl.sample_count)
         if chunk_end_sample > start_idx {
-            let take_start = std.num.max(start_idx, sample_i)
+            let take_start = std.num.max(start_idx, cur.sample_i)
             let take_end = std.num.min(clamped_end, chunk_end_sample)
-            let off = tbl.chunk_offsets[chunk_idx]
-            for j in sample_i..take_start {
+            let off = tbl.chunk_offsets[cur.chunk_idx]
+            for j in cur.sample_i..take_start {
                 off += mp4_sample_size(tbl, j)
             }
             let len: u64 = 0u64
@@ -858,7 +906,13 @@ priv fn mp4_range_chunk_spans(tbl: Mp4TrackTable, start_idx: u64, end_idx: u64, 
                 out.push(ByteSpan { offset: off, length: len })
             }
         }
-        sample_i = chunk_end_sample
+        // Only advance past a chunk once the next segment can no longer share it.
+        if chunk_end_sample <= clamped_end {
+            cur.sample_i = chunk_end_sample
+            cur.chunk_idx += 1u64
+        } else {
+            break
+        }
     }
 }
 
@@ -963,6 +1017,8 @@ pub fn build_mp4_segment_plans(
 
     let segments: Vec<SegmentPlan> = []
     let prev_audio_end: u64 = 0u64
+    let v_cur = Mp4ChunkCursor {}
+    let a_cur = Mp4ChunkCursor {}
     for i in 0u64..chosen_starts.len() {
         let v_start = chosen_starts[i]
         let v_end = if i + 1u64 < chosen_starts.len() {
@@ -994,9 +1050,9 @@ pub fn build_mp4_segment_plans(
         }
 
         let raw_spans: Vec<ByteSpan> = []
-        mp4_range_chunk_spans(vt, v_start, v_end, mut raw_spans)
+        mp4_range_chunk_spans_cursor(vt, v_start, v_end, mut v_cur, mut raw_spans)
         if idx.audio is .Some(at) && a_end > a_start {
-            mp4_range_chunk_spans(at, a_start, a_end, mut raw_spans)
+            mp4_range_chunk_spans_cursor(at, a_start, a_end, mut a_cur, mut raw_spans)
         }
         let spans = coalesce_spans(raw_spans, config.max_coalesce_gap_bytes)
 
@@ -1123,18 +1179,20 @@ priv fn extract_track_samples(
         for s1 in tbl.stss {
             if s1 >= 1u32 {
                 let s0 = (s1 - 1u32).to_u64()
-                if s0 >= start_idx && s0 < clamped_end {
+                if s0 >= clamped_end { break }
+                if s0 >= start_idx {
                     sync_arr[s0 - start_idx] = true
                 }
             }
         }
     }
 
-    // Walk chunks to pull exact payload bytes for `[start_idx, clamped_end)`.
-    let sample_i: u64 = 0u64
-    let stsc_idx: u64 = 0u64
+    // Jump straight to the chunk containing `start_idx` in O(stsc.len()) time.
+    let cur = mp4_seek_chunk_for_sample(tbl, start_idx)
+    let sample_i = cur.sample_i
+    let stsc_idx = cur.stsc_idx
     let n_chunks = tbl.chunk_offsets.len()
-    for chunk_idx in 0u64..n_chunks {
+    for chunk_idx in cur.chunk_idx..n_chunks {
         if sample_i >= clamped_end { break }
         let chunk_num_1 = chunk_idx + 1u64
         while stsc_idx + 1u64 < tbl.stsc.len() && tbl.stsc[stsc_idx + 1u64].first_chunk.to_u64() <= chunk_num_1 {
