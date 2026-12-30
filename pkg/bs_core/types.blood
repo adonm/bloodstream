@@ -292,6 +292,7 @@ pub fn Container.mimes(c: Container) -> Vec<str> {
 @derive(Copy, Eq, Show, std.Json)
 pub enum FileKind {
     Video,
+    Audio,
     Subtitle,
 }
 

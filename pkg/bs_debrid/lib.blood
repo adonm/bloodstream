@@ -82,6 +82,53 @@ pub fn resolve_from_source(
     }
 }
 
+/// Resolves an ordered audio file set (single M4B/MP3 or multi-file chapters) from one source.
+pub fn resolve_audio_from_source(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    queue_if_uncached: bool = false,
+) -> ResolvedAudio needs { http.Client } fails { bs_core.StreamError } {
+    match source.provider {
+        .Premiumize => premiumize_resolve_audio(source, candidates, queue_if_uncached)?,
+        .TorBox | .RealDebrid | .AllDebrid | .StremioAddon => {
+            fail .Unsupported("${source.provider.label()} does not yet support audiobook audio-file resolution")
+        }
+    }
+}
+
+/// Iterates enabled debrid sources in priority order to resolve ordered audio files for a book.
+pub fn resolve_audio_prioritized(
+    sources: [DebridSource],
+    candidates: Vec<bs_core.Release>,
+    queue_if_uncached: bool = false,
+) -> ResolvedAudio needs { http.Client } fails { bs_core.StreamError } {
+    let enabled: Vec<DebridSource> = []
+    for src in sources {
+        if src.enabled { enabled.push(src.clone()) }
+    }
+    if enabled.is_empty() {
+        fail .InvalidInput("no enabled debrid sources configured")
+    }
+    let last_err: Option<bs_core.StreamError> = .None
+    for src in enabled {
+        let res = try { resolve_audio_from_source(src, candidates.clone(), queue_if_uncached)? }
+        match res {
+            .Ok(audio) => return audio,
+            .Err(err) => {
+                if err is .NotCached(_) || err is .Unsupported(_) || err is .NotFound(_) {
+                    last_err = .Some(err)
+                    continue
+                }
+                last_err = .Some(err)
+            }
+        }
+    }
+    match last_err {
+        .Some(err) => fail err,
+        .None => fail .NotFound("no debrid source resolved audio files"),
+    }
+}
+
 /// Best-effort transfer deletion helper used to clean up uncached probe transfers.
 priv fn delete_transfer_best_effort(source: DebridSource, id: str) -> bool needs { http.Client } {
     try {

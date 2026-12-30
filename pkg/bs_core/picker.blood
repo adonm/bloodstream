@@ -20,6 +20,72 @@ priv fn is_video_file(path: str) -> bool {
     }
 }
 
+/// Returns true when `path` has a recognized audio extension (mp3, m4a/m4b, aac, ogg/opus, flac, wav).
+pub fn is_audio_path(path: str) -> bool {
+    match file_type_of(path) {
+        .Some(ft) => ft.kind == .Audio,
+        .None => false,
+    }
+}
+
+/// Picks all non-sample audio files in deterministic natural path order for an audiobook/podcast release.
+pub fn pick_audio_files(files: Vec<TorrentFile>) -> Vec<TorrentFile> {
+    let picked: Vec<TorrentFile> = []
+    let indices: Vec<u64> = []
+    for i in 0..files.len() {
+        if is_audio_path(files[i].path) && !is_sample_path(files[i].path) {
+            indices.push(i)
+        }
+    }
+    indices.sort_by { a, b => natural_path_cmp(files[a].path, files[b].path) }
+    for i in indices {
+        picked.push(files[i].clone())
+    }
+    picked
+}
+
+/// Case-insensitive natural comparison so `Chapter 2.mp3` sorts before `Chapter 10.mp3`.
+pub fn natural_path_cmp(a: str, b: str) -> Ordering {
+    let al = ascii_lower(a)
+    let bl = ascii_lower(b)
+    let ai: u64 = 0u64
+    let bi: u64 = 0u64
+    while ai < al.len() && bi < bl.len() {
+        let ac = al.byte(ai)
+        let bc = bl.byte(bi)
+        if is_ascii_digit(ac) && is_ascii_digit(bc) {
+            let a0 = ai
+            let b0 = bi
+            while ai < al.len() && is_ascii_digit(al.byte(ai)) { ai += 1u64 }
+            while bi < bl.len() && is_ascii_digit(bl.byte(bi)) { bi += 1u64 }
+            let sa = strip_leading_zeros(al[a0..ai])
+            let sb = strip_leading_zeros(bl[b0..bi])
+            if sa.len() != sb.len() {
+                return if sa.len() < sb.len() { .Less } else { .Greater }
+            }
+            let cmp = std.text.cmp(sa, sb)
+            if cmp != .Equal { return cmp }
+            continue
+        }
+        if ac != bc {
+            return if ac < bc { .Less } else { .Greater }
+        }
+        ai += 1u64
+        bi += 1u64
+    }
+    if ai < al.len() { return .Greater }
+    if bi < bl.len() { return .Less }
+    std.text.cmp(a, b)
+}
+
+priv fn strip_leading_zeros(s: view str) -> view str {
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() && s.byte(i) == '0' {
+        i += 1u64
+    }
+    s[i..s.len()]
+}
+
 priv fn is_subtitle_file(path: str) -> bool {
     match file_type_of(path) {
         .Some(ft) => ft.kind == .Subtitle,

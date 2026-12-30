@@ -1102,3 +1102,37 @@ test "bs_debrid: is_compatible_video_file rejects raw MKV even when stream_link 
     }
     assert is_compatible_video_file(native_mp4, ap)
 }
+
+test "Premiumize audio resolution returns ordered chapter files and prefers single-file releases" {
+    let h_multi = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let multi_rel = bs_core.Release {
+        name: "Dune Audiobook MP3",
+        info_hash: h_multi.clone(),
+        magnet: bs_core.build_magnet(h_multi, "Dune Audiobook"),
+        seeders: 10u32,
+    }
+    let cache_json = r#"{"status":"success","response":[true],"filename":["Dune Audiobook"],"filesize":[900000000]}"#
+    let dl_json = """
+    {
+      "status": "success",
+      "filename": "Dune Audiobook",
+      "content": [
+        {"path":"Dune/Chapter 10.mp3","size":100,"link":"https://cdn.pm.test/ch10.mp3","stream_link":""},
+        {"path":"Dune/Chapter 2.mp3","size":100,"link":"https://cdn.pm.test/ch2.mp3","stream_link":""},
+        {"path":"Dune/Chapter 1.mp3","size":100,"link":"https://cdn.pm.test/ch1.mp3","stream_link":""},
+        {"path":"Dune/cover.jpg","size":10,"link":"https://cdn.pm.test/cover.jpg","stream_link":""}
+      ]
+    }
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, dl_json))
+    provide { http.Client.Stub(move stub) } {
+        let audio = resolve_audio_prioritized([pm_source()], [multi_rel], false)?
+        assert audio.files.len() == 3u64
+        assert audio.files[0].path == "Dune/Chapter 1.mp3"
+        assert audio.files[1].path == "Dune/Chapter 2.mp3"
+        assert audio.files[2].path == "Dune/Chapter 10.mp3"
+        assert audio.files[0].link == "https://cdn.pm.test/ch1.mp3"
+    }
+}

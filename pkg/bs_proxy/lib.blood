@@ -570,7 +570,15 @@ pub fn ProxyRegistry.rewrite_media_item(
 ) -> bs_core.MediaItem {
     let ext = match bs_core.file_type_of(item.url) {
         .Some(ft) => ft.ext,
-        .None => if item.content_type.contains("matroska") { "mkv" } else { "mp4" },
+        .None => match bs_core.ascii_lower(bs_core.trim_ascii(item.content_type)) {
+            "audio/mpeg" => "mp3",
+            "audio/mp4" => "m4a",
+            "audio/aac" => "aac",
+            "audio/ogg" => "ogg",
+            "audio/flac" => "flac",
+            "audio/wav" => "wav",
+            ct => if ct.contains("matroska") { "mkv" } else { "mp4" },
+        },
     }
     let media_name = "${sanitize_filename(item.title)}.$ext"
     let proxied_url = reg.register_media(

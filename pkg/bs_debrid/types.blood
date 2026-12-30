@@ -208,6 +208,16 @@ pub struct ResolvedStream {
     pub cached: bool
 }
 
+/// Resolved ordered audio files for a podcast/audiobook release.
+@derive(Eq, Show, std.Json)
+pub struct ResolvedAudio {
+    pub source_id: str = ""
+    pub provider: DebridProvider = .Premiumize
+    pub release: bs_core.Release
+    pub files: Vec<bs_core.TorrentFile> = []
+    pub cached: bool = true
+}
+
 /// Infers a `(language, label)` pair from a subtitle filename.
 priv fn subtitle_language_label(path: str) -> (str, str) {
     let tags = bs_core.tokenize_tags(bs_core.strip_media_extension(bs_core.basename(path)))
