@@ -1,0 +1,411 @@
+/// Pure text, ASCII, Unicode accent folding, and path helpers for `bs_core`.
+namespace bs_core
+
+/// Trims ASCII whitespace from both ends of `s`.
+pub fn trim_ascii(s: str) -> str {
+    let from: u64 = 0
+    let to: u64 = s.len()
+    while from < to && is_ascii_space(s.byte(from)) { from += 1 }
+    while to > from && is_ascii_space(s.byte(to - 1)) { to -= 1 }
+    s[from..to].clone()
+}
+
+pub fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn eq_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn parse_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = trim_ascii(s)
+    let body = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if body.is_empty() || body.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | nib
+    }
+    .Some(acc)
+}
+
+/// Zero-pads a small unsigned integer to at least two digits (e.g., `5` -> `"05"`).
+pub fn pad2(n: u32) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Splits `s` on the last occurrence of single-byte delimiter `delim`.
+pub fn rsplit_byte(s: str, delim: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == delim {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Splits `s` on the first occurrence of single-byte delimiter `delim`.
+pub fn split_byte(s: str, delim: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == delim {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Returns the filename component of a slash-separated path.
+pub fn basename(path: str) -> str {
+    match rsplit_byte(path, '/') {
+        .Some(pair) => pair.1,
+        .None => path.clone(),
+    }
+}
+
+/// Returns the parent directory of a slash-separated path, or `""`.
+pub fn dirname(path: str) -> str {
+    match rsplit_byte(path, '/') {
+        .Some(pair) => pair.0,
+        .None => "",
+    }
+}
+
+/// Returns the lowercase extension without the leading dot, or `""`.
+pub fn extension(path: str) -> str {
+    let name = basename(path)
+    match rsplit_byte(name, '.') {
+        .Some(pair) => if pair.0.is_empty() { "" } else { ascii_lower(pair.1) },
+        .None => "",
+    }
+}
+
+/// Drops a known media/subtitle/archive extension from a file or release name.
+pub fn strip_media_extension(name: str) -> str {
+    let base = basename(name)
+    match rsplit_byte(base, '.') {
+        .Some(pair) => {
+            if pair.0.is_empty() { return base }
+            let ext = ascii_lower(pair.1)
+            match ext {
+                "mkv" | "mp4" | "m4v" | "webm" | "avi" | "ts" | "m2ts" | "mts" | "mov"
+                    | "mpg" | "mpeg" | "wmv" | "flv" | "ogv" | "divx" | "vob"
+                    | "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "sup"
+                    | "torrent" => pair.0,
+                _ => base,
+            }
+        }
+        .None => base,
+    }
+}
+
+/// Extracts a plausible film/TV release year (1900..=2099) from a 4-digit token.
+pub fn parse_year(token: str) -> Option<u16> {
+    if token.len() != 4 || !is_digits(token) { return .None }
+    let n = parse_u32(token)?
+    if n >= 1900 && n <= 2099 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Normalizes common Latin accented Unicode scalars into plain ASCII lowercase.
+pub fn fold_latin(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c < 128u32 {
+            let b = c.to_u8()
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+        } else {
+            let mapped = fold_accent_scalar(c)
+            if !mapped.is_empty() {
+                out.push_str(mapped)
+            } else {
+                out.push_byte(' ')
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed => ascii_lower(s) }
+}
+
+priv fn fold_accent_scalar(c: u32) -> str {
+    match c {
+        0x00C0 | 0x00C1 | 0x00C2 | 0x00C3 | 0x00C4 | 0x00C5
+            | 0x00E0 | 0x00E1 | 0x00E2 | 0x00E3 | 0x00E4 | 0x00E5 => "a",
+        0x00C6 | 0x00E6 => "ae",
+        0x00C7 | 0x00E7 => "c",
+        0x00C8 | 0x00C9 | 0x00CA | 0x00CB | 0x00E8 | 0x00E9 | 0x00EA | 0x00EB => "e",
+        0x00CC | 0x00CD | 0x00CE | 0x00CF | 0x00EC | 0x00ED | 0x00EE | 0x00EF => "i",
+        0x00D1 | 0x00F1 => "n",
+        0x00D2 | 0x00D3 | 0x00D4 | 0x00D5 | 0x00D6 | 0x00D8
+            | 0x00F2 | 0x00F3 | 0x00F4 | 0x00F5 | 0x00F6 | 0x00F8 => "o",
+        0x00D9 | 0x00DA | 0x00DB | 0x00DC | 0x00F9 | 0x00FA | 0x00FB | 0x00FC => "u",
+        0x00DD | 0x00FD | 0x00FF => "y",
+        0x00DF => "ss",
+        0x0152 | 0x0153 => "oe",
+        0x2018 | 0x2019 => "'",
+        0x2013 | 0x2014 => "-",
+        _ => "",
+    }
+}
+
+/// Splits release text into lowercase/original tokens separated by dots, underscores,
+/// slashes, brackets, or whitespace while keeping `-` standalone when surrounded by spaces
+/// or inside hyphenated tags.
+pub fn tokenize_spaced(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let sep = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '.'
+            || b == '_' || b == '/' || b == '\\' || b == '(' || b == ')'
+            || b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == ';'
+        if sep {
+            if in_tok {
+                out.push(s[start..i].clone())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// Splits a name into pure alphanumeric lowercase tokens (used for quality tag matching).
+pub fn tokenize_tags(s: str) -> Vec<str> {
+    let lower = ascii_lower(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if is_ascii_alnum(b) {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        } else if in_tok {
+            out.push(lower[start..i].clone())
+            in_tok = false
+        }
+    }
+    if in_tok {
+        out.push(lower[start..lower.len()].clone())
+    }
+    out
+}
+
+/// Normalizes a title for fuzzy equality: accent-folded lowercase ASCII words joined by a single space.
+pub fn normalize_title(title: str) -> str {
+    let folded = fold_latin(title)
+    let words: Vec<str> = []
+    let cur = ""
+    for i in 0..folded.len() {
+        let b = folded.byte(i)
+        if is_ascii_alnum(b) {
+            cur.push(folded[i..i + 1].clone())
+        } else if b == '\'' {
+            ()
+        } else if b == '&' {
+            if !cur.is_empty() {
+                words.push(cur.clone())
+                cur = ""
+            }
+            words.push("and")
+        } else if !cur.is_empty() {
+            words.push(cur.clone())
+            cur = ""
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur)
+    }
+    std.text.join(words, " ")
+}
+
+/// Validates and lowercases a 40-char hex SHA-1 (or 64-char SHA-256) BitTorrent info hash.
+pub fn normalize_info_hash(hash: str) -> Option<str> {
+    let h = ascii_lower(trim_ascii(hash))
+    if h.len() != 40 && h.len() != 64 { return .None }
+    for i in 0..h.len() {
+        if !is_hex_digit(h.byte(i)) { return .None }
+    }
+    .Some(h)
+}
+
+/// Extracts the hex info hash from a `magnet:?xt=urn:btih:...` URI, or accepts a raw hash.
+pub fn extract_info_hash(input: str) -> Option<str> {
+    if normalize_info_hash(input) is .Some(h) { return .Some(h) }
+    let lower = ascii_lower(input)
+    let needle = "xt=urn:btih:"
+    let pos = lower.find(needle) catch { std.NotFound => return .None }
+    let start = pos + needle.len()
+    let end = start
+    while end < lower.len() && lower.byte(end) != '&' { end += 1 }
+    let raw = lower[start..end].clone()
+    if normalize_info_hash(raw) is .Some(h) { return .Some(h) }
+    if raw.len() == 32 {
+        return base32_to_hex(raw)
+    }
+    .None
+}
+
+/// Decodes a 32-char RFC 4648 base32 BitTorrent v1 info hash into 40-char lowercase hex.
+priv fn base32_to_hex(b32: str) -> Option<str> {
+    if b32.len() != 32 { return .None }
+    let bytes: Vec<u8> = []
+    let buffer: u64 = 0
+    let bits: u64 = 0
+    for i in 0..b32.len() {
+        let c = b32.byte(i)
+        let val: u64 = if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64()
+        } else if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64()
+        } else if c >= '2' && c <= '7' {
+            (c - '2').to_u64() + 26
+        } else {
+            return .None
+        }
+        buffer = (buffer << 5) | val
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            bytes.push(((buffer >> bits) & 0xFF).to_u8())
+        }
+    }
+    if bytes.len() != 20 { return .None }
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    for b in bytes {
+        out.push_byte(hex_chars[(b >> 4).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0F).to_u64()])
+    }
+    .Some(out.to_str() catch { std.Malformed => return .None })
+}
+
+/// Builds a canonical magnet URI from an info hash and optional display name.
+pub fn build_magnet(info_hash: str, display_name: str) -> str {
+    let h = ascii_lower(trim_ascii(info_hash))
+    if display_name.is_empty() {
+        "magnet:?xt=urn:btih:$h"
+    } else {
+        "magnet:?xt=urn:btih:$h&dn=${url_encode_component(display_name)}"
+    }
+}
+
+/// RFC 3986 percent-encoding for a URL query value or path segment.
+pub fn url_encode_component(s: str) -> str {
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars[(b >> 4).to_u64()])
+            out.push_byte(hex_chars[(b & 0x0F).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}

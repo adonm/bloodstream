@@ -1,0 +1,1942 @@
+/// AirPlay 1 and AirPlay 2 HTTP/RTSP wire transport, `/info` discovery probe,
+/// transient & PIN pairing sessions, `/play`, and Unified Media Control
+/// (`SETUP` type-130 + `POST /command` PlayQueue) playback controller.
+namespace bs_airplay
+
+/// Client type UUID registered by Apple's AirPlay 2 Receiver SDK media-control stream.
+pub const MEDIA_CONTROL_CLIENT_TYPE_UUID: str = "A6B27562-B43A-4F2D-B75F-82391E250194"
+/// Media-control RTSP stream type (`130`).
+pub const MEDIA_CONTROL_STREAM_TYPE: i64 = 130
+/// Media-control RTSP control type (`1`).
+pub const MEDIA_CONTROL_CONTROL_TYPE: i64 = 1
+/// Default AirPlay HTTP/RTSP TCP port.
+pub const DEFAULT_AIRPLAY_PORT: u16 = 7000u16
+
+/// Receiver metadata decoded from `GET /info` (AirPlay 2) or `GET /server-info` (AirPlay 1).
+@derive(Eq, Show)
+pub struct AirPlayInfo {
+    pub name: str
+    pub model: str
+    pub manufacturer: str
+    pub device_id: str
+    pub features: bs_core.AirPlayFeatures
+    pub source_version: str
+}
+
+/// Playback protocol selection for an [[AirPlaySession]].
+@derive(Copy, Eq, Show)
+pub enum AirPlayMode {
+    /// Classic HTTP `/play`, `/rate`, `/scrub`, `/stop`, `/playback-info` (Apple TV / AirPlay 1).
+    ClassicPlay,
+    /// AirPlay 2 Unified Media Control (`SETUP` type-130 + `POST /command` PlayQueue).
+    PlayQueue,
+    /// Selects from receiver feature flags and falls back from `/play` HTTP 404 to `PlayQueue`.
+    Auto,
+}
+
+/// Parsed HTTP/1.1 or RTSP/1.0 wire response.
+@derive(Eq, Show)
+pub struct WireResponse {
+    pub status_code: u16
+    pub reason: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Pure wire HTTP/1.1 & RTSP/1.0 framing
+// ---------------------------------------------------------------------------
+
+/// Finds `\r\n` starting at `from`, or `.None`.
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < data.len() {
+        if data[i] == 0x0Du8 && data[i + 1] == 0x0Au8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds `\r\n\r\n` in `data`, returning the byte index of the first `\r`.
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 0x0Du8
+            && data[i + 1] == 0x0Au8
+            && data[i + 2] == 0x0Du8
+            && data[i + 3] == 0x0Au8
+        {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Formats a raw HTTP/1.1 or RTSP/1.0 request message into wire bytes.
+pub fn format_wire_request(
+    method: str,
+    target: str,
+    protocol: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("$method $target $protocol\r\n")
+    let has_content_length = false
+    for (k, v) in headers {
+        if bs_core.eq_ascii_case(k, "content-length") {
+            has_content_length = true
+        }
+        out.push_str("$k: $v\r\n")
+    }
+    if !has_content_length && (!body.is_empty() || method == "POST" || method == "PUT") {
+        out.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses `Name: value` header lines into a lowercased header map.
+priv fn parse_header_map(lines: Vec<str>, start_idx: u64) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    for i in start_idx..lines.len() {
+        let line = lines[i]
+        if bs_core.split_byte(line, ':') is .Some((k, v)) {
+            let key = bs_core.ascii_lower(bs_core.trim_ascii(k))
+            if !key.is_empty() {
+                headers.insert(key, bs_core.trim_ascii(v))
+            }
+        }
+    }
+    headers
+}
+
+/// Decodes RFC 9112 §7.1 chunked transfer-coding starting at `start`.
+/// Returns `.None` until the terminating `0\r\n` chunk and trailing blank line arrive.
+priv fn decode_chunked_body(data: [u8], start: u64) -> Option<(Vec<u8>, u64)> fails { bs_core.StreamError } {
+    let out = std.bytes.Bytes.new()
+    let pos = start
+    while true {
+        let .Some(line_end) = find_crlf(data, pos) else {
+            return .None
+        }
+        let line = std.text.from_utf8_slice(data[pos..line_end]) catch {
+            std.Malformed => fail .Protocol("malformed HTTP chunk header")
+        }
+        let size_part = match bs_core.split_byte(line, ';') {
+            .Some((s, _)) => bs_core.trim_ascii(s),
+            .None => bs_core.trim_ascii(line),
+        }
+        let .Some(chunk_size) = bs_core.parse_hex_u64(size_part) else {
+            fail .Protocol("invalid HTTP chunk size '$size_part'")
+        }
+        pos = line_end + 2
+        if chunk_size == 0 {
+            while true {
+                let .Some(trailer_end) = find_crlf(data, pos) else {
+                    return .None
+                }
+                let is_empty = trailer_end == pos
+                pos = trailer_end + 2
+                if is_empty {
+                    return .Some((std.bytes.Bytes.into_vec(move out), pos))
+                }
+            }
+        }
+        if data.len() < pos + chunk_size + 2 {
+            return .None
+        }
+        out.push_bytes(data[pos..pos + chunk_size])
+        pos += chunk_size + 2
+    }
+    .None
+}
+
+/// Parses one complete HTTP/1.1 or RTSP/1.0 response from the front of `data`.
+/// Returns `.None` if the headers or body are not yet complete, or
+/// `.Some((response, consumed_bytes))` when a full message is available.
+pub fn try_parse_wire_response(data: [u8]) -> Option<(WireResponse, u64)> fails { bs_core.StreamError } {
+    let .Some(header_end) = find_header_end(data) else {
+        return .None
+    }
+    let head_text = std.text.from_utf8_slice(data[0..header_end]) catch {
+        std.Malformed => fail .Protocol("non-UTF-8 HTTP/RTSP response headers")
+    }
+    let lines = head_text.split("\r\n")
+    if lines.is_empty() {
+        fail .Protocol("empty HTTP/RTSP status line")
+    }
+    let status_line = bs_core.trim_ascii(lines[0])
+    let .Some((proto, rest)) = bs_core.split_byte(status_line, ' ') else {
+        fail .Protocol("malformed HTTP/RTSP status line '$status_line'")
+    }
+    if !proto.starts_with("HTTP/") && !proto.starts_with("RTSP/") {
+        fail .Protocol("unexpected response protocol '$proto'")
+    }
+    let rest_trimmed = bs_core.trim_ascii(rest)
+    let (code_str, reason) = match bs_core.split_byte(rest_trimmed, ' ') {
+        .Some((c, r)) => (c, bs_core.trim_ascii(r)),
+        .None => (rest_trimmed, ""),
+    }
+    let .Some(code_u64) = bs_core.parse_u64(code_str) else {
+        fail .Protocol("invalid HTTP/RTSP status code '$code_str'")
+    }
+    if code_u64 > 999 {
+        fail .Protocol("out-of-range HTTP/RTSP status code $code_u64")
+    }
+    let status_code = code_u64.to_u16()
+    let headers = parse_header_map(lines, 1)
+    let body_start = header_end + 4
+
+    if headers.get_cloned("transfer-encoding") is .Some(te) {
+        if bs_core.ascii_lower(te).contains("chunked") {
+            let .Some((body, consumed)) = decode_chunked_body(data, body_start)? else {
+                return .None
+            }
+            return .Some((WireResponse { status_code, reason, headers, body }, consumed))
+        }
+    }
+
+    if headers.get_cloned("content-length") is .Some(cl_str) {
+        let .Some(content_len) = bs_core.parse_u64(cl_str) else {
+            fail .Protocol("invalid Content-Length header '$cl_str'")
+        }
+        let end = body_start + content_len
+        if data.len() < end {
+            return .None
+        }
+        let body: Vec<u8> = Vec.with_capacity(content_len)
+        for i in body_start..end {
+            body.push(data[i])
+        }
+        return .Some((WireResponse { status_code, reason, headers, body }, end))
+    }
+
+    .Some((WireResponse { status_code, reason, headers, body: [] }, body_start))
+}
+
+/// Decoded inbound request arriving on the AirPlay 2 event channel.
+pub struct EventRequest {
+    pub request_line: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+    pub consumed: u64
+}
+
+/// Parses one complete inbound request off the front of an event-channel buffer.
+pub fn try_parse_event_request(data: [u8]) -> Option<EventRequest> fails { bs_core.StreamError } {
+    let .Some(header_end) = find_header_end(data) else {
+        return .None
+    }
+    let head_text = std.text.from_utf8_slice(data[0..header_end]) catch {
+        std.Malformed => fail .Protocol("non-UTF-8 AirPlay event request headers")
+    }
+    let lines = head_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let headers = parse_header_map(lines, 1)
+    let content_len = match headers.get_view("content-length") {
+        .Some(cl) => bs_core.parse_u64(cl) ?? 0u64,
+        .None => 0u64,
+    }
+    let body_start = header_end + 4
+    let end = body_start + content_len
+    if data.len() < end { return .None }
+    let body: Vec<u8> = Vec.with_capacity(content_len)
+    for i in body_start..end {
+        body.push(data[i])
+    }
+    .Some(EventRequest {
+        request_line: lines[0].clone(),
+        headers,
+        body,
+        consumed: end,
+    })
+}
+
+/// Formats the `200 OK` acknowledgement expected by AirPlay 2 event-channel requests.
+pub fn build_event_reply(req: EventRequest) -> Vec<u8> {
+    let parts = req.request_line.split(" ")
+    let proto = if parts.len() >= 3 && (parts[2].starts_with("RTSP/") || parts[2].starts_with("HTTP/")) {
+        parts[2].clone()
+    } else {
+        "RTSP/1.0"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$proto 200 OK\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    out.push_str("Audio-Latency: 0\r\n")
+    if req.headers.get_view("server") is .Some(server) {
+        out.push_str("Server: $server\r\n")
+    }
+    if req.headers.get_view("cseq") is .Some(cseq) {
+        out.push_str("CSeq: $cseq\r\n")
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure plist builders & parsers (neotales.darwin.plist)
+// ---------------------------------------------------------------------------
+
+/// Encodes a [[neotales.darwin.plist.PlistValue]] to `bplist00` binary plist bytes.
+priv fn encode_bplist(val: neotales.darwin.plist.PlistValue) -> Vec<u8> fails { bs_core.StreamError } {
+    neotales.darwin.plist.to_binary(val) catch {
+        e => fail .Protocol("binary plist encode failed: ${e.describe()}")
+    }
+}
+
+/// Parses binary (`bplist00`) or XML plist bytes into a [[neotales.darwin.plist.PlistValue]].
+priv fn decode_plist(bytes: [u8]) -> neotales.darwin.plist.PlistValue fails { bs_core.StreamError } {
+    neotales.darwin.plist.parse(bytes) catch {
+        e => fail .Protocol("plist parse failed: ${e.describe()}")
+    }
+}
+
+/// Extracts a numeric (`Real` or `Integer`) field from a plist dictionary as `f64`.
+priv fn plist_get_f64(dict: neotales.darwin.plist.PlistValue, key: str) -> Option<f64> {
+    let .Some(val) = dict.get_key(key) else { return .None }
+    match val {
+        .Real(r) => .Some(r),
+        .Integer(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+/// Extracts an unsigned 64-bit mask from a plist field encoded as integer or hex string.
+priv fn plist_get_mask_u64(dict: neotales.darwin.plist.PlistValue, key: str) -> Option<u64> {
+    let .Some(val) = dict.get_key(key) else { return .None }
+    match val {
+        .Integer(n) => .Some(n.cast_unsigned()),
+        .String(s) => bs_core.parse_airplay_features_str(s),
+        _ => .None,
+    }
+}
+
+/// Extracts a seconds value from either a plain number or a CoreMedia `CMTime` dictionary.
+priv fn plist_cmtime_seconds(val: neotales.darwin.plist.PlistValue) -> Option<f64> {
+    match val {
+        .Real(r) => .Some(r),
+        .Integer(n) => .Some(n.to_f64()),
+        .Dict(_) => {
+            if val.get_i64("flags") is .Some(flags) {
+                if (flags & 1) == 0 { return .None }
+            }
+            let .Some(v) = plist_get_f64(val, "value") else { return .None }
+            let .Some(scale) = plist_get_f64(val, "timescale") else { return .None }
+            if scale <= 0.0 { return .None }
+            .Some(v / scale)
+        }
+        _ => .None,
+    }
+}
+
+/// Builds a CoreMedia `CMTime` plist dictionary (`timescale = 1000`, `flags = 1` valid).
+pub fn encode_cmtime(secs: f64) -> neotales.darwin.plist.PlistValue {
+    let clamped = if secs < 0.0 { 0.0 } else { secs }
+    let millis = std.f64.round(clamped * 1000.0).to_i64()
+    neotales.darwin.plist.PlistValue.new_dict([
+        ("value", .Integer(millis)),
+        ("timescale", .Integer(1000)),
+        ("flags", .Integer(1)),
+        ("epoch", .Integer(0)),
+    ])
+}
+
+/// Parses an AirPlay `GET /info` (bplist) or `GET /server-info` (XML plist) body.
+pub fn parse_airplay_info(bytes: [u8]) -> AirPlayInfo fails { bs_core.StreamError } {
+    let root = decode_plist(bytes)?
+    if !root.is_dict() {
+        fail .Protocol("AirPlay /info plist root is not a dictionary")
+    }
+    let name = root.get_string("name") ?? ""
+    let model = root.get_string("model") ?? ""
+    let manufacturer = root.get_string("manufacturer") ?? ""
+    let device_id = match root.get_string("deviceID") {
+        .Some(id) => id,
+        .None => match root.get_string("deviceid") {
+            .Some(id) => id,
+            .None => root.get_string("macAddress") ?? "",
+        },
+    }
+    let source_version = match root.get_string("sourceVersion") {
+        .Some(v) => v,
+        .None => root.get_string("srcvers") ?? "",
+    }
+    let raw_features = plist_get_mask_u64(root, "features") ?? 0u64
+    let raw_flags = match plist_get_mask_u64(root, "statusFlags") {
+        .Some(fl) => fl,
+        .None => plist_get_mask_u64(root, "flags") ?? 0u64,
+    }
+    let features = bs_core.AirPlayFeatures.decode(raw_features, raw_flags)
+    AirPlayInfo {
+        name,
+        model,
+        manufacturer,
+        device_id,
+        features,
+        source_version,
+    }
+}
+
+/// Encodes a classic AirPlay `/play` binary plist body (`Content-Location`,
+/// `Start-Position` fraction `0.0..=1.0`, and optional `X-Apple-Session-ID`).
+pub fn encode_play_v1_plist(
+    item: bs_core.MediaItem,
+    session_id: str,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let start_fraction = match item.duration_secs {
+        .Some(dur) if dur > 0.0 && item.start_position_secs > 0.0 => {
+            std.f64.clamp(item.start_position_secs / dur, 0.0, 1.0)
+        }
+        _ => 0.0,
+    }
+    let pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = [
+        ("Content-Location", .String(item.url.clone())),
+        ("Start-Position", .Real(start_fraction)),
+    ]
+    if !session_id.is_empty() {
+        pairs.push(("X-Apple-Session-ID", .String(session_id.clone())))
+    }
+    encode_bplist(neotales.darwin.plist.PlistValue.new_dict(pairs))?
+}
+
+/// Encodes an extended AirPlay 2 `/play` binary plist body (`Content-Location` +
+/// `Start-Position-Seconds`).
+pub fn encode_play_v2_plist(
+    item: bs_core.MediaItem,
+    item_uuid: str,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let start_secs = if item.start_position_secs < 0.0 { 0.0 } else { item.start_position_secs }
+    let root = neotales.darwin.plist.PlistValue.new_dict([
+        ("Content-Location", .String(item.url.clone())),
+        ("Start-Position-Seconds", .Real(start_secs)),
+        ("uuid", .String(item_uuid.clone())),
+        ("streamType", .Integer(1)),
+        ("mediaType", .String("file")),
+        ("mightSupportStorePastisKeyRequests", .Bool(true)),
+        ("playbackRestrictions", .Integer(0)),
+        ("volume", .Real(1.0)),
+        ("rate", .Real(1.0)),
+        ("SenderMACAddress", .String("AA:BB:CC:DD:EE:FF")),
+        ("model", .String("iPhone14,3")),
+        ("clientBundleID", .String("dev.bloodstream")),
+        ("clientProcName", .String("bloodstream")),
+        ("osBuildVersion", .String("20F66")),
+    ])
+    encode_bplist(root)?
+}
+
+/// Encodes the AirPlay 2 RTSP `SETUP` session handshake binary plist.
+pub fn encode_rtsp_setup_plist(
+    session_uuid: str,
+    timing_port: u16,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = [
+        ("deviceID", .String("AA:BB:CC:DD:EE:FF")),
+        ("sessionUUID", .String(session_uuid.clone())),
+    ]
+    if timing_port > 0u16 {
+        pairs.push(("timingPort", .Integer(timing_port.to_i64())))
+        pairs.push(("timingProtocol", .String("NTP")))
+    } else {
+        pairs.push(("timingProtocol", .String("None")))
+    }
+    pairs.push(("isMultiSelectAirPlay", .Bool(true)))
+    pairs.push(("groupContainsGroupLeader", .Bool(false)))
+    pairs.push(("macAddress", .String("AA:BB:CC:DD:EE:FF")))
+    pairs.push(("model", .String("iPhone14,3")))
+    pairs.push(("name", .String("bloodstream")))
+    pairs.push(("osBuildVersion", .String("20F66")))
+    pairs.push(("osName", .String("iPhone OS")))
+    pairs.push(("osVersion", .String("16.5")))
+    pairs.push(("senderSupportsRelay", .Bool(false)))
+    pairs.push(("sourceVersion", .String("690.7.1")))
+    pairs.push(("statsCollectionEnabled", .Bool(false)))
+    encode_bplist(neotales.darwin.plist.PlistValue.new_dict(pairs))?
+}
+
+/// Encodes the AirPlay 2 Unified Media Control `SETUP` type-130 stream request.
+pub fn encode_media_stream_setup_plist(client_uuid: str) -> Vec<u8> fails { bs_core.StreamError } {
+    let stream = neotales.darwin.plist.PlistValue.new_dict([
+        ("clientUUID", .String(client_uuid.clone())),
+        ("clientTypeUUID", .String(MEDIA_CONTROL_CLIENT_TYPE_UUID)),
+        ("channelID", .String("AA:BB:CC:DD:EE:FF-RCS-1")),
+        ("controlType", .Integer(MEDIA_CONTROL_CONTROL_TYPE)),
+        ("type", .Integer(MEDIA_CONTROL_STREAM_TYPE)),
+    ])
+    let root = neotales.darwin.plist.PlistValue.new_dict([
+        ("streams", neotales.darwin.plist.PlistValue.new_array([stream])),
+    ])
+    encode_bplist(root)?
+}
+
+/// Wraps a Unified Media Control command dictionary in the `POST /command`
+/// binary plist envelope `{ "params": { "data": bplist(cmd) } }`.
+pub fn encode_command_envelope(
+    cmd: neotales.darwin.plist.PlistValue,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let inner = encode_bplist(cmd)?
+    let params = neotales.darwin.plist.PlistValue.new_dict([
+        ("data", .Data(inner)),
+    ])
+    let outer = neotales.darwin.plist.PlistValue.new_dict([
+        ("params", params),
+    ])
+    encode_bplist(outer)?
+}
+
+/// Whether a [[bs_core.MediaItem]] is an HLS playlist URL or MIME type.
+priv fn is_hls_media(item: bs_core.MediaItem) -> bool {
+    let lower_url = bs_core.ascii_lower(item.url)
+    let lower_ct = bs_core.ascii_lower(item.content_type)
+    lower_url.contains(".m3u8") || lower_ct.contains("mpegurl")
+}
+
+/// Encodes a Unified Media Control `insertPlayQueueItem` command envelope.
+pub fn encode_insert_play_queue_item_command(
+    item: bs_core.MediaItem,
+    item_uuid: str,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let item_pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = [
+        ("uuid", .String(item_uuid.clone())),
+    ]
+    if is_hls_media(item) {
+        item_pairs.push(("HLS-Content-Location", .String(item.url.clone())))
+    } else {
+        item_pairs.push(("mediaType", .String("file")))
+        item_pairs.push(("Content-Location", .String(item.url.clone())))
+    }
+    if item.start_position_secs > 0.0 {
+        item_pairs.push(("Start-Position", encode_cmtime(item.start_position_secs)))
+    }
+    let cmd = neotales.darwin.plist.PlistValue.new_dict([
+        ("type", .String("insertPlayQueueItem")),
+        ("item", neotales.darwin.plist.PlistValue.new_dict(item_pairs)),
+    ])
+    encode_command_envelope(cmd)?
+}
+
+/// Encodes a Unified Media Control `setRate` command envelope (`0.0` pause, `1.0` play).
+pub fn encode_set_rate_command(rate: f64) -> Vec<u8> fails { bs_core.StreamError } {
+    let cmd = neotales.darwin.plist.PlistValue.new_dict([
+        ("type", .String("setRate")),
+        ("rate", .Real(rate)),
+    ])
+    encode_command_envelope(cmd)?
+}
+
+/// Encodes a Unified Media Control `seek` command envelope with a CoreMedia `CMTime`.
+pub fn encode_seek_command(
+    secs: f64,
+    item_uuid: str,
+    seek_id: i64,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let item_ref = neotales.darwin.plist.PlistValue.new_dict([
+        ("uuid", .String(item_uuid.clone())),
+    ])
+    let cmd = neotales.darwin.plist.PlistValue.new_dict([
+        ("type", .String("seek")),
+        ("time", encode_cmtime(secs)),
+        ("item", item_ref),
+        ("SeekID", .Integer(seek_id)),
+    ])
+    encode_command_envelope(cmd)?
+}
+
+/// Encodes a Unified Media Control `stop` command envelope.
+pub fn encode_stop_command() -> Vec<u8> fails { bs_core.StreamError } {
+    let cmd = neotales.darwin.plist.PlistValue.new_dict([
+        ("type", .String("stop")),
+    ])
+    encode_command_envelope(cmd)?
+}
+
+/// Encodes a Unified Media Control `playbackInfo` request command envelope.
+pub fn encode_playback_info_command(message_id: i64) -> Vec<u8> fails { bs_core.StreamError } {
+    let cmd = neotales.darwin.plist.PlistValue.new_dict([
+        ("type", .String("playbackInfo")),
+        ("kind", .String("request")),
+        ("messageID", .Integer(message_id)),
+    ])
+    encode_command_envelope(cmd)?
+}
+
+/// Encodes a Unified Media Control `setProperty` command envelope.
+priv fn encode_set_property_command(
+    property: str,
+    value: neotales.darwin.plist.PlistValue,
+    item_uuid: Option<str>,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let pairs: Vec<(str, neotales.darwin.plist.PlistValue)> = [
+        ("type", .String("setProperty")),
+        ("property", .String(property.clone())),
+        ("value", value.clone()),
+    ]
+    if item_uuid is .Some(uid) {
+        pairs.push(("item", neotales.darwin.plist.PlistValue.new_dict([
+            ("uuid", .String(uid.clone())),
+        ])))
+    }
+    encode_command_envelope(neotales.darwin.plist.PlistValue.new_dict(pairs))?
+}
+
+/// Decodes an AirPlay 2 event-channel request body, unwrapping `params.data`
+/// when present.
+pub fn decode_event_message(body: [u8]) -> Option<neotales.darwin.plist.PlistValue> {
+    if body.is_empty() { return .None }
+    let outer = neotales.darwin.plist.parse(body) catch {
+        neotales.darwin.plist.PlistError.InvalidFormat(_)
+        | neotales.darwin.plist.PlistError.LimitExceeded(_)
+        | neotales.darwin.plist.PlistError.CyclicReference => return .None
+    }
+    if outer.get_key("params") is .Some(params) {
+        if params.get_key("data") is .Some(.Data(inner_bytes)) {
+            let inner = neotales.darwin.plist.parse(inner_bytes) catch {
+                neotales.darwin.plist.PlistError.InvalidFormat(_)
+                | neotales.darwin.plist.PlistError.LimitExceeded(_)
+                | neotales.darwin.plist.PlistError.CyclicReference => return .Some(outer)
+            }
+            return .Some(inner)
+        }
+    }
+    .Some(outer)
+}
+
+/// Parses a `/playback-info` binary or XML plist into [[bs_core.PlaybackStatus]].
+pub fn parse_playback_info(bytes: [u8]) -> bs_core.PlaybackStatus fails { bs_core.StreamError } {
+    let root = decode_plist(bytes)?
+    if !root.is_dict() {
+        fail .Protocol("AirPlay /playback-info plist root is not a dictionary")
+    }
+    let duration_opt = plist_get_f64(root, "duration")
+    let position = plist_get_f64(root, "position") ?? 0.0
+    let rate = plist_get_f64(root, "rate") ?? 0.0
+    let ready = root.get_bool("readyToPlay") ?? false
+    let buf_empty = root.get_bool("playbackBufferEmpty") ?? false
+    let has_error = root.get_key("error").is_some()
+
+    let state: bs_core.PlaybackState = if has_error {
+        .Stopped
+    } else if !ready {
+        if duration_opt.is_some() || buf_empty { .Buffering } else { .Idle }
+    } else if rate > 0.0 {
+        .Playing
+    } else {
+        .Paused
+    }
+
+    bs_core.PlaybackStatus {
+        state,
+        position_secs: position,
+        duration_secs: duration_opt,
+        volume: .None,
+        muted: .None,
+        title: "",
+    }
+}
+
+/// Parses a Unified Media Control `playbackInfo` response plist (either raw inner
+/// message or `{ params: { data: ... } }` envelope) into [[bs_core.PlaybackStatus]].
+pub fn parse_unified_playback_info(bytes: [u8]) -> bs_core.PlaybackStatus fails { bs_core.StreamError } {
+    let msg = match decode_event_message(bytes) {
+        .Some(v) => v,
+        .None => fail .Protocol("empty or malformed Unified Media Control playbackInfo plist"),
+    }
+    let info = match msg.get_key("info") {
+        .Some(inner) if inner.is_dict() => inner,
+        _ => msg,
+    }
+    let duration_opt: Option<f64> = match info.get_key("duration") {
+        .Some(v) => plist_cmtime_seconds(v),
+        .None => .None,
+    }
+    let position = match info.get_key("position") {
+        .Some(v) => plist_cmtime_seconds(v) ?? 0.0,
+        .None => 0.0,
+    }
+    let rate = plist_get_f64(info, "rate") ?? 0.0
+    let state: bs_core.PlaybackState = match info.get_string("playbackState") {
+        .Some("playing") => .Playing,
+        .Some("paused") => .Paused,
+        .Some("loading") => .Buffering,
+        .Some("stopped") => .Stopped,
+        .Some("idle") => .Idle,
+        _ => if rate > 0.0 { .Playing } else if duration_opt.is_some() { .Paused } else { .Idle },
+    }
+    bs_core.PlaybackStatus {
+        state,
+        position_secs: position,
+        duration_secs: duration_opt,
+        volume: .None,
+        muted: .None,
+        title: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket I/O helpers (non-blocking poll + optional HapCipher)
+// ---------------------------------------------------------------------------
+
+/// Converts milliseconds into a POSIX `Timespec`.
+priv fn timespec_of_ms(ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ms / 1000).to_i64(),
+        nsec: ((ms % 1000) * 1_000_000).to_i64(),
+    }
+}
+
+/// Parses an IP literal or `"localhost"` with `port` into a [[std.sys.SocketAddr]].
+priv fn parse_target_addr(host: str, port: u16) -> std.sys.SocketAddr fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(host)
+    if bs_core.eq_ascii_case(trimmed, "localhost") {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    std.sys.SocketAddr.parse_ip(trimmed, port) catch {
+        std.Malformed => fail .InvalidInput("invalid AirPlay IP address '$host'")
+    }
+}
+
+/// Opens a non-blocking TCP connection to `(host, port)` bounded by `timeout_ms`.
+priv fn dial_tcp(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+) -> std.os.Fd needs { std.sys.Net } fails { bs_core.StreamError } {
+    let addr = parse_target_addr(host, port)?
+    let fd = std.sys.Net.connect(addr, .Some(timespec_of_ms(timeout_ms))) catch {
+        e => {
+            if e.kind == .TimedOut {
+                fail .Timeout("TCP connect to $host:$port timed out")
+            }
+            fail .Network("TCP connect to $host:$port failed (${e.kind})")
+        }
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => fail .Network("failed to set non-blocking mode on $host:$port (${e.kind})")
+    }
+    fd
+}
+
+/// Waits for `interest` on `fd` until `deadline_ns` (monotonic nanoseconds).
+priv fn poll_fd_once(
+    fd: view std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Poll } fails { bs_core.StreamError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return false }
+    let rem_ns = deadline_ns - now
+    let poller = std.sys.Poll.open() catch {
+        e => fail .Network("Poll.open failed (${e.kind})")
+    }
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, interest) catch {
+        e => fail .Network("Poll.register_fd failed (${e.kind})")
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+        e => fail .Network("Poll.wait failed (${e.kind})")
+    }
+    count > 0
+}
+
+/// Writes all bytes in `payload` to non-blocking `fd` before `deadline_ns`.
+priv fn write_all_timed(
+    fd: view std.os.Fd,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if payload.is_empty() { return }
+    let tx = std.bytes.Bytes.with_capacity(payload.len())
+    tx.push_bytes(payload)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let wrote = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            e => {
+                if e.kind == .WouldBlock {
+                    let ready = poll_fd_once(fd, std.sys.Interest.of(.Writable), deadline_ns)?
+                    if !ready {
+                        fail .Timeout("AirPlay socket write timed out")
+                    }
+                    0u64
+                } else {
+                    fail .Network("AirPlay socket write failed (${e.kind})")
+                }
+            }
+        }
+        sent += wrote
+    }
+}
+
+/// Reads available bytes from non-blocking `fd` into `dst` (waiting until readable
+/// before `deadline_ns`). Returns `false` on clean EOF.
+priv fn read_some_timed(
+    fd: view std.os.Fd,
+    mut dst: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    while true {
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut dst, 16384)?)
+        } catch {
+            e => {
+                if e.kind == .WouldBlock {
+                    .None
+                } else {
+                    fail .Network("AirPlay socket read failed (${e.kind})")
+                }
+            }
+        }
+        match got {
+            .Some(0u64) => return false,
+            .Some(_) => return true,
+            .None => {
+                let ready = poll_fd_once(fd, std.sys.Interest.of(.Readable), deadline_ns)?
+                if !ready {
+                    fail .Timeout("AirPlay socket read timed out")
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sends a raw wire request on `fd` (plain when `cipher` is `.None`, HAP-encrypted
+/// when `cipher` is `.Some`) and reads one complete [[WireResponse]].
+priv fn exchange_wire(
+    fd: view std.os.Fd,
+    mut cipher: Option<HapCipher>,
+    mut rx_wire: std.bytes.Bytes,
+    mut rx_plain: std.bytes.Bytes,
+    request_bytes: [u8],
+    timeout_ms: u64,
+) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    match std.mem.take(mut cipher) {
+        .Some(c) => {
+            let encrypted = c.encrypt(request_bytes)
+            cipher = .Some(c)
+            write_all_timed(fd, encrypted, deadline_ns)?
+        }
+        .None => {
+            write_all_timed(fd, request_bytes, deadline_ns)?
+        }
+    }
+
+    while true {
+        if rx_plain.len() > 0 {
+            if try_parse_wire_response(rx_plain.view_of())? is .Some((resp, consumed)) {
+                rx_plain.consume(consumed)
+                return resp
+            }
+        }
+        match std.mem.take(mut cipher) {
+            .Some(c) => {
+                if rx_wire.len() >= 2 {
+                    let dec = c.decrypt_into(mut rx_wire, mut rx_plain)?
+                    if dec > 0 {
+                        cipher = .Some(c)
+                        continue
+                    }
+                }
+                let got_data = read_some_timed(fd, mut rx_wire, deadline_ns)?
+                if !got_data {
+                    cipher = .Some(c)
+                    fail .Network("AirPlay receiver closed connection during encrypted response")
+                }
+                let _ = c.decrypt_into(mut rx_wire, mut rx_plain)?
+                cipher = .Some(c)
+            }
+            .None => {
+                let got_data = read_some_timed(fd, mut rx_plain, deadline_ns)?
+                if !got_data {
+                    fail .Network("AirPlay receiver closed connection while awaiting response")
+                }
+            }
+        }
+    }
+    fail .Protocol("unreachable AirPlay response loop exit")
+}
+
+/// Generates a random lowercase UUID v4 string using `std.sys.Random`.
+priv fn generate_uuid_v4() -> str needs { std.sys.Random } fails { bs_core.StreamError } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        e => fail .Auth("UUID RNG failed: errno ${e.code}")
+    }
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// Uppercases ASCII letters in `s`.
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Generates a random 16-char uppercase hex DACP-ID and random positive Active-Remote integer.
+priv fn generate_rtsp_ids() -> (str, u32) needs { std.sys.Random } fails { bs_core.StreamError } {
+    let bytes = std.sys.Random.bytes(12) catch {
+        e => fail .Auth("RTSP ID RNG failed: errno ${e.code}")
+    }
+    let dacp = ascii_upper(std.enc.hex_str(bytes[0..8]))
+    let ar: u32 = ((bytes[8].to_u32() & 0x7Fu32) << 24)
+        | (bytes[9].to_u32() << 16)
+        | (bytes[10].to_u32() << 8)
+        | bytes[11].to_u32()
+    (dacp, if ar == 0u32 { 1u32 } else { ar })
+}
+
+/// Formats `f64` seconds cleanly for AirPlay query parameters (e.g. `12.5` or `0`).
+priv fn format_secs_param(secs: f64) -> str {
+    let clamped = if secs < 0.0 { 0.0 } else { secs }
+    let ms = std.f64.round(clamped * 1000.0).to_u64()
+    let whole = ms / 1000
+    let frac = ms % 1000
+    if frac == 0 {
+        "$whole"
+    } else if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `/info` probe
+// ---------------------------------------------------------------------------
+
+/// Connects to an AirPlay receiver at `host:port`, fetches `GET /info` (falling
+/// back to AirPlay 1 `GET /server-info` on 404), and parses its plist metadata.
+pub fn fetch_info(
+    host: str,
+    port: u16 = DEFAULT_AIRPLAY_PORT,
+    timeout_ms: u64 = 5000,
+) -> AirPlayInfo needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let fd = dial_tcp(host, port, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx_wire = std.bytes.Bytes.new()
+    let rx_plain = std.bytes.Bytes.new()
+    let cipher: Option<HapCipher> = .None
+    let empty: [u8; 0] = []
+
+    let req_info = format_wire_request(
+        "GET",
+        "/info",
+        "HTTP/1.1",
+        [
+            ("Host", "$host:$port"),
+            ("User-Agent", "AirPlay/550.10"),
+            ("Connection", "keep-alive"),
+        ],
+        empty,
+    )
+    let resp = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_info, timeout_ms)?
+    if resp.status_code == 200u16 && !resp.body.is_empty() {
+        return parse_airplay_info(resp.body)?
+    }
+    if resp.status_code == 403u16 {
+        fail .Auth("AirPlay /info rejected with HTTP 403 (pairing required)")
+    }
+
+    let req_server = format_wire_request(
+        "GET",
+        "/server-info",
+        "HTTP/1.1",
+        [
+            ("Host", "$host:$port"),
+            ("User-Agent", "MediaControl/1.0"),
+            ("Connection", "close"),
+        ],
+        empty,
+    )
+    let fallback = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_server, timeout_ms)?
+    if fallback.status_code == 403u16 {
+        fail .Auth("AirPlay /server-info rejected with HTTP 403 (pairing required)")
+    }
+    if fallback.status_code != 200u16 {
+        fail .Protocol("AirPlay /info returned HTTP ${resp.status_code} and /server-info returned HTTP ${fallback.status_code}")
+    }
+    parse_airplay_info(fallback.body)?
+}
+
+// ---------------------------------------------------------------------------
+// PIN Pair-Setup Session
+// ---------------------------------------------------------------------------
+
+/// Linear handle to an in-progress AirPlay PIN Pair-Setup handshake (after M1/M2,
+/// while the receiver is displaying the 4-digit PIN on screen).
+///
+/// Consume with [[pair_pin_finish]] or [[PinPairingSession.cancel]].
+pub linear struct PinPairingSession {
+    priv fd: std.os.Fd
+    pub host: str
+    pub port: u16
+    pub timeout_ms: u64
+    pub client_id: str
+    priv m2: PairSetupM2
+    priv rx_wire: std.bytes.Bytes
+    priv rx_plain: std.bytes.Bytes
+}
+
+/// Aborts an in-progress PIN pairing session and closes its TCP socket.
+pub fn PinPairingSession.cancel(move p: PinPairingSession) needs { std.sys.Net } {
+    let PinPairingSession { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Initiates HAP PIN pairing: triggers `POST /pair-pin-start` so the TV displays
+/// its 4-digit PIN and runs Pair-Setup M1 -> M2 over a dedicated keep-alive socket.
+pub fn pair_pin_start(
+    host: str,
+    port: u16 = DEFAULT_AIRPLAY_PORT,
+    timeout_ms: u64 = 10_000,
+) -> PinPairingSession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let client_id = generate_uuid_v4()?
+    let empty: [u8; 0] = []
+
+    // Best-effort trigger for on-screen PIN display on a short-lived socket so
+    // receivers that hold `/pair-pin-start` open do not stall `/pair-setup` M1.
+    let trigger_ok = try {
+        let tfd = dial_tcp(host, port, timeout_ms)?
+        defer std.sys.Net.close_quiet(move tfd)
+        let trig_req = format_wire_request(
+            "POST",
+            "/pair-pin-start",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "3"),
+                ("Connection", "close"),
+            ],
+            empty,
+        )
+        let t_wire = std.bytes.Bytes.new()
+        let t_plain = std.bytes.Bytes.new()
+        let t_cipher: Option<HapCipher> = .None
+        let short_wait = if timeout_ms < 2000 { timeout_ms } else { 2000 }
+        let _ = exchange_wire(tfd, mut t_cipher, mut t_wire, mut t_plain, trig_req, short_wait)?
+        true
+    } catch {
+        bs_core.StreamError.Timeout(_)
+        | bs_core.StreamError.Network(_)
+        | bs_core.StreamError.Protocol(_) => false,
+        _ => ?,
+    }
+    let _ = trigger_ok
+
+    let fd = dial_tcp(host, port, timeout_ms)?
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    let rx_wire = std.bytes.Bytes.new()
+    let rx_plain = std.bytes.Bytes.new()
+    let cipher: Option<HapCipher> = .None
+
+    let m1 = pair_setup_build_m1(false)
+    let req_m1 = format_wire_request(
+        "POST",
+        "/pair-setup",
+        "HTTP/1.1",
+        [
+            ("Host", "$host:$port"),
+            ("User-Agent", "AirPlay/320.20"),
+            ("X-Apple-HKP", "3"),
+            ("Content-Type", "application/octet-stream"),
+            ("Connection", "keep-alive"),
+        ],
+        m1,
+    )
+    let resp_m2 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m1, timeout_ms)?
+    if resp_m2.status_code != 200u16 {
+        fail .Auth("AirPlay /pair-setup M1 failed with HTTP ${resp_m2.status_code}")
+    }
+    let m2 = pair_setup_parse_m2(resp_m2.body)?
+
+    PinPairingSession {
+        fd: move fd,
+        host: host.clone(),
+        port,
+        timeout_ms,
+        client_id,
+        m2,
+        rx_wire,
+        rx_plain,
+    }
+}
+
+/// Initiates HAP PIN pairing via [[pair_pin_start]].
+pub fn AirPlaySession.pair_pin_start(
+    host: str,
+    port: u16 = DEFAULT_AIRPLAY_PORT,
+    timeout_ms: u64 = 10_000,
+) -> PinPairingSession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    pair_pin_start(host, port, timeout_ms)?
+}
+
+/// Completes HAP PIN pairing via [[pair_pin_finish]].
+pub fn AirPlaySession.pair_pin_finish(
+    move p: PinPairingSession,
+    pin: str,
+) -> HapCredentials needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    pair_pin_finish(move p, pin)?
+}
+
+/// Finishes HAP PIN pairing (M3 -> M4 -> M5 -> M6) using the on-screen `pin`,
+/// closes the pairing socket, and returns persistent [[HapCredentials]].
+pub fn pair_pin_finish(
+    move p: PinPairingSession,
+    pin: str,
+) -> HapCredentials needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let PinPairingSession {
+        fd,
+        host,
+        port,
+        timeout_ms,
+        client_id,
+        m2,
+        rx_wire,
+        rx_plain,
+    } = move p
+    defer std.sys.Net.close_quiet(move fd)
+
+    let cipher: Option<HapCipher> = .None
+    let (state, m3) = pair_setup_step_m3(m2, pin)?
+    let req_m3 = format_wire_request(
+        "POST",
+        "/pair-setup",
+        "HTTP/1.1",
+        [
+            ("Host", "$host:$port"),
+            ("User-Agent", "AirPlay/320.20"),
+            ("X-Apple-HKP", "3"),
+            ("Content-Type", "application/octet-stream"),
+            ("Connection", "keep-alive"),
+        ],
+        m3,
+    )
+    let resp_m4 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m3, timeout_ms)?
+    if resp_m4.status_code != 200u16 {
+        fail .Auth("AirPlay /pair-setup M3 failed with HTTP ${resp_m4.status_code}")
+    }
+    let _ = pair_setup_verify_m4(state, resp_m4.body)?
+
+    let m5 = pair_setup_build_m5(state, client_id)?
+    let req_m5 = format_wire_request(
+        "POST",
+        "/pair-setup",
+        "HTTP/1.1",
+        [
+            ("Host", "$host:$port"),
+            ("User-Agent", "AirPlay/320.20"),
+            ("X-Apple-HKP", "3"),
+            ("Content-Type", "application/octet-stream"),
+            ("Connection", "keep-alive"),
+        ],
+        m5,
+    )
+    let resp_m6 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m5, timeout_ms)?
+    if resp_m6.status_code != 200u16 {
+        fail .Auth("AirPlay /pair-setup M5 failed with HTTP ${resp_m6.status_code}")
+    }
+    pair_setup_finish_m6(state, client_id, resp_m6.body)?
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated AirPlay Session (HTTP/RTSP over HAP encrypted transport)
+// ---------------------------------------------------------------------------
+
+/// An active, HAP-encrypted AirPlay 1/2 control session.
+///
+/// Linear resource: always close with [[AirPlaySession.close]].
+pub linear struct AirPlaySession {
+    priv fd: std.os.Fd
+    priv event_fd: Option<std.os.Fd>
+    priv event_cipher: Option<HapCipher>
+    priv event_rx_wire: std.bytes.Bytes
+    priv event_rx_plain: std.bytes.Bytes
+    priv cipher: Option<HapCipher>
+    priv shared_secret: Vec<u8>
+    priv rx_wire: std.bytes.Bytes
+    priv rx_plain: std.bytes.Bytes
+    pub host: str
+    pub port: u16
+    pub timeout_ms: u64
+    pub mode: AirPlayMode
+    pub active_mode: AirPlayMode
+    pub session_id: str
+    pub info: Option<AirPlayInfo>
+    priv dacp_id: str
+    priv active_remote: u32
+    priv cseq: u64
+    priv rtsp_uri: str
+    priv rtsp_ready: bool
+    priv media_stream_id: Option<i64>
+    priv current_item_uuid: str
+    priv current_rate: f64
+    priv next_message_id: i64
+    priv next_seek_id: i64
+}
+
+/// Closes an optional linear socket descriptor cleanly.
+priv fn close_optional_fd(move opt_fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move opt_fd {
+        .Some(efd) => std.sys.Net.close_quiet(move efd),
+        .None => (),
+    }
+}
+
+/// Closes the AirPlay control session and any associated event channel socket.
+pub fn AirPlaySession.close(move s: AirPlaySession) needs { std.sys.Net } {
+    let AirPlaySession { fd, event_fd, .. } = move s
+    close_optional_fd(move event_fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends an HTTP/1.1 request over the session's encrypted channel.
+priv fn AirPlaySession.send_http(
+    mut s: AirPlaySession,
+    method: str,
+    path: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8],
+) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let headers: Vec<(str, str)> = [
+        ("Host", "${s.host}:${s.port}"),
+        ("User-Agent", "AirPlay/550.10"),
+        ("X-Apple-Session-ID", s.session_id.clone()),
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    let req = format_wire_request(method, path, "HTTP/1.1", headers, body)
+    exchange_wire(s.fd, mut s.cipher, mut s.rx_wire, mut s.rx_plain, req, s.timeout_ms)?
+}
+
+/// Sends an RTSP/1.0 request over the session's encrypted channel.
+priv fn AirPlaySession.send_rtsp(
+    mut s: AirPlaySession,
+    method: str,
+    target: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8],
+) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    s.cseq += 1
+    let headers: Vec<(str, str)> = [
+        ("CSeq", "${s.cseq}"),
+        ("DACP-ID", s.dacp_id.clone()),
+        ("Active-Remote", "${s.active_remote}"),
+        ("Client-Instance", s.dacp_id.clone()),
+        ("User-Agent", "AirPlay/550.10"),
+        ("X-Apple-Session-ID", s.session_id.clone()),
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    let req = format_wire_request(method, target, "RTSP/1.0", headers, body)
+    exchange_wire(s.fd, mut s.cipher, mut s.rx_wire, mut s.rx_plain, req, s.timeout_ms)?
+}
+
+/// Connects the AirPlay 2 event channel if the receiver advertised an `eventPort`.
+priv fn AirPlaySession.connect_event_channel(
+    mut s: AirPlaySession,
+    event_port: u16,
+) needs { std.sys.Net } fails { bs_core.StreamError } {
+    if event_port == 0u16 || s.shared_secret.is_empty() { return }
+    let (write_key, read_key) = derive_hap_event_keys(s.shared_secret)?
+    let efd = dial_tcp(s.host, event_port, s.timeout_ms)?
+    let old = std.mem.replace(mut s.event_fd, .Some(move efd))
+    close_optional_fd(move old)
+    s.event_cipher = .Some(HapCipher.new(write_key, read_key))
+    s.event_rx_wire.clear()
+    s.event_rx_plain.clear()
+}
+
+/// Ensures RTSP `SETUP` + `POST /feedback` + `RECORD` have succeeded on `s`.
+priv fn AirPlaySession.ensure_rtsp_session(
+    mut s: AirPlaySession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    if s.rtsp_ready { return }
+    let rand = std.sys.Random.bytes(4) catch {
+        e => fail .Auth("RTSP session RNG failed: errno ${e.code}")
+    }
+    let sid_num: u32 = ((rand[0].to_u32() & 0x7Fu32) << 24)
+        | (rand[1].to_u32() << 16)
+        | (rand[2].to_u32() << 8)
+        | rand[3].to_u32()
+    let local_ip = try {
+        let addrs = std.sys.Net.local_addrs()?
+        if !addrs.is_empty() { addrs[0].text() } else { s.host.clone() }
+    } catch {
+        std.sys.IoError { .. } => s.host.clone()
+    }
+    s.rtsp_uri = "rtsp://$local_ip/$sid_num"
+
+    let setup_uuid = ascii_upper(generate_uuid_v4()?)
+    let setup_body = encode_rtsp_setup_plist(setup_uuid, 0u16)?
+    let setup_resp = s.send_rtsp(
+        "SETUP",
+        s.rtsp_uri.clone(),
+        [("Content-Type", "application/x-apple-binary-plist")],
+        setup_body,
+    )?
+    if setup_resp.status_code != 200u16 {
+        fail .Protocol("AirPlay RTSP SETUP rejected with HTTP ${setup_resp.status_code}")
+    }
+
+    if !setup_resp.body.is_empty() {
+        let ep_opt: Option<i64> = try {
+            let root = neotales.darwin.plist.parse(setup_resp.body)?
+            root.get_i64("eventPort")
+        } catch {
+            neotales.darwin.plist.PlistError.InvalidFormat(_)
+            | neotales.darwin.plist.PlistError.LimitExceeded(_)
+            | neotales.darwin.plist.PlistError.CyclicReference => .None
+        }
+        if ep_opt is .Some(ep) && ep > 0 && ep <= 65535 {
+            let _ = try {
+                s.connect_event_channel(ep.to_u16())?
+                true
+            } catch {
+                bs_core.StreamError.Network(_) | bs_core.StreamError.Timeout(_) => false,
+                _ => ?,
+            }
+        }
+    }
+
+    let empty: [u8; 0] = []
+    let _ = s.send_rtsp("POST", "/feedback", [], empty)?
+    let rec_resp = s.send_rtsp("RECORD", s.rtsp_uri.clone(), [], empty)?
+    if rec_resp.status_code != 200u16 {
+        fail .Protocol("AirPlay RTSP RECORD rejected with HTTP ${rec_resp.status_code}")
+    }
+    s.rtsp_ready = true
+}
+
+/// Ensures the AirPlay 2 Unified Media Control stream (`type = 130`, `controlType = 1`)
+/// is configured and returns its `streamID`.
+priv fn AirPlaySession.ensure_media_stream(
+    mut s: AirPlaySession,
+) -> i64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    if s.media_stream_id is .Some(sid) { return sid }
+    s.ensure_rtsp_session()?
+    let client_uuid = ascii_upper(generate_uuid_v4()?)
+    let body = encode_media_stream_setup_plist(client_uuid)?
+    let resp = s.send_rtsp(
+        "SETUP",
+        s.rtsp_uri.clone(),
+        [("Content-Type", "application/x-apple-binary-plist")],
+        body,
+    )?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay media-control stream SETUP rejected with HTTP ${resp.status_code}")
+    }
+    let root = decode_plist(resp.body)?
+    let .Some(streams_val) = root.get_key("streams") else {
+        fail .Protocol("AirPlay media-control SETUP response missing streams")
+    }
+    let .Some(streams) = streams_val.as_array() else {
+        fail .Protocol("AirPlay media-control SETUP streams is not an array")
+    }
+    if streams.is_empty() {
+        fail .Protocol("AirPlay media-control SETUP returned empty streams array")
+    }
+    let .Some(stream_id) = streams[0].get_i64("streamID") else {
+        fail .Protocol("AirPlay media-control SETUP stream missing streamID")
+    }
+    s.media_stream_id = .Some(stream_id)
+    stream_id
+}
+
+/// Sends a pre-encoded `POST /command` binary plist envelope on the media-control stream.
+priv fn AirPlaySession.send_command_body(
+    mut s: AirPlaySession,
+    stream_id: i64,
+    body: [u8],
+) -> WireResponse needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    s.send_http(
+        "POST",
+        "/command",
+        [
+            ("Content-Type", "application/x-apple-binary-plist"),
+            ("User-Agent", "AirPlay/870.14.1"),
+            ("X-Apple-ProtocolVersion", "1"),
+            ("X-Apple-StreamID", "$stream_id"),
+        ],
+        body,
+    )?
+}
+
+/// Finishes session initialization after HAP encryption is active: probes `/info`
+/// best-effort, selects the initial playback mode, and sets up RTSP when `PlayQueue`.
+priv fn finalize_authenticated_session(
+    move fd: std.os.Fd,
+    host: str,
+    port: u16,
+    mode: AirPlayMode,
+    timeout_ms: u64,
+    move cipher: HapCipher,
+    move shared_secret: Vec<u8>,
+    move rx_wire: std.bytes.Bytes,
+    move rx_plain: std.bytes.Bytes,
+) -> AirPlaySession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let session = {
+        errdefer std.sys.Net.close_quiet(move fd)
+        let session_id = generate_uuid_v4()?
+        let (dacp_id, active_remote) = generate_rtsp_ids()?
+        AirPlaySession {
+            fd: move fd,
+            event_fd: .None,
+            event_cipher: .None,
+            event_rx_wire: std.bytes.Bytes.new(),
+            event_rx_plain: std.bytes.Bytes.new(),
+            cipher: .Some(move cipher),
+            shared_secret: move shared_secret,
+            rx_wire: move rx_wire,
+            rx_plain: move rx_plain,
+            host: host.clone(),
+            port,
+            timeout_ms,
+            mode,
+            active_mode: match mode {
+                .PlayQueue => .PlayQueue,
+                .ClassicPlay => .ClassicPlay,
+                .Auto => .ClassicPlay,
+            },
+            session_id,
+            info: .None,
+            dacp_id,
+            active_remote,
+            cseq: 0u64,
+            rtsp_uri: "",
+            rtsp_ready: false,
+            media_stream_id: .None,
+            current_item_uuid: "",
+            current_rate: 0.0,
+            next_message_id: 1,
+            next_seek_id: 1,
+        }
+    }
+    errdefer session.close()
+
+    // Best-effort `/info` probe over the authenticated channel.
+    let empty: [u8; 0] = []
+    let info_opt: Option<AirPlayInfo> = try {
+        let resp = session.send_http("GET", "/info", [], empty)?
+        if resp.status_code == 200u16 && !resp.body.is_empty() {
+            .Some(parse_airplay_info(resp.body)?)
+        } else {
+            .None
+        }
+    } catch {
+        bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => .None,
+        _ => ?,
+    }
+    session.info = info_opt
+
+    if mode == .Auto {
+        if session.info is .Some(info) {
+            if info.features.unified_media_control && !info.features.video_v1 {
+                session.active_mode = .PlayQueue
+            }
+        }
+    }
+
+    if session.active_mode == .PlayQueue {
+        let _ = session.ensure_media_stream()?
+    }
+
+    session
+}
+
+/// Connects to an AirPlay 2 receiver via transient Pair-Setup (`X-Apple-HKP: 4`,
+/// `flags = 0x10`, `pin = "3939"`), upgrades the socket to HAP encryption, and
+/// prepares the requested playback mode.
+pub fn AirPlaySession.connect_transient(
+    host: str,
+    port: u16 = DEFAULT_AIRPLAY_PORT,
+    mode: AirPlayMode = .Auto,
+    timeout_ms: u64 = 10_000,
+) -> AirPlaySession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let (fd, hap_cipher, shared_secret, rx_wire, rx_plain) = {
+        let fd = dial_tcp(host, port, timeout_ms)?
+        errdefer std.sys.Net.close_quiet(move fd)
+
+        let rx_wire = std.bytes.Bytes.new()
+        let rx_plain = std.bytes.Bytes.new()
+        let cipher: Option<HapCipher> = .None
+        let empty: [u8; 0] = []
+
+        // Best-effort `/pair-pin-start` poke matching pyatv / dart_cast transient flow.
+        let poke_req = format_wire_request(
+            "POST",
+            "/pair-pin-start",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "4"),
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+            ],
+            empty,
+        )
+        let poke_wait = if timeout_ms < 3000 { timeout_ms } else { 3000 }
+        let poke_closed = try {
+            let _ = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, poke_req, poke_wait)?
+            false
+        } catch {
+            bs_core.StreamError.Timeout(_) | bs_core.StreamError.Protocol(_) => false,
+            bs_core.StreamError.Network(_) => true,
+            _ => ?,
+        }
+        if poke_closed {
+            let fresh = dial_tcp(host, port, timeout_ms)?
+            let old_fd = std.mem.replace(mut fd, move fresh)
+            std.sys.Net.close_quiet(move old_fd)
+            rx_wire.clear()
+            rx_plain.clear()
+        }
+
+        // M1 -> M2
+        let m1 = pair_setup_build_m1(true)
+        let req_m1 = format_wire_request(
+            "POST",
+            "/pair-setup",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "4"),
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+            ],
+            m1,
+        )
+        let resp_m2 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m1, timeout_ms)?
+        if resp_m2.status_code == 470u16 {
+            fail .Auth("AirPlay transient /pair-setup rejected (HTTP 470): receiver requires PIN pairing (run pair-airplay and connect_with_credentials)")
+        }
+        if resp_m2.status_code != 200u16 {
+            fail .Auth("AirPlay transient /pair-setup M1 failed with HTTP ${resp_m2.status_code}")
+        }
+        let m2 = pair_setup_parse_m2(resp_m2.body)?
+
+        // M3 -> M4 (fixed PIN "3939")
+        let (state, m3) = pair_setup_step_m3(m2, TRANSIENT_PAIRING_PIN)?
+        let req_m3 = format_wire_request(
+            "POST",
+            "/pair-setup",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "4"),
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+            ],
+            m3,
+        )
+        let resp_m4 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m3, timeout_ms)?
+        if resp_m4.status_code != 200u16 {
+            fail .Auth("AirPlay transient /pair-setup M3 failed with HTTP ${resp_m4.status_code}")
+        }
+        let shared_key = pair_setup_verify_m4(state, resp_m4.body)?
+        let hap_cipher = HapCipher.from_shared_secret(shared_key)?
+
+        // Any unread plaintext bytes remaining after M4 belong to encrypted framing now.
+        if rx_plain.len() > 0 {
+            rx_wire.push_bytes(rx_plain.view_of())
+            rx_plain.clear()
+        }
+        let shared_vec = bytes64_to_vec(shared_key)
+        (move fd, move hap_cipher, move shared_vec, move rx_wire, move rx_plain)
+    }
+
+    finalize_authenticated_session(
+        move fd,
+        host,
+        port,
+        mode,
+        timeout_ms,
+        move hap_cipher,
+        move shared_secret,
+        move rx_wire,
+        move rx_plain,
+    )?
+}
+
+/// Connects to an AirPlay receiver using persistent [[HapCredentials]] via
+/// Pair-Verify (`X-Apple-HKP: 3`), upgrading the socket to HAP encryption.
+pub fn AirPlaySession.connect_with_credentials(
+    host: str,
+    port: u16,
+    creds: HapCredentials,
+    mode: AirPlayMode = .Auto,
+    timeout_ms: u64 = 10_000,
+) -> AirPlaySession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let (fd, hap_cipher, shared_secret, rx_wire, rx_plain) = {
+        let fd = dial_tcp(host, port, timeout_ms)?
+        errdefer std.sys.Net.close_quiet(move fd)
+
+        let rx_wire = std.bytes.Bytes.new()
+        let rx_plain = std.bytes.Bytes.new()
+        let cipher: Option<HapCipher> = .None
+
+        let (pv_state, m1) = pair_verify_start()?
+        let req_m1 = format_wire_request(
+            "POST",
+            "/pair-verify",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "3"),
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+            ],
+            m1,
+        )
+        let resp_m2 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m1, timeout_ms)?
+        if resp_m2.status_code != 200u16 {
+            fail .Auth("AirPlay /pair-verify M1 failed with HTTP ${resp_m2.status_code}")
+        }
+
+        let m3 = pair_verify_step_m2_to_m3(mut pv_state, resp_m2.body, creds)?
+        let req_m3 = format_wire_request(
+            "POST",
+            "/pair-verify",
+            "HTTP/1.1",
+            [
+                ("Host", "$host:$port"),
+                ("User-Agent", "AirPlay/320.20"),
+                ("X-Apple-HKP", "3"),
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+            ],
+            m3,
+        )
+        let resp_m4 = exchange_wire(fd, mut cipher, mut rx_wire, mut rx_plain, req_m3, timeout_ms)?
+        if resp_m4.status_code != 200u16 {
+            fail .Auth("AirPlay /pair-verify M3 failed with HTTP ${resp_m4.status_code}")
+        }
+        let hap_cipher = pair_verify_finish_m4(pv_state, resp_m4.body)?
+
+        if rx_plain.len() > 0 {
+            rx_wire.push_bytes(rx_plain.view_of())
+            rx_plain.clear()
+        }
+        let shared_vec = key32_to_vec(pv_state.shared_secret)
+        (move fd, move hap_cipher, move shared_vec, move rx_wire, move rx_plain)
+    }
+
+    finalize_authenticated_session(
+        move fd,
+        host,
+        port,
+        mode,
+        timeout_ms,
+        move hap_cipher,
+        move shared_secret,
+        move rx_wire,
+        move rx_plain,
+    )?
+}
+
+/// Runs Unified Media Control playback (`insertPlayQueueItem` + `setProperty` + `setRate 1.0`).
+priv fn AirPlaySession.play_via_queue(
+    mut s: AirPlaySession,
+    item: bs_core.MediaItem,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let stream_id = s.ensure_media_stream()?
+    let item_uuid = ascii_upper(generate_uuid_v4()?)
+    let insert_body = encode_insert_play_queue_item_command(item, item_uuid)?
+    let insert_resp = s.send_command_body(stream_id, insert_body)?
+    if insert_resp.status_code != 200u16 {
+        fail .Protocol("AirPlay insertPlayQueueItem rejected with HTTP ${insert_resp.status_code}")
+    }
+    s.current_item_uuid = item_uuid.clone()
+    s.active_mode = .PlayQueue
+
+    let prop1 = encode_set_property_command("isInterestedInDateRange", .Bool(true), .Some(item_uuid))?
+    let _ = try { s.send_command_body(stream_id, prop1)?; true } catch {
+        bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+        _ => ?,
+    }
+
+    let prop2 = encode_set_property_command("actionAtItemEnd", .Integer(1), .None)?
+    let _ = try { s.send_command_body(stream_id, prop2)?; true } catch {
+        bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+        _ => ?,
+    }
+
+    let rate_body = encode_set_rate_command(1.0)?
+    let rate_resp = s.send_command_body(stream_id, rate_body)?
+    if rate_resp.status_code != 200u16 {
+        fail .Protocol("AirPlay setRate(1.0) rejected with HTTP ${rate_resp.status_code}")
+    }
+    s.current_rate = 1.0
+}
+
+/// Starts playback of `item` over `/play` (classic) or Unified Media Control
+/// PlayQueue, automatically falling back from `/play` HTTP 404 to `PlayQueue` in `.Auto` mode.
+pub fn AirPlaySession.play(
+    mut s: AirPlaySession,
+    item: bs_core.MediaItem,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        return s.play_via_queue(item)?
+    }
+
+    let body = encode_play_v1_plist(item, s.session_id)?
+    let resp = s.send_http(
+        "POST",
+        "/play",
+        [
+            ("Content-Type", "application/x-apple-binary-plist"),
+            ("User-Agent", "MediaControl/1.0"),
+        ],
+        body,
+    )?
+    if resp.status_code == 404u16 && s.mode == .Auto {
+        s.active_mode = .PlayQueue
+        return s.play_via_queue(item)?
+    }
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /play rejected with HTTP ${resp.status_code}")
+    }
+    s.current_rate = 1.0
+}
+
+/// Pauses playback (`/rate?value=0` or PlayQueue `setRate: 0.0`).
+pub fn AirPlaySession.pause(
+    mut s: AirPlaySession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        let .Some(stream_id) = s.media_stream_id else {
+            fail .Protocol("AirPlay PlayQueue pause called before play")
+        }
+        let body = encode_set_rate_command(0.0)?
+        let resp = s.send_command_body(stream_id, body)?
+        if resp.status_code != 200u16 {
+            fail .Protocol("AirPlay setRate(0.0) rejected with HTTP ${resp.status_code}")
+        }
+        s.current_rate = 0.0
+        return
+    }
+    let empty: [u8; 0] = []
+    let resp = s.send_http("POST", "/rate?value=0", [], empty)?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /rate?value=0 rejected with HTTP ${resp.status_code}")
+    }
+    s.current_rate = 0.0
+}
+
+/// Resumes playback (`/rate?value=1` or PlayQueue `setRate: 1.0`).
+pub fn AirPlaySession.resume(
+    mut s: AirPlaySession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        let .Some(stream_id) = s.media_stream_id else {
+            fail .Protocol("AirPlay PlayQueue resume called before play")
+        }
+        let body = encode_set_rate_command(1.0)?
+        let resp = s.send_command_body(stream_id, body)?
+        if resp.status_code != 200u16 {
+            fail .Protocol("AirPlay setRate(1.0) rejected with HTTP ${resp.status_code}")
+        }
+        s.current_rate = 1.0
+        return
+    }
+    let empty: [u8; 0] = []
+    let resp = s.send_http("POST", "/rate?value=1", [], empty)?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /rate?value=1 rejected with HTTP ${resp.status_code}")
+    }
+    s.current_rate = 1.0
+}
+
+/// Seeks to `secs` seconds (`/scrub?position=...` or PlayQueue `seek` CMTime).
+pub fn AirPlaySession.seek(
+    mut s: AirPlaySession,
+    secs: f64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        let .Some(stream_id) = s.media_stream_id else {
+            fail .Protocol("AirPlay PlayQueue seek called before play")
+        }
+        let seek_id = s.next_seek_id
+        s.next_seek_id += 1
+        let body = encode_seek_command(secs, s.current_item_uuid, seek_id)?
+        let resp = s.send_command_body(stream_id, body)?
+        if resp.status_code != 200u16 {
+            fail .Protocol("AirPlay seek command rejected with HTTP ${resp.status_code}")
+        }
+        if s.current_rate > 0.0 {
+            let rate_body = encode_set_rate_command(s.current_rate)?
+            let _ = try { s.send_command_body(stream_id, rate_body)?; true } catch {
+                bs_core.StreamError.Protocol(_) | bs_core.StreamError.Timeout(_) => false,
+                _ => ?,
+            }
+        }
+        return
+    }
+    let empty: [u8; 0] = []
+    let pos = format_secs_param(secs)
+    let resp = s.send_http("POST", "/scrub?position=$pos", [], empty)?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /scrub rejected with HTTP ${resp.status_code}")
+    }
+}
+
+/// Stops playback (`/stop` or PlayQueue `stop` command).
+pub fn AirPlaySession.stop(
+    mut s: AirPlaySession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        if s.media_stream_id is .Some(stream_id) {
+            let body = encode_stop_command()?
+            let _ = try { s.send_command_body(stream_id, body)?; true } catch {
+                bs_core.StreamError.Protocol(_)
+                | bs_core.StreamError.Timeout(_)
+                | bs_core.StreamError.Network(_) => false,
+                _ => ?,
+            }
+        }
+        s.current_rate = 0.0
+        return
+    }
+    let empty: [u8; 0] = []
+    let resp = s.send_http("POST", "/stop", [], empty)?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /stop rejected with HTTP ${resp.status_code}")
+    }
+    s.current_rate = 0.0
+}
+
+/// Polls the AirPlay 2 event channel for a `playbackInfo` response matching `message_id`,
+/// acknowledging any receiver-initiated event requests with `200 OK`.
+priv fn AirPlaySession.await_event_playback_info(
+    mut s: AirPlaySession,
+    message_id: i64,
+    wait_ms: u64,
+) -> Option<bs_core.PlaybackStatus> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    let .Some(efd) = std.mem.take(mut s.event_fd) else { return .None }
+    defer {
+        let old = std.mem.replace(mut s.event_fd, .Some(move efd))
+        close_optional_fd(move old)
+    }
+
+    while std.sys.Clock.now() < deadline_ns {
+        if std.mem.take(mut s.event_cipher) is .Some(ec) {
+            if s.event_rx_wire.len() >= 2 {
+                let _ = ec.decrypt_into(mut s.event_rx_wire, mut s.event_rx_plain)?
+            }
+            s.event_cipher = .Some(ec)
+        }
+        while s.event_rx_plain.len() > 0 {
+            let .Some(ev_req) = try_parse_event_request(s.event_rx_plain.view_of())? else {
+                break
+            }
+            s.event_rx_plain.consume(ev_req.consumed)
+            let reply_plain = build_event_reply(ev_req)
+            if std.mem.take(mut s.event_cipher) is .Some(ec) {
+                let enc_reply = ec.encrypt(reply_plain)
+                s.event_cipher = .Some(ec)
+                let _ = try { write_all_timed(efd, enc_reply, deadline_ns)?; true } catch {
+                    bs_core.StreamError.Network(_) | bs_core.StreamError.Timeout(_) => false,
+                    _ => ?,
+                }
+            }
+            if decode_event_message(ev_req.body) is .Some(msg) {
+                let is_resp = msg.get_string("kind") == .Some("response")
+                let matches_id = msg.get_i64("messageID") == .Some(message_id)
+                if is_resp && matches_id {
+                    return .Some(parse_unified_playback_info(ev_req.body)?)
+                }
+            }
+        }
+        let got = try {
+            read_some_timed(efd, mut s.event_rx_wire, deadline_ns)?
+        } catch {
+            bs_core.StreamError.Timeout(_) => return .None,
+            e => fail e,
+        }
+        if !got { return .None }
+    }
+    .None
+}
+
+/// Queries current playback state (`GET /playback-info` or PlayQueue `playbackInfo`).
+pub fn AirPlaySession.status(
+    mut s: AirPlaySession,
+) -> bs_core.PlaybackStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.active_mode == .PlayQueue {
+        let .Some(stream_id) = s.media_stream_id else {
+            return bs_core.PlaybackStatus { state: .Idle }
+        }
+        let msg_id = s.next_message_id
+        s.next_message_id += 1
+        let body = encode_playback_info_command(msg_id)?
+        let resp = s.send_command_body(stream_id, body)?
+        if resp.status_code != 200u16 {
+            fail .Protocol("AirPlay playbackInfo command rejected with HTTP ${resp.status_code}")
+        }
+        if !resp.body.is_empty() {
+            let parsed_opt: Option<bs_core.PlaybackStatus> = try {
+                .Some(parse_unified_playback_info(resp.body)?)
+            } catch {
+                bs_core.StreamError.Protocol(_) => .None,
+                _ => ?,
+            }
+            if parsed_opt is .Some(st) {
+                return st
+            }
+        }
+        let wait_ms = if s.timeout_ms < 3000 { s.timeout_ms } else { 3000 }
+        if s.await_event_playback_info(msg_id, wait_ms)? is .Some(st) {
+            return st
+        }
+        return bs_core.PlaybackStatus {
+            state: if s.current_rate > 0.0 { .Playing } else { .Paused },
+        }
+    }
+
+    let empty: [u8; 0] = []
+    let resp = s.send_http("GET", "/playback-info", [], empty)?
+    if resp.status_code != 200u16 {
+        fail .Protocol("AirPlay /playback-info rejected with HTTP ${resp.status_code}")
+    }
+    parse_playback_info(resp.body)?
+}

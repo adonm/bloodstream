@@ -1,0 +1,12 @@
+/// `bs_proxy`: LAN HTTP media and subtitle byte-range proxy with DLNA headers
+/// for forwarding HTTPS debrid URLs cleanly to local TVs.
+Package {
+    name: "bs_proxy"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

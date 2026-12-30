@@ -1,0 +1,14 @@
+/// `bs_cast`: pure-Blood Google Cast (CastV2) client over TCP:8009 using `tls12`
+/// (TLS 1.2/1.3 with self-signed peer cert support) and `proto`.
+Package {
+    name: "bs_cast"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls12", source: .Git { url: "https://github.com/context-dot-dev/blood-browser.git", rev: "ffd5efa8f0cfba6b58e37a28cc61d596fa66c7dd", path: "pkg/tls12" }, caps: [.Fs] }
+    ]
+}

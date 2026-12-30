@@ -1,0 +1,347 @@
+/// `bs_search`: catalog lookup (Cinemeta) and multi-source torrent search
+/// (APIBay, Knaben, Nyaa, Archive.org, Torznab/Prowlarr) over `http.Client`.
+namespace bs_search
+
+/// Default User-Agent header sent on outbound indexer and catalog requests.
+priv const DEFAULT_USER_AGENT: str = "bloodstream/0.1.0"
+
+/// Configuration for a Torznab / Prowlarr / Jackett indexer endpoint.
+@derive(Eq, Show, std.Json)
+pub struct TorznabIndexer {
+    pub name: str
+    pub base_url: str
+    pub api_key: str = ""
+}
+
+/// Configuration controlling which torrent indexers run during multi-source search.
+@derive(Eq, Show, std.Json)
+pub struct IndexerConfig {
+    pub enable_apibay: bool = true
+    pub enable_knaben: bool = true
+    pub enable_nyaa: bool = true
+    pub enable_archive_org: bool = true
+    pub torznab: Vec<TorznabIndexer> = []
+    pub user_agent: str = "bloodstream/0.1.0"
+}
+
+/// Maps an `http.ClientError` into a typed `bs_core.StreamError`.
+priv fn map_client_error(err: http.ClientError) -> bs_core.StreamError {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => .Timeout(err.describe()),
+        .Request { .. } => .Network(err.describe()),
+        .Response { status, kind, .. } => match kind {
+            .Decode { .. } | .Malformed { .. } | .BodyTooLarge { .. } => .Protocol(err.describe()),
+            .Status => {
+                if status == 401u16 || status == 403u16 {
+                    .Auth(err.describe())
+                } else if status == 404u16 {
+                    .NotFound(err.describe())
+                } else {
+                    .Network(err.describe())
+                }
+            }
+        },
+    }
+}
+
+/// Executes an HTTP GET through `http.Client`, returning the buffered response body on 2xx.
+priv fn http_get_bytes(url: str, user_agent: str) -> Vec<u8> needs { http.Client } fails { bs_core.StreamError } {
+    let headers: Vec<(str, str)> = [("Accept", "application/json, application/xml, text/xml, */*")]
+    if !user_agent.is_empty() {
+        headers.push(("User-Agent", user_agent.clone()))
+    }
+    let resp = http.Client.get(url, http.RequestOptions { headers }) catch {
+        e => fail map_client_error(e)
+    }
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    ok.body
+}
+
+/// Executes an HTTP POST with a JSON body through `http.Client`, returning the response body on 2xx.
+priv fn http_post_json_bytes(url: str, json_body: str, user_agent: str) -> Vec<u8> needs { http.Client } fails { bs_core.StreamError } {
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ]
+    if !user_agent.is_empty() {
+        headers.push(("User-Agent", user_agent.clone()))
+    }
+    let resp = http.Client.post(
+        url,
+        http.ClientBody.Json { data: json_body.clone() },
+        http.RequestOptions { headers },
+    ) catch {
+        e => fail map_client_error(e)
+    }
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    ok.body
+}
+
+/// Parses a JSON document from raw UTF-8 bytes or fails with `StreamError.Protocol`.
+priv fn parse_json_bytes(body: Vec<u8>, source: str) -> std.json.Value fails { bs_core.StreamError } {
+    std.json.Value.parse_bytes(body.view_of()) catch {
+        b => fail .Protocol("$source JSON decode failed: ${b.format()}")
+    }
+}
+
+/// Reads an optional string or numeric JSON value as text.
+priv fn json_loose_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+/// Reads a JSON field as text when it is either a string or a number.
+priv fn json_field_loose_str(obj: std.json.Value, key: str) -> Option<str> {
+    let v = obj.get_view(key)?
+    json_loose_str(v)
+}
+
+/// Reads a JSON field as a `u64` from either a number or a numeric string.
+priv fn json_field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let v = obj.get_view(key)?
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_str() is .Some(s) { return bs_core.parse_u64(bs_core.trim_ascii(s)) }
+    .None
+}
+
+/// Reads a JSON field as a non-negative `u32` from a number or numeric string.
+priv fn json_field_u32(obj: std.json.Value, key: str) -> Option<u32> {
+    let v = obj.get_view(key)?
+    if v.as_i64() is .Some(n) {
+        if n >= 0i64 && n <= 4_294_967_295i64 {
+            return .Some(n.to_u32())
+        }
+        return .None
+    }
+    if v.as_str() is .Some(s) { return bs_core.parse_u32(bs_core.trim_ascii(s)) }
+    .None
+}
+
+/// Returns the first string from either a JSON string or a JSON array of strings.
+priv fn json_field_first_str(obj: std.json.Value, key: str) -> Option<str> {
+    let v = obj.get_view(key)?
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) {
+                    if !s.is_empty() { return .Some(s) }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Decodes HTML/XML character entities and trims surrounding ASCII whitespace.
+priv fn unescape_html(text: str) -> str {
+    let decoded = xml.decode(std.bytes.of_str(text).view_of())
+    let cleaned = decoded.replace("&nbsp;", " ")
+    bs_core.trim_ascii(cleaned)
+}
+
+/// Checks whether a URL starts with `http://` or `https://`.
+priv fn is_http_url(s: str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Appends every element of `src` onto `dst`.
+priv fn append_releases(mut dst: Vec<bs_core.Release>, src: Vec<bs_core.Release>) {
+    for rel in src {
+        dst.push(rel.clone())
+    }
+}
+
+/// Searches all enabled indexers in `config` for `query`, tolerating individual source failures
+/// as long as at least one enabled source succeeds, and deduplicates the combined results.
+pub fn search_releases(query: str, config: IndexerConfig) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() { return [] }
+    let ua = if config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { config.user_agent }
+    let out: Vec<bs_core.Release> = []
+    let attempted: u64 = 0
+    let succeeded: u64 = 0
+    let first_err: Option<bs_core.StreamError> = .None
+
+    if config.enable_apibay {
+        attempted += 1
+        match try { search_apibay_with_ua(trimmed, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut out, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+    if config.enable_knaben {
+        attempted += 1
+        match try { search_knaben_with_ua(trimmed, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut out, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+    if config.enable_nyaa {
+        attempted += 1
+        match try { search_nyaa_with_ua(trimmed, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut out, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+    if config.enable_archive_org {
+        attempted += 1
+        match try { search_archive_org_with_ua(trimmed, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut out, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+    for idx in config.torznab {
+        attempted += 1
+        match try { search_torznab_with_ua(idx, trimmed, .None, .None, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut out, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+
+    if attempted > 0 && succeeded == 0 {
+        if first_err is .Some(err) { fail err }
+    }
+    bs_core.dedup_releases(out)
+}
+
+/// Checks whether a release matches `details` via absolute episode numbering (used for anime).
+priv fn match_absolute_episode(
+    release_name: str,
+    details: bs_core.TitleDetails,
+    episode: bs_core.Episode,
+    abs_ep: u32,
+) -> Option<bs_core.Span> {
+    let want_names: Vec<str> = [bs_core.normalize_title(details.card.name)]
+    for a in details.aliases {
+        let na = bs_core.normalize_title(a)
+        if !na.is_empty() { want_names.push(na) }
+    }
+    for nr in bs_core.named_releases(release_name) {
+        let got = bs_core.normalize_title(nr.name)
+        let name_ok = for wn in want_names {
+            if got == wn { break true }
+        } else {
+            false
+        }
+        if !name_ok { continue }
+        if nr.counted is .Some(bounds) {
+            if abs_ep >= bounds.0 && abs_ep <= bounds.1 {
+                if bounds.0 == bounds.1 {
+                    return .Some(.Episode(episode))
+                }
+                return .Some(.Complete)
+            }
+        }
+    }
+    .None
+}
+
+/// Searches configured indexers with smart title/episode/season-pack queries, filters candidates
+/// with `bs_core.matches_title`, sets `span` and `quality`, deduplicates, and ranks for `profile`.
+pub fn search_for_title(
+    details: bs_core.TitleDetails,
+    episode: Option<bs_core.Episode>,
+    config: IndexerConfig,
+    profile: bs_core.DeviceProfile,
+) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let base_name = bs_core.trim_ascii(details.card.name)
+    if base_name.is_empty() {
+        fail .InvalidInput("title name is empty")
+    }
+    let ua = if config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { config.user_agent }
+
+    let queries: Vec<str> = match episode {
+        .None => match details.card.year {
+            .Some(y) => ["$base_name $y"],
+            .None => [base_name.clone()],
+        },
+        .Some(ep) => [
+            "$base_name ${ep.code()}",
+            "$base_name S${bs_core.pad2(ep.season)}",
+            "$base_name complete",
+        ],
+    }
+
+    let raw: Vec<bs_core.Release> = []
+    let attempted: u64 = 0
+    let succeeded: u64 = 0
+    let first_err: Option<bs_core.StreamError> = .None
+
+    for q in queries {
+        if config.enable_apibay {
+            attempted += 1
+            match try { search_apibay_with_ua(q, ua)? } {
+                .Ok(list) => { succeeded += 1; append_releases(mut raw, list) }
+                .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+            }
+        }
+        if config.enable_knaben {
+            attempted += 1
+            match try { search_knaben_with_ua(q, ua)? } {
+                .Ok(list) => { succeeded += 1; append_releases(mut raw, list) }
+                .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+            }
+        }
+        if config.enable_nyaa {
+            attempted += 1
+            match try { search_nyaa_with_ua(q, ua)? } {
+                .Ok(list) => { succeeded += 1; append_releases(mut raw, list) }
+                .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+            }
+        }
+        if config.enable_archive_org {
+            attempted += 1
+            match try { search_archive_org_with_ua(q, ua)? } {
+                .Ok(list) => { succeeded += 1; append_releases(mut raw, list) }
+                .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+            }
+        }
+    }
+
+    let primary_query = queries[0]
+    for idx in config.torznab {
+        attempted += 1
+        match try { search_torznab_with_ua(idx, primary_query, .Some(details.card.id.clone()), episode, ua)? } {
+            .Ok(list) => { succeeded += 1; append_releases(mut raw, list) }
+            .Err(e) => if first_err.is_none() { first_err = .Some(e) }
+        }
+    }
+
+    if attempted > 0 && succeeded == 0 {
+        if first_err is .Some(err) { fail err }
+    }
+
+    let abs_ep: Option<u32> = match episode {
+        .Some(ep) => details.absolute_episode(ep),
+        .None => .None,
+    }
+
+    let matched: Vec<bs_core.Release> = []
+    for rel in raw {
+        let span_opt = bs_core.matches_title(rel.name, details.card, details.aliases, episode)
+        let final_span: Option<bs_core.Span> = match span_opt {
+            .Some(sp) => .Some(sp),
+            .None => match (episode, abs_ep) {
+                (.Some(ep), .Some(abs_n)) => match_absolute_episode(rel.name, details, ep, abs_n),
+                _ => .None,
+            },
+        }
+        if final_span is .Some(sp) {
+            let kept = rel.clone()
+            kept.span = .Some(sp)
+            kept.quality = bs_core.parse_quality(kept.name)
+            matched.push(kept)
+        }
+    }
+
+    bs_core.rank_releases(matched, episode, profile)
+}

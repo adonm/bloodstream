@@ -1,0 +1,13 @@
+/// `bs_search`: catalog lookup (Cinemeta, IMDb, AniList), multi-source torrent search
+/// (APIBay, Knaben, Nyaa, Archive.org, Torznab/Prowlarr), and OpenSubtitles over `http.Client`.
+Package {
+    name: "bs_search"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+}

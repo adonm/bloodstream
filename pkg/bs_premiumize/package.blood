@@ -1,0 +1,12 @@
+/// `bs_premiumize`: Premiumize.me cloud debrid API client (cache check, directdl,
+/// transfer create/list/delete) and end-to-end cached torrent-to-stream resolver.
+Package {
+    name: "bs_premiumize"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

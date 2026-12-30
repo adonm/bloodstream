@@ -1,0 +1,184 @@
+/// Streaming XML helpers built on `pkg/xml` for UPnP device descriptions and SOAP bodies.
+namespace bs_dlna
+
+/// Escapes `s` for XML element text content using `xml.escape_text`.
+priv fn xml_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    xml.escape_text(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Escapes `s` for a quoted XML attribute value using `xml.escape_attr`.
+priv fn xml_escape_attr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    xml.escape_attr(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Returns the decoded, trimmed text inside the first XML element matching `local_name`.
+priv fn xml_first_text(doc: str, local_name: str) -> Option<str> {
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(doc).view_of())
+    scanner.finish()
+
+    let depth: u64 = 0u64
+    let capturing = false
+    let acc = ""
+
+    loop {
+        let s = scanner.next() ?? return .None
+        let buf = scanner.buffer()
+        match s {
+            .Token { token } => match token.kind {
+                .StartTag => {
+                    if !capturing {
+                        if token.named(buf, local_name) {
+                            capturing = true
+                            depth = 1u64
+                        }
+                    } else if token.named(buf, local_name) {
+                        depth += 1u64
+                    }
+                }
+                .EmptyTag => {
+                    if !capturing && token.named(buf, local_name) {
+                        return .Some("")
+                    }
+                }
+                .EndTag => {
+                    if capturing && token.named(buf, local_name) {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            return .Some(bs_core.trim_ascii(acc))
+                        }
+                    }
+                }
+                .Text => {
+                    if capturing {
+                        acc.push(xml.decode(token.content(buf)))
+                    }
+                }
+                .Cdata => {
+                    if capturing {
+                        acc.push(std.text.from_utf8_lossy(token.content(buf)))
+                    }
+                }
+                _ => (),
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    .None
+}
+
+/// Raw UPnP `<service>` entry extracted from a device description document.
+priv struct RawUpnpService {
+    priv service_type: str
+    priv control_url: str
+}
+
+/// Raw fields extracted from a UPnP device description document in one streaming pass.
+priv struct RawDeviceDescription {
+    priv url_base: str = ""
+    priv friendly_name: str = ""
+    priv manufacturer: str = ""
+    priv model_name: str = ""
+    priv udn: str = ""
+    priv services: Vec<RawUpnpService> = []
+}
+
+priv fn scan_device_description(xml_text: str) -> RawDeviceDescription fails { bs_core.StreamError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text).view_of())
+    scanner.finish()
+
+    let out = RawDeviceDescription {}
+    let in_service = false
+    let cur_service_type = ""
+    let cur_control_url = ""
+    let active_field = ""
+    let field_buf = ""
+
+    loop {
+        let step = scanner.next() catch {
+            e => fail .Protocol("malformed UPnP device description XML ($e)"),
+        }
+        let buf = scanner.buffer()
+        match step {
+            .Token { token } => match token.kind {
+                .StartTag => {
+                    if token.named(buf, "service") {
+                        in_service = true
+                        cur_service_type = ""
+                        cur_control_url = ""
+                        active_field = ""
+                        field_buf = ""
+                    } else if in_service {
+                        if token.named(buf, "serviceType") {
+                            active_field = "serviceType"
+                            field_buf = ""
+                        } else if token.named(buf, "controlURL") {
+                            active_field = "controlURL"
+                            field_buf = ""
+                        }
+                    } else if token.named(buf, "URLBase") {
+                        active_field = "URLBase"
+                        field_buf = ""
+                    } else if token.named(buf, "friendlyName") {
+                        active_field = "friendlyName"
+                        field_buf = ""
+                    } else if token.named(buf, "manufacturer") {
+                        active_field = "manufacturer"
+                        field_buf = ""
+                    } else if token.named(buf, "modelName") {
+                        active_field = "modelName"
+                        field_buf = ""
+                    } else if token.named(buf, "UDN") {
+                        active_field = "UDN"
+                        field_buf = ""
+                    }
+                }
+                .Text => {
+                    if !active_field.is_empty() {
+                        field_buf.push(xml.decode(token.content(buf)))
+                    }
+                }
+                .Cdata => {
+                    if !active_field.is_empty() {
+                        field_buf.push(std.text.from_utf8_lossy(token.content(buf)))
+                    }
+                }
+                .EndTag => {
+                    if !active_field.is_empty() && token.named(buf, active_field) {
+                        let val = bs_core.trim_ascii(field_buf)
+                        match active_field {
+                            "serviceType" => cur_service_type = val,
+                            "controlURL" => cur_control_url = val,
+                            "URLBase" => if out.url_base.is_empty() { out.url_base = val },
+                            "friendlyName" => if out.friendly_name.is_empty() { out.friendly_name = val },
+                            "manufacturer" => if out.manufacturer.is_empty() { out.manufacturer = val },
+                            "modelName" => if out.model_name.is_empty() { out.model_name = val },
+                            "UDN" => if out.udn.is_empty() { out.udn = val },
+                            _ => (),
+                        }
+                        active_field = ""
+                        field_buf = ""
+                    } else if in_service && token.named(buf, "service") {
+                        if !cur_service_type.is_empty() && !cur_control_url.is_empty() {
+                            out.services.push(RawUpnpService {
+                                service_type: cur_service_type.clone(),
+                                control_url: cur_control_url.clone(),
+                            })
+                        }
+                        in_service = false
+                        cur_service_type = ""
+                        cur_control_url = ""
+                    }
+                }
+                _ => (),
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}

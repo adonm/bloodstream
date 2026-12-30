@@ -1,0 +1,329 @@
+/// Pure UPnP/DLNA parsers and builders: device description, protocolInfo, MIME negotiation,
+/// DIDL-Lite metadata, SOAP envelopes, UPnP clock formatting/parsing, and playback state parsers.
+namespace bs_dlna
+
+priv const AV_TRANSPORT_PREFIX: str = "urn:schemas-upnp-org:service:AVTransport:"
+priv const RENDERING_CONTROL_PREFIX: str = "urn:schemas-upnp-org:service:RenderingControl:"
+priv const CONNECTION_MANAGER_PREFIX: str = "urn:schemas-upnp-org:service:ConnectionManager:"
+
+/// Standard DLNA 1.5 fourth protocolInfo field enabling byte-range seek and streaming mode.
+pub const DLNA_ORG_FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
+priv fn resolve_control_url(base: std.url.Url, raw_control: str) -> Option<str> {
+    let u = base.resolve(raw_control) ?? return .None
+    if u.scheme == "http" || u.scheme == "https" { .Some(u.text) } else { .None }
+}
+
+priv fn find_service(services: Vec<DlnaService>, prefix: str) -> Option<DlnaService> {
+    let lower_prefix = bs_core.ascii_lower(prefix)
+    for svc in services {
+        if bs_core.ascii_lower(svc.kind).starts_with(lower_prefix) {
+            return .Some(svc.clone())
+        }
+    }
+    .None
+}
+
+/// Parses a UPnP MediaRenderer XML device description fetched from `location_url`.
+pub fn parse_device_description(xml_text: str, location_url: str) -> DlnaRenderer
+    fails { bs_core.StreamError }
+{
+    let loc = std.url.parse(location_url) catch {
+        _ => fail .InvalidInput("invalid DLNA location URL: '$location_url'"),
+    }
+    if loc.scheme != "http" && loc.scheme != "https" {
+        fail .InvalidInput("DLNA location URL must use http or https: '$location_url'")
+    }
+    let raw = scan_device_description(xml_text)?
+
+    let base: std.url.Url = if !raw.url_base.is_empty() {
+        std.url.parse(raw.url_base) ?? loc.clone()
+    } else {
+        loc.clone()
+    }
+
+    let services: Vec<DlnaService> = []
+    for svc in raw.services {
+        if resolve_control_url(base, svc.control_url) is .Some(url) {
+            services.push(DlnaService {
+                kind: svc.service_type.clone(),
+                control_url: url,
+            })
+        }
+    }
+
+    let .Some(av_transport) = find_service(services, AV_TRANSPORT_PREFIX) else {
+        fail .Protocol("DLNA device description at '$location_url' is missing AVTransport service")
+    }
+    let rendering_control = find_service(services, RENDERING_CONTROL_PREFIX)
+    let connection_manager = find_service(services, CONNECTION_MANAGER_PREFIX)
+
+    let name = if !raw.friendly_name.is_empty() {
+        raw.friendly_name.clone()
+    } else if !raw.model_name.is_empty() {
+        raw.model_name.clone()
+    } else {
+        "DLNA Renderer"
+    }
+    let port: u16 = match loc.port {
+        .Some(p) => p,
+        .None => if loc.scheme == "https" { 443u16 } else { 80u16 },
+    }
+    let dev_id = if !raw.udn.is_empty() {
+        raw.udn.clone()
+    } else {
+        "dlna:${loc.host}:$port"
+    }
+
+    let device = bs_core.CastDevice {
+        id: dev_id,
+        name,
+        host: loc.host.clone(),
+        port,
+        protocol: .Dlna,
+        model: raw.model_name,
+        manufacturer: raw.manufacturer,
+        location_url: location_url.clone(),
+        airplay_features: .None,
+    }
+    DlnaRenderer {
+        device,
+        udn: raw.udn,
+        av_transport,
+        rendering_control,
+        connection_manager,
+        sink_mimes: [],
+    }
+}
+
+/// Extracts unique HTTP-GET MIME types advertised inside `<Sink>` from a
+/// `ConnectionManager#GetProtocolInfo` SOAP response.
+pub fn parse_protocol_info_sink(xml_text: str) -> Vec<str> {
+    let .Some(sink) = xml_first_text(xml_text, "Sink") else { return [] }
+    let out: Vec<str> = []
+    for raw_entry in sink.split(",") {
+        let entry = bs_core.trim_ascii(raw_entry)
+        if entry.is_empty() { continue }
+        let .Some(p1) = bs_core.split_byte(entry, ':') else { continue }
+        if !bs_core.eq_ascii_case(bs_core.trim_ascii(p1.0), "http-get") { continue }
+        let .Some(p2) = bs_core.split_byte(p1.1, ':') else { continue }
+        let mime_raw = match bs_core.split_byte(p2.1, ':') {
+            .Some(p3) => p3.0,
+            .None => p2.1,
+        }
+        let mime = bs_core.ascii_lower(bs_core.trim_ascii(mime_raw))
+        if mime.is_empty() || mime == "*" { continue }
+        if !out.contains(mime) {
+            out.push(mime)
+        }
+    }
+    out
+}
+
+priv fn container_of_mime(mime: str) -> Option<bs_core.Container> {
+    let m = bs_core.ascii_lower(bs_core.trim_ascii(mime))
+    match m {
+        "video/x-matroska" | "video/x-mkv" | "video/mkv" | "video/matroska" => .Some(.Mkv),
+        "video/mp4" | "video/mpeg4" | "video/x-m4v" => .Some(.Mp4),
+        "video/webm" => .Some(.WebM),
+        "video/avi" | "video/x-msvideo" | "video/x-avi" | "video/msvideo" => .Some(.Avi),
+        "video/mp2t" | "video/vnd.dlna.mpeg-tts" => .Some(.Ts),
+        "video/quicktime" => .Some(.Mov),
+        "video/mpeg" | "video/mpg" => .Some(.Mpeg),
+        "video/x-ms-wmv" => .Some(.Wmv),
+        _ => .None,
+    }
+}
+
+priv fn strip_url_query(url: str) -> str {
+    match bs_core.split_byte(url, '?') {
+        .Some(pair) => pair.0,
+        .None => url.clone(),
+    }
+}
+
+/// Selects the MIME spelling for `item` that best matches `renderer.sink_mimes`
+/// (for example matching `video/x-mkv` on Sony/Samsung TVs for MKV items), falling back
+/// to `item.content_type`.
+pub fn choose_mime(renderer: DlnaRenderer, item: bs_core.MediaItem) -> str {
+    let fallback = if !bs_core.trim_ascii(item.content_type).is_empty() {
+        bs_core.trim_ascii(item.content_type)
+    } else {
+        "video/mp4"
+    }
+    let container: Option<bs_core.Container> = match container_of_mime(fallback) {
+        .Some(c) => .Some(c),
+        .None => match bs_core.file_type_of(strip_url_query(item.url)) {
+            .Some(ft) => ft.container,
+            .None => .None,
+        },
+    }
+    if container is .Some(c) {
+        let aliases = c.mimes()
+        for advertised in renderer.sink_mimes {
+            let norm = bs_core.ascii_lower(bs_core.trim_ascii(advertised))
+            if aliases.contains(norm) {
+                return norm
+            }
+        }
+    }
+    fallback
+}
+
+/// Builds a DIDL-Lite XML document for `item` with `mime`, DLNA 1.5 flags, duration,
+/// and companion subtitle tags (`<res>`, `sec:CaptionInfoEx`, and `sec:CaptionInfo`).
+pub fn build_didl_lite(item: bs_core.MediaItem, mime: str) -> str {
+    let upnp_class = if item.is_film { "object.item.videoItem.movie" } else { "object.item.videoItem" }
+    let size_attr = if item.size_bytes > 0u64 { " size=\"${item.size_bytes}\"" } else { "" }
+    let dur_attr = match item.duration_secs {
+        .Some(d) => if d > 0.0 && is_finite_f64(d) {
+            " duration=\"${format_upnp_clock(d)}.000\""
+        } else {
+            ""
+        },
+        .None => "",
+    }
+    let esc_mime = xml_escape_attr(mime)
+    let esc_url = xml_escape_text(item.url)
+    let res = "<res protocolInfo=\"http-get:*:$esc_mime:$DLNA_ORG_FEATURES\"$size_attr$dur_attr>$esc_url</res>"
+
+    for sub in item.subtitles {
+        let raw_fmt = bs_core.ascii_lower(bs_core.trim_ascii(sub.format))
+        let fmt = if raw_fmt.is_empty() { "srt" } else { raw_fmt }
+        let esc_sub_url = xml_escape_text(sub.url)
+        let esc_fmt = xml_escape_attr(fmt)
+        res.push("<res protocolInfo=\"http-get:*:text/$esc_fmt:*\">$esc_sub_url</res>")
+        res.push("<sec:CaptionInfoEx sec:type=\"$esc_fmt\">$esc_sub_url</sec:CaptionInfoEx>")
+        res.push("<sec:CaptionInfo sec:type=\"$esc_fmt\">$esc_sub_url</sec:CaptionInfo>")
+    }
+
+    let out = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
+    out.push("xmlns:dc=\"http://purl.org/dc/elements/1.1/\" ")
+    out.push("xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" ")
+    out.push("xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\" ")
+    out.push("xmlns:sec=\"http://www.sec.co.kr/\">")
+    out.push("<item id=\"0\" parentID=\"-1\" restricted=\"1\">")
+    out.push("<dc:title>${xml_escape_text(item.title)}</dc:title>")
+    out.push("<upnp:class>$upnp_class</upnp:class>")
+    out.push(res)
+    out.push("</item></DIDL-Lite>")
+    out
+}
+
+/// Wraps pre-formatted `args_xml` in a UPnP SOAP 1.1 envelope for `service_type` and `action`.
+pub fn build_soap_envelope(service_type: str, action: str, args_xml: str) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    out.push("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" ")
+    out.push("s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">")
+    out.push("<s:Body><u:$action xmlns:u=\"${xml_escape_attr(service_type)}\">")
+    out.push(args_xml)
+    out.push("</u:$action></s:Body></s:Envelope>")
+    out
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    (std.f64.to_bits(x) & 0x7FF0_0000_0000_0000u64) != 0x7FF0_0000_0000_0000u64
+}
+
+/// Formats seconds as a UPnP `H:MM:SS` clock string (clamping negatives and non-finite inputs to `0:00:00`).
+pub fn format_upnp_clock(secs: f64) -> str {
+    let clamped = if secs > 0.0 && is_finite_f64(secs) { secs } else { 0.0 }
+    let whole = std.f64.round(clamped).to_u64()
+    let hours = whole / 3600u64
+    let mins = ((whole / 60u64) % 60u64).to_u32()
+    let rem = (whole % 60u64).to_u32()
+    "$hours:${bs_core.pad2(mins)}:${bs_core.pad2(rem)}"
+}
+
+priv fn parse_nonneg_decimal(s: str) -> Option<f64> {
+    let trimmed = bs_core.trim_ascii(s)
+    if trimmed.is_empty() { return .None }
+    let saw_dot = false
+    let saw_digit = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if bs_core.is_ascii_digit(b) {
+            saw_digit = true
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    let v = std.num.parse_f64(trimmed) ?? return .None
+    if is_finite_f64(v) && v >= 0.0 { .Some(v) } else { .None }
+}
+
+/// Parses a UPnP `H:MM:SS` or `H:MM:SS.fff` clock string into seconds, returning `None`
+/// for sentinel values like `NOT_IMPLEMENTED` or `--:--:--`.
+pub fn parse_upnp_clock(text: str) -> Option<f64> {
+    let trimmed = bs_core.trim_ascii(text)
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split(":")
+    if parts.len() != 3u64 { return .None }
+    let h_str = parts[0].clone()
+    while h_str.starts_with("+") {
+        h_str = h_str[1..h_str.len()].clone()
+    }
+    let hours = bs_core.parse_u64(h_str)?
+    let mins = bs_core.parse_u64(parts[1])?
+    let sec_part = match bs_core.split_byte(parts[2], '/') {
+        .Some(pair) => pair.0,
+        .None => parts[2].clone(),
+    }
+    let secs = parse_nonneg_decimal(sec_part)?
+    let total = hours.to_f64() * 3600.0 + mins.to_f64() * 60.0 + secs
+    if is_finite_f64(total) { .Some(total) } else { .None }
+}
+
+/// Parses `<CurrentTransportState>` from an `AVTransport#GetTransportInfo` SOAP response.
+pub fn parse_transport_state(xml_text: str) -> bs_core.PlaybackState {
+    let .Some(state) = xml_first_text(xml_text, "CurrentTransportState") else {
+        return .Unknown
+    }
+    match bs_core.ascii_lower(bs_core.trim_ascii(state)) {
+        "playing" => .Playing,
+        "paused_playback" | "paused_recording" => .Paused,
+        "transitioning" => .Buffering,
+        "stopped" => .Stopped,
+        "no_media_present" => .Idle,
+        _ => .Unknown,
+    }
+}
+
+/// Parses `(position_secs, duration_secs)` from an `AVTransport#GetPositionInfo` SOAP response.
+pub fn parse_position_info(xml_text: str) -> (f64, Option<f64>) {
+    let rel: Option<f64> = match xml_first_text(xml_text, "RelTime") {
+        .Some(t) => parse_upnp_clock(t),
+        .None => .None,
+    }
+    let pos = match rel {
+        .Some(s) => s,
+        .None => match xml_first_text(xml_text, "AbsTime") {
+            .Some(t) => parse_upnp_clock(t) ?? 0.0,
+            .None => 0.0,
+        },
+    }
+    let dur: Option<f64> = match xml_first_text(xml_text, "TrackDuration") {
+        .Some(t) => parse_upnp_clock(t),
+        .None => .None,
+    }
+    (pos, dur)
+}
+
+/// Parses `<CurrentVolume>` from a `RenderingControl#GetVolume` SOAP response.
+pub fn parse_volume(xml_text: str) -> Option<u32> {
+    let text = xml_first_text(xml_text, "CurrentVolume")?
+    bs_core.parse_u32(bs_core.trim_ascii(text))
+}
+
+/// Parses `<CurrentMute>` from a `RenderingControl#GetMute` SOAP response.
+pub fn parse_mute(xml_text: str) -> Option<bool> {
+    let text = xml_first_text(xml_text, "CurrentMute")?
+    match bs_core.ascii_lower(bs_core.trim_ascii(text)) {
+        "1" | "true" | "yes" => .Some(true),
+        "0" | "false" | "no" => .Some(false),
+        _ => .None,
+    }
+}

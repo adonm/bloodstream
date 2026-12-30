@@ -1,0 +1,182 @@
+namespace bloodstream
+
+test "parse_watch_query splits series title and episode formats" {
+    let q1 = parse_watch_query("Breaking Bad s5ep3")
+    assert q1.title == "Breaking Bad"
+    assert q1.episode == .Some(bs_core.Episode { season: 5, episode: 3 })
+
+    let q2 = parse_watch_query("Attack on Titan 3x17")
+    assert q2.title == "Attack on Titan"
+    assert q2.episode == .Some(bs_core.Episode { season: 3, episode: 17 })
+
+    let q3 = parse_watch_query("The Bear season 2 episode 4")
+    assert q3.title == "The Bear"
+    assert q3.episode == .Some(bs_core.Episode { season: 2, episode: 4 })
+
+    let q4 = parse_watch_query("Blade Runner 2049")
+    assert q4.title == "Blade Runner 2049"
+    assert q4.episode.is_none()
+}
+
+test "find_device matches by name, host, protocol, and skips audio-only by default" {
+    let devices: Vec<bs_core.CastDevice> = [
+        bs_core.CastDevice {
+            id: "homepod-1",
+            name: "Big",
+            protocol: .AirPlay,
+            host: "192.168.8.121",
+            port: 7000,
+            model: "AudioAccessory5,1",
+            airplay_features: .Some(bs_core.AirPlayFeatures {}),
+        },
+        bs_core.CastDevice {
+            id: "bravia-dlna",
+            name: "Living Room TV",
+            protocol: .Dlna,
+            host: "192.168.8.113",
+            port: 52323,
+            model: "KD-75X80J",
+            manufacturer: "Sony Corporation",
+            location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+        },
+        bs_core.CastDevice {
+            id: "atv-1",
+            name: "Living Room",
+            protocol: .AirPlay,
+            host: "192.168.8.135",
+            port: 7000,
+            model: "AppleTV14,1",
+            airplay_features: .Some(bs_core.AirPlayFeatures {
+                video_v1: true,
+                video_v2: true,
+                unified_media_control: true,
+            }),
+        },
+    ]
+
+    let def_dev = find_device(devices, "")
+    assert def_dev.is_some()
+    if def_dev is .Some(d) {
+        assert d.id == "bravia-dlna"
+    }
+
+    let by_model = find_device(devices, "KD-75X80J")
+    assert by_model.is_some()
+    if by_model is .Some(d) {
+        assert d.host == "192.168.8.113"
+    }
+
+    let by_proto = find_device(devices, "living", .Some(.AirPlay))
+    assert by_proto.is_some()
+    if by_proto is .Some(d) {
+        assert d.id == "atv-1"
+    }
+}
+
+test "search_and_resolve resolves cached episode and casts to DLNA end-to-end" {
+    let hash = "0123456789abcdef0123456789abcdef01234567"
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/catalog/movie/" },
+            200u16,
+            r#"{"metas":[]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/catalog/series/" },
+            200u16,
+            r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/meta/series/tt0903747.json" },
+            200u16,
+            r#"{"meta":{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013","videos":[{"season":5,"episode":3,"title":"Hazard Pay"}]}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/q.php" },
+            200u16,
+            "[{\"name\":\"Breaking.Bad.S05.1080p.BluRay.x264\",\"info_hash\":\"$hash\",\"seeders\":\"120\",\"leechers\":\"10\",\"size\":\"18000000000\"}]",
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/cache/check" },
+            200u16,
+            r#"{"status":"success","response":[true],"transcoded":[true],"filename":["Breaking.Bad.S05"],"filesize":[18000000000]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/transfer/directdl" },
+            200u16,
+            r#"{"status":"success","filename":"Breaking.Bad.S05","filesize":18000000000,"content":[{"path":"Season 05/Breaking.Bad.S05E03.1080p.mkv","size":2200000000,"link":"https://cdn.pm.test/s05e03.mkv","stream_link":"https://cdn.pm.test/s05e03.mp4"},{"path":"Season 05/Breaking.Bad.S05E03.en.srt","size":48000,"link":"https://cdn.pm.test/s05e03.en.srt","stream_link":""}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/MediaRenderer.xml" },
+            200u16,
+            r#"<?xml version="1.0"?><root><device><friendlyName>Living Room TV</friendlyName><manufacturer>Sony</manufacturer><modelName>KD-75X80J</modelName><UDN>uuid:bravia-1</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/upnp/control/RenderingControl</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/upnp/control/ConnectionManager</controlURL></service></serviceList></device></root>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/ConnectionManager" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetProtocolInfoResponse><Sink>http-get:*:video/x-matroska:*,http-get:*:video/mp4:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/AVTransport" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:00:15</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/RenderingControl" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetVolumeResponse><CurrentVolume>30</CurrentVolume></u:GetVolumeResponse><u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#,
+        )
+
+        let idx = bs_search.IndexerConfig {
+            enable_apibay: true,
+            enable_knaben: false,
+            enable_nyaa: false,
+            enable_archive_org: false,
+        }
+        let pm = bs_premiumize.Config {
+            api_key: "pm-test-key",
+            base_url: "https://api.pm.test/api",
+        }
+
+        // DLNA supports MKV directly.
+        let dlna_pb = search_and_resolve("Breaking Bad s5ep3", pm, idx, bs_core.DeviceProfile.dlna_4k())?
+        assert dlna_pb.item.title == "Breaking Bad S05E03"
+        assert dlna_pb.item.url == "https://cdn.pm.test/s05e03.mkv"
+        assert dlna_pb.item.subtitles.len() == 1
+        assert dlna_pb.item.subtitles[0].url == "https://cdn.pm.test/s05e03.en.srt"
+
+        // AirPlay prefers Premiumize's transcoded MP4 stream_link when torrent file is MKV.
+        let ap_pb = search_and_resolve("Breaking Bad s5ep3", pm, idx, bs_core.DeviceProfile.airplay())?
+        assert ap_pb.item.url == "https://cdn.pm.test/s05e03.mp4"
+
+        let tv = bs_core.CastDevice {
+            id: "uuid:bravia-1",
+            name: "Living Room TV",
+            protocol: .Dlna,
+            host: "192.168.8.113",
+            port: 52323,
+            location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+        }
+        let handle = CastHandle.connect(tv)?
+        defer handle.close()
+        handle.play(dlna_pb.item)?
+        let st = handle.status()?
+        assert st.state == .Playing
+        assert st.position_secs == 15.0
+        assert st.volume == .Some(30u32)
+        handle.pause()?
+        handle.seek(120.0)?
+        handle.set_volume(45u32)?
+        handle.stop()?
+    }
+}

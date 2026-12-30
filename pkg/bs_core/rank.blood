@@ -1,0 +1,130 @@
+/// Release deduplication and streaming-focused scoring/ranking.
+namespace bs_core
+
+/// Deduplicates releases by normalized lowercase info hash, keeping the entry with the
+/// highest seeder count and preferring cached/magnet metadata.
+pub fn dedup_releases(releases: Vec<Release>) -> Vec<Release> {
+    let out: Vec<Release> = []
+    let seen: Map<str, u64> = Map.new()
+    for rel in releases {
+        let key = normalize_info_hash(rel.info_hash) ?? ascii_lower(rel.name)
+        match seen.get_cloned(key) {
+            .Some(idx) => {
+                let prev = out[idx]
+                if rel.seeders > prev.seeders {
+                    let merged = rel.clone()
+                    if merged.cached.is_none() { merged.cached = prev.cached }
+                    if merged.torrent_url.is_none() { merged.torrent_url = prev.torrent_url.clone() }
+                    out[idx] = merged
+                } else if prev.cached.is_none() && rel.cached.is_some() {
+                    let merged = prev.clone()
+                    merged.cached = rel.cached
+                    out[idx] = merged
+                }
+            }
+            .None => {
+                let idx = out.len()
+                seen.insert(key, idx)
+                out.push(rel.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Computes a deterministic preference score for streaming a release on `profile`.
+pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: DeviceProfile) -> i64 {
+    let score: i64 = 0
+
+    // Instant debrid cache hit dominates startup latency.
+    if rel.cached == .Some(true) {
+        score += 10_000
+    } else if rel.cached == .Some(false) {
+        score -= 2_000
+    }
+
+    // Penalize CAM/TS/SCR releases heavily.
+    if rel.quality.cam {
+        score -= 8_000
+    }
+
+    // Codec compatibility with target device.
+    if !profile.supports_quality(rel.quality) {
+        score -= 6_000
+    }
+
+    // Span specificity: exact episode > single season pack > multi-season > complete.
+    if want_episode is .Some(ep) {
+        match rel.span {
+            .Some(.Episode(e)) => if e == ep { score += 1_200 },
+            .Some(.Season(s)) => if s == ep.season { score += 800 },
+            .Some(.Seasons { first, last }) => if ep.season >= first && ep.season <= last { score += 500 },
+            .Some(.Complete) => score += 350,
+            _ => (),
+        }
+    }
+
+    // Resolution fit up to `profile.max_resolution`.
+    let res_pts: i64 = match rel.quality.resolution {
+        .Some(.P2160) => if profile.max_resolution == .P2160 { 900 } else { 300 },
+        .Some(.P1080) => 800,
+        .Some(.P720) => 500,
+        .Some(.Sd) => 150,
+        .None => 200,
+    }
+    score += res_pts
+
+    // HDR bonus only when receiver supports HDR.
+    if rel.quality.hdr {
+        if profile.allow_hdr { score += 120 } else { score -= 250 }
+    }
+
+    // Prefer MP4/H264 slightly when receiver prefers MP4 (e.g. AirPlay).
+    if profile.prefer_mp4 {
+        let lower = ascii_lower(rel.name)
+        if lower.contains("mp4") { score += 150 }
+        if rel.quality.codec == .Some(.H264) { score += 100 }
+    }
+
+    // Avoid ultra-bloated remuxes over Wi-Fi unless requested, still keep high quality high.
+    if rel.quality.remux && rel.size_bytes > 45_000_000_000u64 {
+        score -= 200
+    }
+
+    // Logarithmic-style bounded seeder bonus (caps at +400).
+    let seeds = rel.seeders.to_i64()
+    if seeds >= 200 {
+        score += 400
+    } else if seeds >= 50 {
+        score += 300
+    } else if seeds >= 15 {
+        score += 200
+    } else if seeds >= 5 {
+        score += 100
+    } else if seeds > 0 {
+        score += seeds * 15
+    }
+
+    score
+}
+
+/// Deduplicates and sorts candidate releases best-first for streaming on `profile`.
+pub fn rank_releases(releases: Vec<Release>, want_episode: Option<Episode>, profile: DeviceProfile) -> Vec<Release> {
+    let unique = dedup_releases(releases)
+    unique.sort_by { a, b =>
+        let sa = score_release(a, want_episode, profile)
+        let sb = score_release(b, want_episode, profile)
+        if sb > sa {
+            .Greater
+        } else if sb < sa {
+            .Less
+        } else if b.seeders > a.seeders {
+            .Greater
+        } else if b.seeders < a.seeders {
+            .Less
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    unique
+}

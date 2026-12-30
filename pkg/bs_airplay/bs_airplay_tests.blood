@@ -1,0 +1,598 @@
+namespace bs_airplay
+
+test "TLV8 round-trips empty, single-byte, and >255-byte fragmented items" {
+    let big: Vec<u8> = Vec.with_capacity(600)
+    for i in 0..600 {
+        big.push(((i * 37 + 11) & 0xFF).to_u8())
+    }
+    let items: Vec<TlvItem> = [
+        tlv8_item_u8(TAG_METHOD, METHOD_PAIR_SETUP),
+        tlv8_item_u8(TAG_STATE, 0x01u8),
+        tlv8_item(TAG_IDENTIFIER, []),
+        tlv8_item(TAG_PUBLIC_KEY, big),
+        tlv8_item_u8(TAG_FLAGS, FLAG_TRANSIENT),
+    ]
+    let wire = tlv8_encode(items)
+    // 600 bytes splits into 255 + 255 + 90 -> three headers of 2 bytes each
+    // Total: (2+1) + (2+1) + (2+0) + (2+255 + 2+255 + 2+90) + (2+1) = 617
+    assert wire.len() == 617
+
+    let decoded = tlv8_decode(wire)?
+    assert decoded.len() == 5
+    assert tlv8_get_u8(decoded, TAG_METHOD) == .Some(METHOD_PAIR_SETUP)
+    assert tlv8_get_u8(decoded, TAG_STATE) == .Some(0x01u8)
+    assert tlv8_get(decoded, TAG_IDENTIFIER) == .Some([])
+    assert tlv8_get(decoded, TAG_PUBLIC_KEY) == .Some(big)
+    assert tlv8_get_u8(decoded, TAG_FLAGS) == .Some(FLAG_TRANSIENT)
+    assert tlv8_get(decoded, TAG_ERROR) == .None
+}
+
+test "TLV8 rejects truncated header and overflowing length" {
+    let truncated = try {
+        let _ = tlv8_decode([TAG_STATE])?
+        false
+    } catch {
+        bs_core.StreamError.Protocol(_) => true,
+        _ => ?,
+    }
+    assert truncated
+
+    let overflow = try {
+        let _ = tlv8_decode([TAG_PUBLIC_KEY, 10u8, 1u8, 2u8])?
+        false
+    } catch {
+        bs_core.StreamError.Protocol(_) => true,
+        _ => ?,
+    }
+    assert overflow
+}
+
+test "BigUint arithmetic, modular operations, and Montgomery mod_pow match exact values" {
+    let a = BigUint.from_u64(0x1234_5678_9ABC_DEF0u64)
+    let b = BigUint.from_u64(0xFEDC_BA98_7654_3210u64)
+    let sum = BigUint.add(a, b)
+    assert BigUint.sub(sum, b) == a
+    assert BigUint.sub(a, sum) == BigUint.zero()
+
+    // Check padded and unpadded big-endian encodings.
+    let small = BigUint.from_u64(5u64)
+    assert small.to_be_bytes_unpadded() == [5u8]
+    let padded = small.to_be_bytes_padded(4)
+    assert padded == [0u8, 0u8, 0u8, 5u8]
+    assert BigUint.from_be_bytes(padded) == small
+    assert BigUint.zero().to_be_bytes_unpadded() == [0u8]
+
+    // 128-bit mul & rem & mod_pow against odd and even moduli.
+    let m_odd = BigUint.from_u64(1_000_000_007u64)
+    let m_even = BigUint.from_u64(1_000_000_000u64)
+    // 5^100 mod 1_000_000_007 == 146981449
+    let p_odd = BigUint.mod_pow(BigUint.from_u64(5u64), BigUint.from_u64(100u64), m_odd)?
+    assert p_odd == BigUint.from_u64(146_981_449u64)
+    // 3^20 mod 1_000_000_000 == 486784401
+    let p_even = BigUint.mod_pow(BigUint.from_u64(3u64), BigUint.from_u64(20u64), m_even)?
+    assert p_even == BigUint.from_u64(486_784_401u64)
+
+    // mod_sub wraps cleanly when a < b.
+    assert BigUint.mod_sub(BigUint.from_u64(3u64), BigUint.from_u64(10u64), BigUint.from_u64(13u64))?
+        == BigUint.from_u64(6u64)
+
+    // Verify RFC 5054 3072-bit prime N length and boundary bytes.
+    let n = srp_prime_n()
+    assert n.bit_len() == 3072
+    let n_bytes = n.to_be_bytes_padded(SRP_PRIME_BYTES)
+    assert n_bytes.len() == 384
+    assert n_bytes[0] == 0xFFu8 && n_bytes[383] == 0xFFu8
+    // Fermat's Little Theorem check on N: g^(N - 1) mod N == 1 (actually test smaller exponent + identity)
+    let g = srp_generator_g()
+    let e1 = BigUint.from_u64(12345u64)
+    let e2 = BigUint.from_u64(67890u64)
+    let lhs = BigUint.mod_mul(BigUint.mod_pow(g, e1, n)?, BigUint.mod_pow(g, e2, n)?, n)?
+    let rhs = BigUint.mod_pow(g, BigUint.add(e1, e2), n)?
+    assert lhs == rhs
+}
+
+test "3072-bit HAP SRP-6a client and server complete mutual proof verification" {
+    let salt: [u8; 16] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8,
+    ]
+    let a_priv: [u8; 32] = [0x42u8; 32]
+    let b_priv: [u8; 32] = [0x7Au8; 32]
+
+    let (server, server_pub_b) = SrpServer.start_with_private(salt, TRANSIENT_PAIRING_PIN, b_priv)?
+    assert server_pub_b.len() == 384
+
+    let (client, client_pub_a) = SrpClient.start_with_private(a_priv)?
+    assert client_pub_a.len() == 384
+
+    // Exact cross-check against independent Python RFC 5054 + CoreUtils HAP SRP-6a reference vector!
+    assert std.enc.hex_str(client_pub_a[0..16]) == "d11f6d69a669d59747c46e76bdfb2de0"
+    assert std.enc.hex_str(server_pub_b[0..16]) == "7cd42a94d86a4dd4b004e2904dbade51"
+
+    let m1 = client.compute_proof(server_pub_b, salt, TRANSIENT_PAIRING_PIN)?
+    let m2 = server.verify_client(client_pub_a, m1)?
+    assert client.shared_key == server.shared_key
+    assert client.verify_server_proof(m2)
+    assert std.enc.hex_str(client.shared_key)
+        == "8fd16f94402c87a36dde1d867999be9af223b5c3b956a715a52205be0bc860afa31869cbe37078ffcfc0f793020d03b783a4d1fe0d756a2c57b3bc472ee37a2d"
+    assert std.enc.hex_str(m1)
+        == "8fb9383f8ff89b5c82f314c9862028e4902f3ae637d98effe88c7d8a2300a2fa359e7cd7c113365b94c241451cdd22ca012cd89cc80114a9b0d3424f028143c6"
+    assert std.enc.hex_str(m2)
+        == "52e714a735f8a167cdefceb0cd498b812c771303ef8071ed9a3184ca51aa918e77e12098c61df467ff3962ad231be6d4242f92bebbe1a63bb6fb3a91ecc1ab7f"
+
+    // Wrong PIN must fail server proof verification.
+    let (bad_client, bad_pub_a) = SrpClient.start_with_private(a_priv)?
+    let bad_m1 = bad_client.compute_proof(server_pub_b, salt, "0000")?
+    let rejected = try {
+        let _ = server.verify_client(bad_pub_a, bad_m1)?
+        false
+    } catch {
+        bs_core.StreamError.Auth(_) => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "HapCipher multi-chunk (>1024B) encrypt/decrypt tracks nonces and rejects tampering" {
+    let shared: [u8; 32] = [0x5Au8; 32]
+    let (c_write, c_read) = derive_hap_control_keys(shared)?
+    let sender = HapCipher.new(c_write, c_read)
+    let receiver = HapCipher.new(c_read, c_write)
+
+    // 2500 bytes splits into 1024 + 1024 + 452 = 3 HAP frames.
+    let plain: Vec<u8> = Vec.with_capacity(2500)
+    for i in 0..2500 {
+        plain.push(((i * 13 + 7) & 0xFF).to_u8())
+    }
+    let encrypted = sender.encrypt(plain)
+    assert sender.write_nonce == 3u64
+    // 3 frames: each adds 2 length bytes + 16 tag bytes = 54 bytes overhead.
+    assert encrypted.len() == 2500 + 3 * 18
+
+    // Feed wire bytes in arbitrary fragmented chunks (partial frames) into receiver.
+    let wire_buf = std.bytes.Bytes.new()
+    let plain_out = std.bytes.Bytes.new()
+    wire_buf.push_bytes(encrypted[0..500])
+    assert receiver.decrypt_into(mut wire_buf, mut plain_out)? == 0u64
+    assert receiver.read_nonce == 0u64
+
+    wire_buf.push_bytes(encrypted[500..1500])
+    assert receiver.decrypt_into(mut wire_buf, mut plain_out)? == 1024u64
+    assert receiver.read_nonce == 1u64
+
+    wire_buf.push_bytes(encrypted[1500..encrypted.len()])
+    assert receiver.decrypt_into(mut wire_buf, mut plain_out)? == 1476u64
+    assert receiver.read_nonce == 3u64
+    assert wire_buf.is_empty()
+    assert std.bytes.Bytes.into_vec(move plain_out) == plain
+
+    // Flipping one bit in the ciphertext/tag must fail authentication.
+    let msg2 = std.bytes.of_str("POST /command HTTP/1.1\r\n\r\n")
+    let tampered = sender.encrypt(msg2)
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01u8
+    let bad_wire = std.bytes.Bytes.from_vec(move tampered)
+    let bad_out = std.bytes.Bytes.new()
+    let auth_failed = try {
+        let _ = receiver.decrypt_into(mut bad_wire, mut bad_out)?
+        false
+    } catch {
+        bs_core.StreamError.Auth(_) => true,
+        _ => ?,
+    }
+    assert auth_failed
+    assert bad_out.is_empty()
+}
+
+test "Full PIN Pair-Setup M1-M6, HapCredentials JSON, and Pair-Verify M1-M4 handshake" {
+    let salt: [u8; 16] = [0x11u8; 16]
+    let srp_a: [u8; 32] = [0x22u8; 32]
+    let srp_b: [u8; 32] = [0x33u8; 32]
+    let client_ed_seed: [u8; 32] = [0x44u8; 32]
+    let server_ed_seed: [u8; 32] = [0x55u8; 32]
+    let pin = "4829"
+    let client_id = "11223344-5566-4777-8888-99AABBCCDDEE"
+    let server_id = "AA:BB:CC:11:22:33"
+
+    // M1 -> M2
+    let m1 = pair_setup_build_m1(false)
+    let m1_items = tlv8_decode(m1)?
+    assert tlv8_get_u8(m1_items, TAG_STATE) == .Some(0x01u8)
+    assert tlv8_get(m1_items, TAG_FLAGS) == .None
+
+    let (srp_srv, srv_pub_b) = SrpServer.start_with_private(salt, pin, srp_b)?
+    let m2_wire = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x02u8),
+        tlv8_item(TAG_PUBLIC_KEY, srv_pub_b),
+        tlv8_item(TAG_SALT, [
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+        ]),
+    ])
+    let m2 = pair_setup_parse_m2(m2_wire)?
+
+    // M3 -> M4
+    let (ps_state, m3_wire) = pair_setup_step_m3_with_keys(m2, pin, srp_a, client_ed_seed)?
+    let m3_items = tlv8_decode(m3_wire)?
+    let .Some(cli_pub_a) = tlv8_get(m3_items, TAG_PUBLIC_KEY) else { assert false; return }
+    let .Some(cli_proof) = tlv8_get(m3_items, TAG_PROOF) else { assert false; return }
+    let srv_m2_proof = srp_srv.verify_client(cli_pub_a, cli_proof)?
+    let m4_wire = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x04u8),
+        tlv8_item(TAG_PROOF, bytes64_to_vec(srv_m2_proof)),
+    ])
+    let shared_k = pair_setup_verify_m4(ps_state, m4_wire)?
+    assert shared_k == srp_srv.shared_key
+
+    // M5 -> M6
+    let m5_wire = pair_setup_build_m5(ps_state, client_id)?
+    let (got_cid, got_cpub, m6_wire) = pair_setup_server_m5_to_m6(
+        srp_srv.shared_key,
+        m5_wire,
+        server_id,
+        server_ed_seed,
+    )?
+    assert got_cid == client_id
+    assert got_cpub == std.crypto.ed25519_public(client_ed_seed)
+
+    let creds = pair_setup_finish_m6(ps_state, client_id, m6_wire)?
+    assert creds.client_id == client_id
+    assert creds.server_id == server_id
+    assert creds.server_public_key == std.crypto.ed25519_public(server_ed_seed)
+
+    // HapCredentials JSON serialization round-trip.
+    let json = creds.to_json_str()
+    let restored = HapCredentials.from_json_str(json)?
+    assert restored == creds
+
+    // Pair-Verify M1 -> M4 using the persisted credentials.
+    let cli_x25519: [u8; 32] = [0x66u8; 32]
+    let srv_x25519: [u8; 32] = [0x77u8; 32]
+    let (pv_cli, pv_m1) = pair_verify_start_with_secret(cli_x25519)
+    let (pv_srv, pv_m2) = pair_verify_server_m1_to_m2(pv_m1, srv_x25519, server_id, server_ed_seed)?
+    let pv_m3 = pair_verify_step_m2_to_m3(mut pv_cli, pv_m2, restored)?
+    let (pv_m4, srv_cipher) = pair_verify_server_verify_m3(pv_srv, pv_m3, client_id, restored.client_public_key)?
+    let cli_cipher = pair_verify_finish_m4(pv_cli, pv_m4)?
+
+    // Verify encrypted bidirectional traffic after Pair-Verify!
+    let ping = std.bytes.of_str("GET /info HTTP/1.1\r\nHost: tv:7000\r\n\r\n")
+    let wire_req = cli_cipher.encrypt(ping)
+    let srv_in = std.bytes.Bytes.from_vec(move wire_req)
+    let srv_plain = std.bytes.Bytes.new()
+    let _ = srv_cipher.decrypt_into(mut srv_in, mut srv_plain)?
+    assert std.bytes.Bytes.into_vec(move srv_plain) == ping
+
+    let pong = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+    let wire_resp = srv_cipher.encrypt(pong)
+    let cli_in = std.bytes.Bytes.from_vec(move wire_resp)
+    let cli_plain = std.bytes.Bytes.new()
+    let _ = cli_cipher.decrypt_into(mut cli_in, mut cli_plain)?
+    assert std.bytes.Bytes.into_vec(move cli_plain) == pong
+}
+
+test "bplist00 /info parsing decodes real Sony Bravia keys and 64-bit feature mask" {
+    // Sony Bravia KD-75X80J real `/info` values: features=0x018BCF46007F8AD0, statusFlags=0x644
+    let info_plist = neotales.darwin.plist.PlistValue.new_dict([
+        ("name", .String("Living Room BRAVIA")),
+        ("model", .String("KD-75X80J")),
+        ("manufacturer", .String("Sony")),
+        ("deviceID", .String("78:45:61:AA:BB:CC")),
+        ("sourceVersion", .String("615.3")),
+        ("features", .Integer(0x018B_CF46_007F_8AD0u64.cast_signed())),
+        ("statusFlags", .Integer(0x644)),
+    ])
+    let raw_bplist = neotales.darwin.plist.to_binary(info_plist) catch {
+        _ => { assert false; return }
+    }
+    assert raw_bplist.len() >= 8
+    let magic = std.text.from_utf8_slice(raw_bplist[0..8])?
+    assert magic == "bplist00"
+
+    let info = parse_airplay_info(raw_bplist)?
+    assert info.name == "Living Room BRAVIA"
+    assert info.model == "KD-75X80J"
+    assert info.manufacturer == "Sony"
+    assert info.device_id == "78:45:61:AA:BB:CC"
+    assert info.source_version == "615.3"
+    assert !info.features.video_v1
+    assert info.features.video_v2
+    assert info.features.unified_media_control
+    assert info.features.transient_pairing
+    assert !info.features.pin_required
+    assert !info.features.password_required
+}
+
+test "Classic /play bplist encoding and /playback-info decoding (bplist + XML)" {
+    let item = bs_core.MediaItem {
+        url: "http://192.168.1.10:8080/movie.mp4",
+        title: "Test Movie",
+        duration_secs: .Some(1000.0),
+        start_position_secs: 250.0,
+    }
+    let play_bytes = encode_play_v1_plist(item, "sess-123")?
+    let play_doc = neotales.darwin.plist.parse_binary(play_bytes) catch {
+        _ => { assert false; return }
+    }
+    assert play_doc.get_string("Content-Location") == .Some("http://192.168.1.10:8080/movie.mp4")
+    assert play_doc.get_string("X-Apple-Session-ID") == .Some("sess-123")
+    let .Some(.Real(pos_frac)) = play_doc.get_key("Start-Position") else { assert false; return }
+    assert std.f64.abs(pos_frac - 0.25) < 0.0001
+
+    // Binary `/playback-info` (AirPlay 2)
+    let pb_bin = neotales.darwin.plist.to_binary(neotales.darwin.plist.PlistValue.new_dict([
+        ("duration", .Real(7200.0)),
+        ("position", .Real(1234.5)),
+        ("rate", .Real(1.0)),
+        ("readyToPlay", .Bool(true)),
+        ("playbackBufferEmpty", .Bool(false)),
+    ])) catch { _ => { assert false; return } }
+    let st = parse_playback_info(pb_bin)?
+    assert st.state == .Playing
+    assert st.duration_secs == .Some(7200.0)
+    assert std.f64.abs(st.position_secs - 1234.5) < 0.001
+
+    // XML `/playback-info` (AirPlay 1) paused state
+    let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>duration</key><real>120.0</real>
+<key>position</key><real>45.0</real>
+<key>rate</key><real>0.0</real>
+<key>readyToPlay</key><true/>
+</dict></plist>
+"""
+    let st_xml = parse_playback_info(std.bytes.of_str(xml))?
+    assert st_xml.state == .Paused
+    assert st_xml.duration_secs == .Some(120.0)
+    assert std.f64.abs(st_xml.position_secs - 45.0) < 0.001
+}
+
+test "Unified Media Control PlayQueue command plists and CMTime playbackInfo decoding" {
+    // Media control stream SETUP (type 130)
+    let stream_bytes = encode_media_stream_setup_plist("CLIENT-UUID-1")?
+    let stream_doc = neotales.darwin.plist.parse_binary(stream_bytes) catch {
+        _ => { assert false; return }
+    }
+    let .Some(arr_val) = stream_doc.get_key("streams") else { assert false; return }
+    let .Some(arr) = arr_val.as_array() else { assert false; return }
+    assert arr.len() == 1
+    assert arr[0].get_i64("type") == .Some(130)
+    assert arr[0].get_i64("controlType") == .Some(1)
+    assert arr[0].get_string("clientTypeUUID") == .Some(MEDIA_CONTROL_CLIENT_TYPE_UUID)
+
+    // insertPlayQueueItem for MP4 file with start offset
+    let mp4_item = bs_core.MediaItem {
+        url: "http://192.168.1.5:9000/video.mp4",
+        title: "Film",
+        start_position_secs: 42.5,
+    }
+    let ins_bytes = encode_insert_play_queue_item_command(mp4_item, "ITEM-UUID-1")?
+    let .Some(ins_cmd) = decode_event_message(ins_bytes) else { assert false; return }
+    assert ins_cmd.get_string("type") == .Some("insertPlayQueueItem")
+    let .Some(qitem) = ins_cmd.get_key("item") else { assert false; return }
+    assert qitem.get_string("uuid") == .Some("ITEM-UUID-1")
+    assert qitem.get_string("mediaType") == .Some("file")
+    assert qitem.get_string("Content-Location") == .Some("http://192.168.1.5:9000/video.mp4")
+    let .Some(start_t) = qitem.get_key("Start-Position") else { assert false; return }
+    assert start_t.get_i64("value") == .Some(42500)
+    assert start_t.get_i64("timescale") == .Some(1000)
+
+    // insertPlayQueueItem for HLS playlist uses HLS-Content-Location
+    let hls_item = bs_core.MediaItem {
+        url: "http://192.168.1.5:9000/master.m3u8",
+        title: "HLS Stream",
+        content_type: "application/vnd.apple.mpegurl",
+    }
+    let hls_bytes = encode_insert_play_queue_item_command(hls_item, "ITEM-UUID-2")?
+    let .Some(hls_cmd) = decode_event_message(hls_bytes) else { assert false; return }
+    let .Some(hls_qitem) = hls_cmd.get_key("item") else { assert false; return }
+    assert hls_qitem.get_string("HLS-Content-Location") == .Some("http://192.168.1.5:9000/master.m3u8")
+    assert hls_qitem.get_key("Content-Location").is_none()
+
+    // setRate, seek (CMTime), stop, playbackInfo
+    let .Some(rate_cmd) = decode_event_message(encode_set_rate_command(1.0)?) else { assert false; return }
+    assert rate_cmd.get_string("type") == .Some("setRate")
+    let .Some(.Real(rate_val)) = rate_cmd.get_key("rate") else { assert false; return }
+    assert rate_val == 1.0
+
+    let .Some(seek_cmd) = decode_event_message(encode_seek_command(90.25, "ITEM-UUID-1", 7)?) else { assert false; return }
+    assert seek_cmd.get_string("type") == .Some("seek")
+    assert seek_cmd.get_i64("SeekID") == .Some(7)
+    let .Some(seek_time) = seek_cmd.get_key("time") else { assert false; return }
+    assert seek_time.get_i64("value") == .Some(90250)
+    assert seek_time.get_i64("timescale") == .Some(1000)
+
+    let .Some(stop_cmd) = decode_event_message(encode_stop_command()?) else { assert false; return }
+    assert stop_cmd.get_string("type") == .Some("stop")
+
+    let .Some(pb_req) = decode_event_message(encode_playback_info_command(3)?) else { assert false; return }
+    assert pb_req.get_string("type") == .Some("playbackInfo")
+    assert pb_req.get_i64("messageID") == .Some(3)
+
+    // Unified playbackInfo response with CMTime duration & position wrapped in params.data
+    let resp_inner = neotales.darwin.plist.PlistValue.new_dict([
+        ("kind", .String("response")),
+        ("messageID", .Integer(3)),
+        ("info", neotales.darwin.plist.PlistValue.new_dict([
+            ("playbackState", .String("playing")),
+            ("rate", .Real(1.0)),
+            ("duration", encode_cmtime(3600.0)),
+            ("position", encode_cmtime(180.5)),
+        ])),
+    ])
+    let wrapped = encode_command_envelope(resp_inner)?
+    let st = parse_unified_playback_info(wrapped)?
+    assert st.state == .Playing
+    assert st.duration_secs == .Some(3600.0)
+    assert std.f64.abs(st.position_secs - 180.5) < 0.001
+}
+
+test "HTTP/RTSP wire framing parses Content-Length, chunked, and RTSP/1.0 responses" {
+    let rtsp = std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: 4\r\nContent-Length: 5\r\n\r\nhelloEXTRA")
+    let .Some((resp, consumed)) = try_parse_wire_response(rtsp)? else { assert false; return }
+    assert resp.status_code == 200u16
+    assert resp.headers.get_cloned("cseq") == .Some("4")
+    assert resp.body == std.bytes.of_str("hello")
+    assert consumed == rtsp.len() - 5
+
+    let chunked = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
+    let .Some((cresp, ccons)) = try_parse_wire_response(chunked)? else { assert false; return }
+    assert cresp.status_code == 200u16
+    assert cresp.body == std.bytes.of_str("Wikipedia")
+    assert ccons == chunked.len()
+}
+/// Helper reading one HTTP/RTSP request from a connected loopback test server socket.
+priv fn test_read_request(
+    fd: view std.os.Fd,
+    mut cipher: Option<HapCipher>,
+    mut rx_wire: std.bytes.Bytes,
+    mut rx_plain: std.bytes.Bytes,
+) -> Option<EventRequest> needs { std.sys.Net } fails { bs_core.StreamError } {
+    while true {
+        if rx_plain.len() > 0 {
+            if try_parse_event_request(rx_plain.view_of())? is .Some(req) {
+                rx_plain.consume(req.consumed)
+                return .Some(req)
+            }
+        }
+        match std.mem.take(mut cipher) {
+            .Some(c) => {
+                if rx_wire.len() >= 2 {
+                    let dec = c.decrypt_into(mut rx_wire, mut rx_plain)?
+                    if dec > 0 {
+                        cipher = .Some(c)
+                        continue
+                    }
+                }
+                let got = std.sys.Net.recv_upto(fd, mut rx_wire, 16384) catch {
+                    e => {
+                        cipher = .Some(c)
+                        fail .Network("test server recv failed (${e.kind})")
+                    }
+                }
+                if got == 0 {
+                    cipher = .Some(c)
+                    return .None
+                }
+                let _ = c.decrypt_into(mut rx_wire, mut rx_plain)?
+                cipher = .Some(c)
+            }
+            .None => {
+                let got = std.sys.Net.recv_upto(fd, mut rx_plain, 16384) catch {
+                    e => fail .Network("test server recv failed (${e.kind})")
+                }
+                if got == 0 { return .None }
+            }
+        }
+    }
+    .None
+}
+
+/// Helper sending a raw HTTP/RTSP response (plain or HAP-encrypted) on a test server socket.
+priv fn test_send_response(
+    fd: view std.os.Fd,
+    mut cipher: Option<HapCipher>,
+    proto: str,
+    status: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) needs { std.sys.Net } fails { bs_core.StreamError } {
+    let out = std.bytes.Bytes.with_capacity(128 + body.len())
+    out.push_str("$proto $status\r\n")
+    for (k, v) in headers {
+        out.push_str("$k: $v\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    let wire = match std.mem.take(mut cipher) {
+        .Some(c) => {
+            let enc = c.encrypt(raw)
+            cipher = .Some(c)
+            enc
+        }
+        .None => raw,
+    }
+    std.sys.Net.send(fd, wire) catch {
+        e => fail .Network("test server send failed (${e.kind})")
+    }
+}
+
+test "Loopback TCP socket pair exercises HAP-encrypted exchange_wire, /info, and event replies" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cli_fd = dial_tcp("127.0.0.1", port, 5000)?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+
+        let shared: [u8; 32] = [0x9Cu8; 32]
+        let (cli_w, cli_r) = derive_hap_control_keys(shared)?
+        let cli_cipher: Option<HapCipher> = .Some(HapCipher.new(cli_w, cli_r))
+        let srv_cipher: Option<HapCipher> = .Some(HapCipher.new(cli_r, cli_w))
+
+        let cli_wire = std.bytes.Bytes.new()
+        let cli_plain = std.bytes.Bytes.new()
+        let srv_wire = std.bytes.Bytes.new()
+        let srv_plain = std.bytes.Bytes.new()
+
+        // 1. Pre-stage encrypted /info bplist response from server, then run client exchange_wire.
+        let info_body = neotales.darwin.plist.to_binary(neotales.darwin.plist.PlistValue.new_dict([
+            ("name", .String("Loopback BRAVIA")),
+            ("model", .String("KD-75X80J")),
+            ("manufacturer", .String("Sony")),
+            ("deviceID", .String("AA:BB:CC:DD:EE:FF")),
+            ("sourceVersion", .String("615.3")),
+            ("features", .Integer(0x018B_CF46_007F_8AD0u64.cast_signed())),
+            ("statusFlags", .Integer(0x644)),
+        ]))?
+        test_send_response(
+            srv_fd,
+            mut srv_cipher,
+            "HTTP/1.1",
+            "200 OK",
+            [("Content-Type", "application/x-apple-binary-plist")],
+            info_body,
+        )?
+        let empty: [u8; 0] = []
+        let req_bytes = format_wire_request(
+            "GET",
+            "/info",
+            "HTTP/1.1",
+            [("Host", "127.0.0.1:$port"), ("User-Agent", "AirPlay/550.10")],
+            empty,
+        )
+        let resp = exchange_wire(cli_fd, mut cli_cipher, mut cli_wire, mut cli_plain, req_bytes, 5000)?
+        assert resp.status_code == 200u16
+        let info = parse_airplay_info(resp.body)?
+        assert info.name == "Loopback BRAVIA"
+        assert info.features.unified_media_control
+
+        // Verify server decrypted the exact client GET /info request cleanly.
+        let .Some(srv_req) = test_read_request(srv_fd, mut srv_cipher, mut srv_wire, mut srv_plain)? else {
+            assert false
+            return
+        }
+        assert srv_req.request_line == "GET /info HTTP/1.1"
+
+        // 2. Verify event-channel request parser + RTSP 200 OK reply builder.
+        let ev_body = encode_set_rate_command(1.0)?
+        let ev_raw = format_wire_request(
+            "POST",
+            "/command",
+            "RTSP/1.0",
+            [("CSeq", "9"), ("Server", "AirTunes/615.3")],
+            ev_body,
+        )
+        let .Some(ev_req) = try_parse_event_request(ev_raw)? else { assert false; return }
+        let reply = std.text.from_utf8(build_event_reply(ev_req))?
+        assert reply.starts_with("RTSP/1.0 200 OK\r\n")
+        assert reply.contains("CSeq: 9\r\n")
+        assert reply.contains("Server: AirTunes/615.3\r\n")
+    }
+}

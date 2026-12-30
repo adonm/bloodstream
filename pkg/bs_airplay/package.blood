@@ -1,0 +1,13 @@
+/// `bs_airplay`: pure-Blood AirPlay 1 and AirPlay 2 client with HAP TLV8,
+/// 3072-bit SRP-6a Pair-Setup (transient + PIN), Pair-Verify, encrypted HTTP/RTSP
+/// transport, `/play` and Unified Media Control (PlayQueue) over `neotales.darwin.plist`.
+Package {
+    name: "bs_airplay"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "neotales.darwin.plist", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/darwin/plist" }, caps: [] }
+    ]
+}

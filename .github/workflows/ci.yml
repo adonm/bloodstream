@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BANDAGE_VERSION: "0.2.1"
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x86_64
+            runner: ubuntu-24.04
+          - os: macos-arm64
+            runner: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang on Linux
+        if: matrix.os == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.cache/blood/v1/pkgs
+          key: ${{ runner.os }}-${{ matrix.os }}-blood-v${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.os }}-blood-v${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ ! -x "${dest}/blood" ] || [ ! -s "${dest}/std-store/sysroot.k2" ]; then
+            archive="blood-${BLOOD_VERSION}-${TARGET_OS}.tar.gz"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "${url}" -o "${tmp}/${archive}"
+            mkdir -p "${dest}"
+            tar -xzf "${tmp}/${archive}" -C "${dest}"
+          fi
+          echo "${dest}" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test
+        run: |
+          blood check --all-errors
+          blood lint pkg
+          BLOOD_TEST_VM=1 blood test pkg/bs_core
+          blood test --engine native pkg

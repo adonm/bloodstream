@@ -1,0 +1,475 @@
+/// Domain model shared across `bloodstream`: media titles, episodes, releases,
+/// torrent/debrid file listings, cast devices, playback status, and typed errors.
+namespace bs_core
+
+/// Common typed error across `bloodstream` packages.
+@derive(Eq, Show)
+pub enum StreamError {
+    InvalidInput(str),
+    NotFound(str),
+    Network(str),
+    Protocol(str),
+    Auth(str),
+    NotCached(str),
+    Unsupported(str),
+    Timeout(str),
+}
+
+pub fn StreamError.message(e: StreamError) -> str {
+    match e {
+        .InvalidInput(m) => "invalid input: $m",
+        .NotFound(m) => "not found: $m",
+        .Network(m) => "network error: $m",
+        .Protocol(m) => "protocol error: $m",
+        .Auth(m) => "auth error: $m",
+        .NotCached(m) => "not cached: $m",
+        .Unsupported(m) => "unsupported: $m",
+        .Timeout(m) => "timeout: $m",
+    }
+}
+
+/// An IMDb title identifier such as `tt0903747`.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct TitleId {
+    pub id: str
+}
+
+pub fn TitleId.from_text(text: str) -> Option<TitleId> {
+    let t = trim_ascii(text)
+    if !t.starts_with("tt") || t.len() < 9 || t.len() > 12 { return .None }
+    if !is_digits(t[2..t.len()].clone()) { return .None }
+    .Some(TitleId { id: t })
+}
+
+pub fn TitleId.parse(text: str) -> TitleId fails { StreamError } {
+    match TitleId.from_text(text) {
+        .Some(id) => id,
+        .None => fail .InvalidInput("'$text' is not an IMDb title ID (expected e.g. tt0903747)"),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TitleKind {
+    Film,
+    Series,
+}
+
+/// A season and episode number (`season >= 1`, `episode >= 1`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Episode {
+    pub season: u32
+    pub episode: u32
+}
+
+pub fn Episode.code(e: Episode) -> str {
+    "S${pad2(e.season)}E${pad2(e.episode)}"
+}
+
+/// Reference to a film or a specific episode (`tt0133093` or `tt0903747:5:3`).
+@derive(Eq, Hash, Show, std.Json)
+pub struct VideoRef {
+    pub title: TitleId
+    pub episode: Option<Episode> = .None
+}
+
+pub fn VideoRef.text(v: VideoRef) -> str {
+    match v.episode {
+        .Some(e) => "${v.title.id}:${e.season}:${e.episode}",
+        .None => v.title.id.clone(),
+    }
+}
+
+pub fn VideoRef.parse(text: str) -> VideoRef fails { StreamError } {
+    let parts = trim_ascii(text).split(":")
+    if parts.is_empty() { fail .InvalidInput("empty video reference") }
+    let title = TitleId.parse(parts[0])?
+    if parts.len() == 1 { return VideoRef { title, episode: .None } }
+    if parts.len() == 3 {
+        let .Some(season) = parse_u32(parts[1]) else {
+            fail .InvalidInput("invalid season in '$text'")
+        }
+        let .Some(episode) = parse_u32(parts[2]) else {
+            fail .InvalidInput("invalid episode in '$text'")
+        }
+        if season == 0 || episode == 0 {
+            fail .InvalidInput("season and episode must be >= 1 in '$text'")
+        }
+        return VideoRef { title, episode: .Some(Episode { season, episode }) }
+    }
+    fail .InvalidInput("'$text' must be 'ttXXXXXXX' or 'ttXXXXXXX:season:episode'")
+}
+
+/// Coverage of a release: a single film, one episode, a season pack, multi-season pack, or complete series.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Span {
+    Film,
+    Episode(Episode),
+    Season(u32),
+    Seasons { first: u32, last: u32 },
+    Complete,
+}
+
+pub fn Span.covers(s: Span, episode: Option<Episode>) -> bool {
+    match (s, episode) {
+        (.Film, .None) => true,
+        (.Episode(got), .Some(want)) => got == want,
+        (.Season(season), .Some(want)) => season == want.season,
+        (.Seasons { first, last }, .Some(want)) => want.season >= first && want.season <= last,
+        (.Complete, .Some(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn Span.text(s: Span) -> str {
+    match s {
+        .Film => "film",
+        .Episode(e) => e.code(),
+        .Season(n) => "S${pad2(n)}",
+        .Seasons { first, last } => "S${pad2(first)}-S${pad2(last)}",
+        .Complete => "complete",
+    }
+}
+
+/// Catalog summary card for a film or series.
+@derive(Eq, Show, std.Json)
+pub struct TitleCard {
+    pub id: TitleId
+    pub kind: TitleKind
+    pub name: str
+    pub year: Option<u16> = .None
+    pub poster: Option<str> = .None
+}
+
+/// One episode entry in a series catalog.
+@derive(Eq, Show, std.Json)
+pub struct EpisodeInfo {
+    pub episode: Episode
+    pub name: str
+    pub released: Option<str> = .None
+}
+
+/// Full catalog entry for a title, including ordered episodes for series.
+@derive(Eq, Show, std.Json)
+pub struct TitleDetails {
+    pub card: TitleCard
+    pub aliases: Vec<str> = []
+    pub episodes: Vec<EpisodeInfo> = []
+}
+
+/// Computes the 1-based absolute episode number across seasons (used for anime packs).
+pub fn TitleDetails.absolute_episode(d: TitleDetails, want: Episode) -> Option<u32> {
+    if want.season == 0 { return .None }
+    let count: u32 = 0
+    for ep in d.episodes {
+        if ep.episode.season == 0 { continue }
+        count += 1
+        if ep.episode == want { return .Some(count) }
+    }
+    .None
+}
+
+/// Picture resolution parsed from a release name.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum Resolution {
+    Sd,
+    P720,
+    P1080,
+    P2160,
+}
+
+pub fn Resolution.label(r: Resolution) -> str {
+    match r {
+        .Sd => "sd",
+        .P720 => "720p",
+        .P1080 => "1080p",
+        .P2160 => "2160p",
+    }
+}
+
+/// Video codec parsed from a release name.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "h264",
+        .Hevc => "hevc",
+        .Av1 => "av1",
+    }
+}
+
+/// Quality metadata parsed from a release name.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Quality {
+    pub resolution: Option<Resolution> = .None
+    pub codec: Option<Codec> = .None
+    pub hdr: bool = false
+    pub cam: bool = false
+    pub remux: bool = false
+}
+
+/// Video container format.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Container {
+    Mkv,
+    Mp4,
+    WebM,
+    Avi,
+    Ts,
+    Mov,
+    Mpeg,
+    Wmv,
+}
+
+pub fn Container.mime(c: Container) -> str {
+    match c {
+        .Mkv => "video/x-matroska",
+        .Mp4 => "video/mp4",
+        .WebM => "video/webm",
+        .Avi => "video/x-msvideo",
+        .Ts => "video/mp2t",
+        .Mov => "video/quicktime",
+        .Mpeg => "video/mpeg",
+        .Wmv => "video/x-ms-wmv",
+    }
+}
+
+pub fn Container.mimes(c: Container) -> Vec<str> {
+    match c {
+        .Mkv => ["video/x-matroska", "video/x-mkv", "video/mkv", "video/matroska"],
+        .Mp4 => ["video/mp4", "video/mpeg4", "video/x-m4v"],
+        .WebM => ["video/webm"],
+        .Avi => ["video/avi", "video/x-msvideo", "video/x-avi", "video/msvideo"],
+        .Ts => ["video/mp2t", "video/vnd.dlna.mpeg-tts"],
+        .Mov => ["video/quicktime"],
+        .Mpeg => ["video/mpeg", "video/mpg"],
+        .Wmv => ["video/x-ms-wmv"],
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FileKind {
+    Video,
+    Subtitle,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileType {
+    pub ext: str
+    pub kind: FileKind
+    pub container: Option<Container> = .None
+    pub mime: str
+}
+
+/// Playback capability profile for a target TV or receiver.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeviceProfile {
+    pub max_resolution: Resolution = .P2160
+    pub allow_hevc: bool = true
+    pub allow_av1: bool = false
+    pub allow_hdr: bool = true
+    pub allow_mkv: bool = true
+    pub prefer_mp4: bool = false
+}
+
+pub fn DeviceProfile.dlna_4k() -> DeviceProfile {
+    DeviceProfile {
+        max_resolution: .P2160,
+        allow_hevc: true,
+        allow_av1: false,
+        allow_hdr: true,
+        allow_mkv: true,
+        prefer_mp4: false,
+    }
+}
+
+pub fn DeviceProfile.airplay() -> DeviceProfile {
+    DeviceProfile {
+        max_resolution: .P2160,
+        allow_hevc: true,
+        allow_av1: false,
+        allow_hdr: true,
+        allow_mkv: false,
+        prefer_mp4: true,
+    }
+}
+
+pub fn DeviceProfile.chromecast() -> DeviceProfile {
+    DeviceProfile {
+        max_resolution: .P2160,
+        allow_hevc: true,
+        allow_av1: false,
+        allow_hdr: true,
+        allow_mkv: true,
+        prefer_mp4: true,
+    }
+}
+
+pub fn DeviceProfile.supports_quality(p: DeviceProfile, q: Quality) -> bool {
+    if q.codec == .Some(.Hevc) && !p.allow_hevc { return false }
+    if q.codec == .Some(.Av1) && !p.allow_av1 { return false }
+    true
+}
+
+pub fn DeviceProfile.supports_container(p: DeviceProfile, c: Container) -> bool {
+    match c {
+        .Mp4 | .Mov | .Ts => true,
+        .Mkv => p.allow_mkv,
+        .WebM | .Avi | .Mpeg | .Wmv => p.allow_mkv,
+    }
+}
+
+/// A candidate torrent release found by an indexer.
+@derive(Eq, Show, std.Json)
+pub struct Release {
+    pub name: str
+    pub info_hash: str
+    pub magnet: str
+    pub torrent_url: Option<str> = .None
+    pub size_bytes: u64 = 0
+    pub seeders: u32 = 0
+    pub leechers: u32 = 0
+    pub source: str = ""
+    pub span: Option<Span> = .None
+    pub quality: Quality = Quality {}
+    pub cached: Option<bool> = .None
+}
+
+/// One file inside a torrent or Premiumize `directdl` listing.
+@derive(Eq, Show, std.Json)
+pub struct TorrentFile {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub link: str = ""
+    pub stream_link: str = ""
+}
+
+/// Selected video file index and matching companion subtitle indices.
+@derive(Eq, Show, std.Json)
+pub struct Playable {
+    pub video: u32
+    pub subtitles: Vec<u32> = []
+}
+
+/// Casting protocol supported by a discovered receiver.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CastProtocol {
+    Dlna,
+    GoogleCast,
+    AirPlay,
+}
+
+pub fn CastProtocol.label(p: CastProtocol) -> str {
+    match p {
+        .Dlna => "dlna",
+        .GoogleCast => "googlecast",
+        .AirPlay => "airplay",
+    }
+}
+
+/// Decoded AirPlay 2 capability bitmask and status flags from mDNS TXT or `/info`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AirPlayFeatures {
+    pub raw_features: u64 = 0
+    pub raw_flags: u64 = 0
+    pub video_v1: bool = false
+    pub video_v2: bool = false
+    pub hls: bool = false
+    pub unified_media_control: bool = false
+    pub transient_pairing: bool = false
+    pub hap_access_control: bool = false
+    pub pin_required: bool = false
+    pub password_required: bool = false
+    pub one_time_pairing: bool = false
+}
+
+/// Decodes an AirPlay `features` 64-bit mask (properly shifting two-part `lo,hi` strings by 32 bits).
+pub fn AirPlayFeatures.decode(raw_features: u64, raw_flags: u64) -> AirPlayFeatures {
+    AirPlayFeatures {
+        raw_features,
+        raw_flags,
+        video_v1: ((raw_features >> 0) & 1) == 1,
+        hls: ((raw_features >> 4) & 1) == 1,
+        hap_access_control: ((raw_features >> 27) & 1) == 1,
+        unified_media_control: ((raw_features >> 38) & 1) == 1,
+        transient_pairing: ((raw_features >> 48) & 1) == 1,
+        video_v2: ((raw_features >> 49) & 1) == 1,
+        pin_required: ((raw_flags >> 3) & 1) == 1,
+        password_required: ((raw_flags >> 7) & 1) == 1,
+        one_time_pairing: ((raw_flags >> 9) & 1) == 1,
+    }
+}
+
+/// Parses an AirPlay TXT `features=0x7F8AD0,0x18BCF46` string (`lo,hi`) into a 64-bit mask.
+pub fn parse_airplay_features_str(s: str) -> Option<u64> {
+    match split_byte(s, ',') {
+        .Some(pair) => {
+            let lo = parse_hex_u64(pair.0)?
+            let hi = parse_hex_u64(pair.1)?
+            .Some((lo & 0xFFFF_FFFFu64) | (hi << 32))
+        }
+        .None => parse_hex_u64(s),
+    }
+}
+
+/// A castable receiver discovered on the LAN.
+@derive(Eq, Show, std.Json)
+pub struct CastDevice {
+    pub id: str
+    pub name: str
+    pub host: str
+    pub port: u16
+    pub protocol: CastProtocol
+    pub model: str = ""
+    pub manufacturer: str = ""
+    pub location_url: str = ""
+    pub airplay_features: Option<AirPlayFeatures> = .None
+}
+
+/// A sidecar subtitle track attached to a media item.
+@derive(Eq, Show, std.Json)
+pub struct SubtitleTrack {
+    pub url: str
+    pub language: str = "en"
+    pub label: str = "English"
+    pub format: str = "srt"
+}
+
+/// Media payload sent to a DLNA, Google Cast, or AirPlay receiver.
+@derive(Eq, Show, std.Json)
+pub struct MediaItem {
+    pub url: str
+    pub fallback_url: Option<str> = .None
+    pub title: str
+    pub content_type: str = "video/mp4"
+    pub size_bytes: u64 = 0
+    pub duration_secs: Option<f64> = .None
+    pub is_film: bool = true
+    pub start_position_secs: f64 = 0.0
+    pub subtitles: Vec<SubtitleTrack> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaybackState {
+    Idle,
+    Buffering,
+    Playing,
+    Paused,
+    Stopped,
+    Unknown,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaybackStatus {
+    pub state: PlaybackState = .Unknown
+    pub position_secs: f64 = 0.0
+    pub duration_secs: Option<f64> = .None
+    pub volume: Option<u32> = .None
+    pub muted: Option<bool> = .None
+    pub title: str = ""
+}

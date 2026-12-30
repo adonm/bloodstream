@@ -1,0 +1,21 @@
+/// `bs_dlna`: pure-Blood UPnP/DLNA MediaRenderer client (AVTransport, RenderingControl,
+/// ConnectionManager, DIDL-Lite with subtitle tags) using `pkg/http` and `pkg/xml`.
+namespace bs_dlna
+
+/// One UPnP service advertised by a DLNA MediaRenderer.
+@derive(Eq, Show, std.Json)
+pub struct DlnaService {
+    pub kind: str
+    pub control_url: str
+}
+
+/// A resolved DLNA MediaRenderer ready for AVTransport and RenderingControl SOAP actions.
+@derive(Eq, Show, std.Json)
+pub struct DlnaRenderer {
+    pub device: bs_core.CastDevice
+    pub udn: str
+    pub av_transport: DlnaService
+    pub rendering_control: Option<DlnaService> = .None
+    pub connection_manager: Option<DlnaService> = .None
+    pub sink_mimes: Vec<str> = []
+}

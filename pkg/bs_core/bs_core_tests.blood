@@ -1,0 +1,153 @@
+namespace bs_core
+
+test "parse episode query handles s5ep3, S05E03, 5x03, season 5 episode 3, and 5:3" {
+    let want = Episode { season: 5, episode: 3 }
+    assert parse_episode_query("s5ep3") == .Some(want)
+    assert parse_episode_query("S05EP03") == .Some(want)
+    assert parse_episode_query("S05E03") == .Some(want)
+    assert parse_episode_query("5x03") == .Some(want)
+    assert parse_episode_query("season 5 episode 3") == .Some(want)
+    assert parse_episode_query("5:3") == .Some(want)
+    assert want.code() == "S05E03"
+}
+
+test "title and episode reading handles films, Blade Runner 2049, packs, and multi-episode" {
+    let r1 = read_name("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.HDR-GROUP")
+    assert std.text.join(r1.words, " ") == "Blade Runner 2049"
+    assert r1.year == .Some(2017u16)
+
+    let r2 = read_name("Blade.Runner.2049.1080p.WEB-DL.x264")
+    assert r2.year == .Some(2049u16)
+    assert r2.with_year.is_some()
+
+    let ep = episode_in(
+        "Breaking.Bad.S01-S05.Complete.1080p/Season 5/03 - Hazard Pay.mkv",
+        "Breaking.Bad.S01-S05.Complete.1080p.BluRay.x265",
+    )
+    assert ep == .Some(Episode { season: 5, episode: 3 })
+
+    let multi = episode_in("Show.S01E01E02.1080p.mkv", "Show.S01.1080p")
+    assert multi == .Some(Episode { season: 1, episode: 1 })
+}
+
+test "pick_for_video selects single episode and matching subtitle out of large season/series pack" {
+    let files: Vec<TorrentFile> = [
+        TorrentFile { index: 0, path: "Show.Complete/Season 4/Show.S04E03.1080p.mkv", size: 2_000_000_000 },
+        TorrentFile { index: 1, path: "Show.Complete/Season 5/Sample/Show.S05E03.sample.mkv", size: 50_000_000 },
+        TorrentFile { index: 2, path: "Show.Complete/Season 5/Show.S05E02.1080p.mkv", size: 2_100_000_000 },
+        TorrentFile { index: 3, path: "Show.Complete/Season 5/Show.S05E03.1080p.mkv", size: 2_200_000_000 },
+        TorrentFile { index: 4, path: "Show.Complete/Season 5/Show.S05E02.1080p.en.srt", size: 42_000 },
+        TorrentFile { index: 5, path: "Show.Complete/Season 5/Show.S05E03.1080p.en.srt", size: 45_000 },
+        TorrentFile { index: 6, path: "Show.Complete/Season 5/Show.S05E04.1080p.mkv", size: 2_050_000_000 },
+    ]
+    let picked = pick_for_video(
+        files,
+        "Show.S01-S05.Complete.1080p.BluRay",
+        .Some(Episode { season: 5, episode: 3 }),
+        .None,
+        DeviceProfile.dlna_4k(),
+    )
+    assert picked == .Some(Playable { video: 3, subtitles: [5] })
+}
+
+test "pick_for_video handles absolute anime episode numbering" {
+    let files: Vec<TorrentFile> = [
+        TorrentFile { index: 0, path: "[SubsPlease] Anime - 28 (1080p).mkv", size: 1_400_000_000 },
+        TorrentFile { index: 1, path: "[SubsPlease] Anime - 29 (1080p).mkv", size: 1_450_000_000 },
+        TorrentFile { index: 2, path: "[SubsPlease] Anime - 30 (1080p).mkv", size: 1_380_000_000 },
+    ]
+    let picked = pick_for_video(
+        files,
+        "[SubsPlease] Anime (01-48) [1080p]",
+        .Some(Episode { season: 2, episode: 5 }),
+        .Some(29u32),
+        DeviceProfile.dlna_4k(),
+    )
+    assert picked == .Some(Playable { video: 1, subtitles: [] })
+}
+
+test "pick_movie skips sample clip and prefers largest feature with subtitles" {
+    let files: Vec<TorrentFile> = [
+        TorrentFile { index: 0, path: "Dune.2021/Sample/sample-dune.mkv", size: 80_000_000 },
+        TorrentFile { index: 1, path: "Dune.2021/Dune.2021.2160p.WEB-DL.mkv", size: 14_000_000_000 },
+        TorrentFile { index: 2, path: "Dune.2021/Subs/English.srt", size: 95_000 },
+    ]
+    let picked = pick_movie(files, DeviceProfile.dlna_4k())
+    assert picked == .Some(Playable { video: 1, subtitles: [2] })
+}
+
+test "quality parser extracts resolution, codec, hdr, remux, and cam" {
+    let q1 = parse_quality("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.DV.HDR10Plus-FGT")
+    assert q1.resolution == .Some(.P2160)
+    assert q1.codec == .Some(.Hevc)
+    assert q1.hdr
+    assert q1.remux
+    assert !q1.cam
+
+    let q2 = parse_quality("Movie.2026.HDCAM.1080p.x264")
+    assert q2.cam
+    assert q2.codec == .Some(.H264)
+}
+
+test "airplay feature bitmask shifts two-part hex properly" {
+    // Sony Bravia KD-75X80J: features=0x7F8AD0,0x18BCF46, flags=0x644
+    let raw = parse_airplay_features_str("0x7F8AD0,0x18BCF46")
+    assert raw == .Some(0x018B_CF46_007F_8AD0u64)
+    let f = AirPlayFeatures.decode(raw ?? 0, 0x644)
+    assert !f.video_v1
+    assert f.video_v2
+    assert f.unified_media_control
+    assert f.transient_pairing
+    assert f.one_time_pairing
+
+    // Apple TV 4K: features=0x4A7FDFD5,0x3C177FDE
+    let atv_raw = parse_airplay_features_str("0x4A7FDFD5,0x3C177FDE")
+    let atv = AirPlayFeatures.decode(atv_raw ?? 0, 0x18644)
+    assert atv.video_v1
+    assert atv.video_v2
+    assert atv.unified_media_control
+    assert atv.transient_pairing
+}
+
+test "rank_releases prefers cached non-cam matching episodes and deduplicates hashes" {
+    let hash_a = "0123456789abcdef0123456789abcdef01234567"
+    let hash_b = "fedcba9876543210fedcba9876543210fedcba98"
+    let rels: Vec<Release> = [
+        Release {
+            name: "Show.S05E03.1080p.HDCAM.x264",
+            info_hash: hash_a,
+            magnet: build_magnet(hash_a, "Show S05E03 CAM"),
+            seeders: 500,
+            span: .Some(.Episode(Episode { season: 5, episode: 3 })),
+            quality: parse_quality("Show.S05E03.1080p.HDCAM.x264"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Show.S05E03.1080p.WEB-DL.x265",
+            info_hash: hash_b.clone(),
+            magnet: build_magnet(hash_b, "Show S05E03 WEB-DL"),
+            seeders: 40,
+            span: .Some(.Episode(Episode { season: 5, episode: 3 })),
+            quality: parse_quality("Show.S05E03.1080p.WEB-DL.x265"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Show.S05E03.1080p.WEB-DL.x265",
+            info_hash: "FEDCBA9876543210FEDCBA9876543210FEDCBA98",
+            magnet: build_magnet(hash_b, "Show S05E03 WEB-DL dup"),
+            seeders: 10,
+            span: .Some(.Episode(Episode { season: 5, episode: 3 })),
+            quality: parse_quality("Show.S05E03.1080p.WEB-DL.x265"),
+        },
+    ]
+    let ranked = rank_releases(rels, .Some(Episode { season: 5, episode: 3 }), DeviceProfile.dlna_4k())
+    assert ranked.len() == 2
+    assert ranked[0].info_hash == hash_b
+}
+
+test "extract_info_hash handles hex and base32 magnet links" {
+    let h = "0123456789abcdef0123456789abcdef01234567"
+    assert extract_info_hash("magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Test") == .Some(h)
+    // RFC 4648 base32 for 20 zero bytes is 32 'A's
+    assert extract_info_hash("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") == .Some("0000000000000000000000000000000000000000")
+}

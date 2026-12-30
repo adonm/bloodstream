@@ -1,0 +1,2 @@
+/// Pure-Blood Google Cast (CastV2) client over TCP:8009 using `tls12` and `proto`.
+namespace bs_cast

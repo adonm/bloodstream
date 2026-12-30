@@ -1,0 +1,67 @@
+namespace bs_cli
+
+test "parse_args handles discover, info, search, resolve, cast, pair-airplay, and control" {
+    assert parse_args([])? == .Help
+    assert parse_args(["--help"])? == .Help
+    assert parse_args(["discover", "--timeout", "1500", "--json"])? == .Discover { timeout_ms: 1500, json: true }
+    assert parse_args(["info", "192.168.8.113", "--protocol", "airplay", "--handshake"])? == .Info {
+        host: "192.168.8.113",
+        port: 0,
+        protocol: .AirPlay,
+        location_url: "",
+        timeout_ms: 5000,
+        handshake: true,
+    }
+    assert parse_args(["search", "Breaking", "Bad", "s5ep3", "--limit", "5"])? == .Search {
+        query: "Breaking Bad s5ep3",
+        limit: 5,
+        api_key: "",
+    }
+    assert parse_args(["resolve", "Dune", "2021", "--protocol", "airplay", "--queue"])? == .Resolve {
+        query: "Dune 2021",
+        protocol: .AirPlay,
+        queue_if_uncached: true,
+        api_key: "",
+        json: false,
+    }
+    assert parse_args(["cast", "Breaking", "Bad", "s5ep3", "--to", "Bravia", "--protocol", "dlna"])? == .Cast {
+        target: "Breaking Bad s5ep3",
+        device_query: "Bravia",
+        title: "",
+        subtitle_url: "",
+        protocol: .Some(.Dlna),
+        creds_path: "",
+        api_key: "",
+        queue_if_uncached: false,
+        timeout_ms: 10_000,
+    }
+    assert parse_args(["pair-airplay", "192.168.8.135", "--out", "/tmp/atv.json"])? == .PairAirPlay {
+        host: "192.168.8.135",
+        port: 7000,
+        out_path: "/tmp/atv.json",
+        timeout_ms: 10_000,
+    }
+    assert parse_args(["control", "Bravia", "seek", "125.5", "--protocol", "dlna"])? == .Control {
+        device_query: "Bravia",
+        action: .Seek { secs: 125.5 },
+        protocol: .Some(.Dlna),
+        creds_path: "",
+        timeout_ms: 10_000,
+    }
+    assert parse_args(["control", "Bravia", "volume", "35"])? == .Control {
+        device_query: "Bravia",
+        action: .Volume { level: 35u32 },
+        protocol: .None,
+        creds_path: "",
+        timeout_ms: 10_000,
+    }
+}
+
+test "parse_args rejects invalid commands and out-of-range volume" {
+    let r1 = try parse_args(["unknown"])
+    assert r1 is .Err(_)
+    let r2 = try parse_args(["control", "TV", "volume", "150"])
+    assert r2 is .Err(_)
+    let r3 = try parse_args(["info"])
+    assert r3 is .Err(_)
+}

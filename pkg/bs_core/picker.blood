@@ -1,0 +1,183 @@
+/// Video and companion subtitle file selection from torrent or Premiumize `directdl` listings
+/// (derived from torrential's `playback_stream.blood`).
+namespace bs_core
+
+/// Returns true if any path segment starts with `"sample"` or `"trailer"` (case-insensitive).
+pub fn is_sample_path(path: str) -> bool {
+    for part in path.split("/") {
+        let lower = ascii_lower(part)
+        if lower.starts_with("sample") || lower.starts_with("trailer") || lower == "extras" || lower == "featurettes" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_video_file(path: str) -> bool {
+    match file_type_of(path) {
+        .Some(ft) => ft.kind == .Video,
+        .None => false,
+    }
+}
+
+priv fn is_subtitle_file(path: str) -> bool {
+    match file_type_of(path) {
+        .Some(ft) => ft.kind == .Subtitle,
+        .None => false,
+    }
+}
+
+priv fn in_subtitle_folder(path: str) -> bool {
+    for part in dirname(path).split("/") {
+        match ascii_lower(part) {
+            "sub" | "subs" | "subtitle" | "subtitles" => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn feature_indices(files: Vec<TorrentFile>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..files.len() {
+        if is_video_file(files[i].path) && !is_sample_path(files[i].path) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn matching_subtitles(files: Vec<TorrentFile>, video_pos: u64, feature_count: u64) -> Vec<u32> {
+    let home = dirname(files[video_pos].path)
+    let base = basename(files[video_pos].path)
+    let stem = ascii_lower(strip_media_extension(base))
+    let belong: Vec<u64> = []
+    for i in 0..files.len() {
+        if !is_subtitle_file(files[i].path) { continue }
+        if feature_count <= 1 || dirname(files[i].path) == home || in_subtitle_folder(files[i].path) {
+            belong.push(i)
+        }
+    }
+    belong.sort_by { a, b => std.text.cmp(files[a].path, files[b].path) }
+    let named: Vec<u32> = []
+    for i in belong {
+        if ascii_lower(files[i].path).contains(stem) {
+            named.push(files[i].index)
+        }
+    }
+    if !named.is_empty() { return named }
+    let all: Vec<u32> = []
+    for i in belong { all.push(files[i].index) }
+    all
+}
+
+priv fn largest_index(files: Vec<TorrentFile>, places: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in places {
+        if best is .Some(b) {
+            if files[i].size < files[b].size { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Picks the best movie video file (largest non-sample compatible with `profile`) and its subtitles.
+pub fn pick_movie(files: Vec<TorrentFile>, profile: DeviceProfile) -> Option<Playable> {
+    let features = feature_indices(files)
+    let count = features.len()
+    let candidates: Vec<u64> = if count == 0 {
+        let all_vids: Vec<u64> = []
+        for i in 0..files.len() {
+            if is_video_file(files[i].path) { all_vids.push(i) }
+        }
+        all_vids
+    } else {
+        features
+    }
+    if candidates.is_empty() { return .None }
+    // Prefer containers compatible with `profile`; fall back to largest feature if none match.
+    let compatible: Vec<u64> = []
+    for i in candidates {
+        if file_type_of(files[i].path) is .Some(ft) {
+            if ft.container is .Some(c) {
+                if profile.supports_container(c) { compatible.push(i) }
+            }
+        }
+    }
+    let pool = if !compatible.is_empty() { compatible } else { candidates }
+    let chosen_pos = largest_index(files, pool)?
+    .Some(Playable {
+        video: files[chosen_pos].index,
+        subtitles: matching_subtitles(files, chosen_pos, count),
+    })
+}
+
+/// Picks the video file for `episode` inside a single-episode torrent, season pack, or full-series pack.
+pub fn pick_episode(files: Vec<TorrentFile>, torrent_name: str, episode: Episode) -> Option<Playable> {
+    let features = feature_indices(files)
+    let matches: Vec<u64> = []
+    for i in features {
+        if episode_in(files[i].path, torrent_name) == .Some(episode) {
+            matches.push(i)
+        }
+    }
+    let chosen_pos = largest_index(files, matches)?
+    .Some(Playable {
+        video: files[chosen_pos].index,
+        subtitles: matching_subtitles(files, chosen_pos, features.len()),
+    })
+}
+
+priv fn counts_as_absolute(path: str, torrent_name: str, episode: Episode, abs_number: u32) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() { return false }
+    if counted_in(parts[parts.len() - 1]) != .Some(abs_number) { return false }
+    let i = parts.len() - 1
+    while i > 0 {
+        i -= 1
+        if seasons_in(parts[i]) is .Some(s) {
+            return s.0 <= episode.season && episode.season <= s.1
+        }
+    }
+    match seasons_in(torrent_name) {
+        .Some(s) => s.0 <= episode.season && episode.season <= s.1,
+        .None => true,
+    }
+}
+
+/// Picks an episode from a pack using absolute episode numbering (e.g., `[Group] Title - 29.mkv`).
+pub fn pick_counted(files: Vec<TorrentFile>, torrent_name: str, episode: Episode, abs_number: u32) -> Option<Playable> {
+    let features = feature_indices(files)
+    let matches: Vec<u64> = []
+    for i in features {
+        if counts_as_absolute(files[i].path, torrent_name, episode, abs_number) {
+            matches.push(i)
+        }
+    }
+    let chosen_pos = largest_index(files, matches)?
+    .Some(Playable {
+        video: files[chosen_pos].index,
+        subtitles: matching_subtitles(files, chosen_pos, features.len()),
+    })
+}
+
+/// Unified entry point: selects either the requested episode (season/ep + absolute fallback) or main movie.
+pub fn pick_for_video(
+    files: Vec<TorrentFile>,
+    torrent_name: str,
+    episode: Option<Episode>,
+    abs_episode: Option<u32>,
+    profile: DeviceProfile,
+) -> Option<Playable> {
+    match episode {
+        .Some(ep) => {
+            if pick_episode(files, torrent_name, ep) is .Some(p) { return .Some(p) }
+            if abs_episode is .Some(n) {
+                return pick_counted(files, torrent_name, ep, n)
+            }
+            .None
+        }
+        .None => pick_movie(files, profile),
+    }
+}

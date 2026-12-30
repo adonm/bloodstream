@@ -1,0 +1,26 @@
+[tools]
+"github:anomalyco/blood" = "0.0.26"
+
+[tasks.check]
+description = "Type-check all workspace packages"
+run = "blood check --all-errors"
+
+[tasks.lint]
+description = "Lint all workspace packages"
+run = "blood lint pkg"
+
+[tasks.audit]
+description = "Run bandage architecture and dead-code audit"
+run = "bandage audit"
+
+[tasks.test-fast]
+description = "Run pure (caps: []) bs_core tests on the Blood VM lane"
+run = "BLOOD_TEST_VM=1 blood test pkg/bs_core"
+
+[tasks.test-io]
+description = "Run all workspace tests natively"
+run = "blood test --engine native pkg"
+
+[tasks.test]
+description = "Run full test suite"
+depends = ["test-fast", "test-io"]

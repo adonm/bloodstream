@@ -1,0 +1,430 @@
+/// Individual torrent indexer adapters: APIBay, Knaben, Nyaa, Archive.org, and Torznab.
+namespace bs_search
+
+/// JSON request payload posted to Knaben v1 (`POST https://api.knaben.org/v1`).
+@derive(std.Json)
+priv struct KnabenRequest {
+    pub query: str
+    pub order_by: str = "seeders"
+    pub order_direction: str = "desc"
+    pub size: u32 = 50
+    pub hide_unsafe: bool = true
+    pub hide_xxx: bool = true
+}
+
+/// Checks whether a 40-char or 64-char hex info hash consists solely of `'0'` bytes.
+priv fn is_zero_hash(h: str) -> bool {
+    if h.is_empty() { return true }
+    for i in 0..h.len() {
+        if h.byte(i) != '0' { return false }
+    }
+    true
+}
+
+/// Searches The Pirate Bay's JSON API (`https://apibay.org/q.php?q=<enc>`).
+pub fn search_apibay(query: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    search_apibay_with_ua(query, DEFAULT_USER_AGENT)?
+}
+
+priv fn search_apibay_with_ua(query: str, user_agent: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() { return [] }
+    let url = "https://apibay.org/q.php?q=${bs_core.url_encode_component(trimmed)}"
+    let body = http_get_bytes(url, user_agent)?
+    let root = parse_json_bytes(body, "apibay")?
+    if !root.is_array() {
+        fail .Protocol("apibay response is not a JSON array")
+    }
+
+    let out: Vec<bs_core.Release> = []
+    for i in 0..root.len() {
+        let .Some(row) = root.at_view(i) else { continue }
+        if !row.is_object() { continue }
+        let row_id = json_field_loose_str(row, "id") ?? ""
+        let raw_hash = json_field_loose_str(row, "info_hash") ?? ""
+        let .Some(hash) = bs_core.normalize_info_hash(raw_hash) else { continue }
+        if row_id == "0" && is_zero_hash(hash) { continue }
+        if is_zero_hash(hash) { continue }
+
+        let name = unescape_html(json_field_loose_str(row, "name") ?? "")
+        if name.is_empty() { continue }
+        let size_bytes = json_field_u64(row, "size") ?? 0u64
+        let seeders = json_field_u32(row, "seeders") ?? 0u32
+        let leechers = json_field_u32(row, "leechers") ?? 0u32
+
+        out.push(bs_core.Release {
+            name: name.clone(),
+            info_hash: hash.clone(),
+            magnet: bs_core.build_magnet(hash, name),
+            torrent_url: .None,
+            size_bytes,
+            seeders,
+            leechers,
+            source: "apibay",
+            span: .None,
+            quality: bs_core.parse_quality(name),
+            cached: .None,
+        })
+    }
+    out
+}
+
+/// Searches Knaben's meta-index JSON API (`POST https://api.knaben.org/v1`).
+pub fn search_knaben(query: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    search_knaben_with_ua(query, DEFAULT_USER_AGENT)?
+}
+
+priv fn search_knaben_with_ua(query: str, user_agent: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() { return [] }
+    let payload = std.json.encode<KnabenRequest>(KnabenRequest { query: trimmed })
+    let body = http_post_json_bytes("https://api.knaben.org/v1", payload, user_agent)?
+    let root = parse_json_bytes(body, "knaben")?
+    if !root.is_object() {
+        fail .Protocol("knaben response is not a JSON object")
+    }
+    let .Some(hits) = root.get_view("hits") else { return [] }
+    if hits.is_null() { return [] }
+    if !hits.is_array() {
+        fail .Protocol("knaben 'hits' field is not an array")
+    }
+
+    let out: Vec<bs_core.Release> = []
+    for i in 0..hits.len() {
+        let .Some(hit) = hits.at_view(i) else { continue }
+        if !hit.is_object() { continue }
+        let name = unescape_html(json_field_loose_str(hit, "title") ?? "")
+        if name.is_empty() { continue }
+
+        let raw_magnet = bs_core.trim_ascii(json_field_loose_str(hit, "magnetUrl") ?? "")
+        let hash_opt: Option<str> = match json_field_loose_str(hit, "hash") {
+            .Some(h) => match bs_core.normalize_info_hash(h) {
+                .Some(norm) => .Some(norm),
+                .None => bs_core.extract_info_hash(raw_magnet),
+            },
+            .None => bs_core.extract_info_hash(raw_magnet),
+        }
+        let torrent_url: Option<str> = match json_field_loose_str(hit, "link") {
+            .Some(l) => {
+                let t = bs_core.trim_ascii(l)
+                if is_http_url(t) { .Some(t) } else { .None }
+            }
+            .None => .None,
+        }
+
+        let info_hash = hash_opt ?? ""
+        if info_hash.is_empty() && torrent_url.is_none() { continue }
+        let magnet = if raw_magnet.starts_with("magnet:") {
+            raw_magnet
+        } else if !info_hash.is_empty() {
+            bs_core.build_magnet(info_hash, name)
+        } else {
+            ""
+        }
+
+        let seeders = match json_field_u32(hit, "liveSeeders") {
+            .Some(s) => s,
+            .None => json_field_u32(hit, "seeders") ?? 0u32,
+        }
+        let leechers = match json_field_u32(hit, "livePeers") {
+            .Some(p) => p,
+            .None => json_field_u32(hit, "peers") ?? 0u32,
+        }
+        let size_bytes = json_field_u64(hit, "bytes") ?? 0u64
+
+        out.push(bs_core.Release {
+            name: name.clone(),
+            info_hash,
+            magnet,
+            torrent_url,
+            size_bytes,
+            seeders,
+            leechers,
+            source: "knaben",
+            span: .None,
+            quality: bs_core.parse_quality(name),
+            cached: .None,
+        })
+    }
+    out
+}
+
+/// Searches Nyaa's English-translated anime RSS feed (`https://nyaa.si/?page=rss&q=<enc>&c=1_2&f=0`).
+pub fn search_nyaa(query: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    search_nyaa_with_ua(query, DEFAULT_USER_AGENT)?
+}
+
+priv fn search_nyaa_with_ua(query: str, user_agent: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() { return [] }
+    let url = "https://nyaa.si/?page=rss&q=${bs_core.url_encode_component(trimmed)}&c=1_2&f=0"
+    let body = http_get_bytes(url, user_agent)?
+    let items = parse_rss_items(body, "nyaa")?
+
+    let out: Vec<bs_core.Release> = []
+    for item in items {
+        let .Some(raw_title) = rss_field(item, "title") else { continue }
+        let name = bs_core.trim_ascii(raw_title)
+        if name.is_empty() { continue }
+
+        let hash_opt: Option<str> = match rss_field(item, "infoHash") {
+            .Some(h) => bs_core.normalize_info_hash(h),
+            .None => .None,
+        }
+        let .Some(hash) = hash_opt else { continue }
+        if is_zero_hash(hash) { continue }
+
+        let torrent_url: Option<str> = match rss_field(item, "link") {
+            .Some(l) => if is_http_url(l) { .Some(l) } else { .None },
+            .None => match item.enclosure_url {
+                .Some(u) => if is_http_url(u) { .Some(u.clone()) } else { .None },
+                .None => .None,
+            },
+        }
+        let seeders = match rss_field(item, "seeders") {
+            .Some(s) => bs_core.parse_u32(s) ?? 0u32,
+            .None => 0u32,
+        }
+        let leechers = match rss_field(item, "leechers") {
+            .Some(s) => bs_core.parse_u32(s) ?? 0u32,
+            .None => 0u32,
+        }
+        let size_bytes = match rss_field(item, "size") {
+            .Some(s) => parse_size_str(s) ?? 0u64,
+            .None => item.enclosure_length ?? 0u64,
+        }
+
+        out.push(bs_core.Release {
+            name: name.clone(),
+            info_hash: hash.clone(),
+            magnet: bs_core.build_magnet(hash, name),
+            torrent_url,
+            size_bytes,
+            seeders,
+            leechers,
+            source: "nyaa",
+            span: .None,
+            quality: bs_core.parse_quality(name),
+            cached: .None,
+        })
+    }
+    out
+}
+
+/// Validates an Archive.org item identifier (`[A-Za-z0-9][A-Za-z0-9._-]*`).
+priv fn is_archive_identifier(id: str) -> bool {
+    if id.is_empty() || !bs_core.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !bs_core.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+/// Searches Internet Archive items carrying BitTorrent info hashes (`https://archive.org/advancedsearch.php?...`).
+pub fn search_archive_org(query: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    search_archive_org_with_ua(query, DEFAULT_USER_AGENT)?
+}
+
+priv fn search_archive_org_with_ua(query: str, user_agent: str) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() { return [] }
+    let q_expr = "title:($trimmed) AND btih:* AND NOT mediatype:collection"
+    let url = "https://archive.org/advancedsearch.php?q=${bs_core.url_encode_component(q_expr)}&fl[]=identifier&fl[]=title&fl[]=btih&fl[]=item_size&fl[]=downloads&fl[]=mediatype&sort[]=downloads%20desc&rows=50&output=json"
+    let body = http_get_bytes(url, user_agent)?
+    let root = parse_json_bytes(body, "archive.org")?
+    if !root.is_object() {
+        fail .Protocol("archive.org response is not a JSON object")
+    }
+    let .Some(resp_obj) = root.get_view("response") else { return [] }
+    let .Some(docs) = resp_obj.get_view("docs") else { return [] }
+    if !docs.is_array() {
+        fail .Protocol("archive.org 'docs' field is not an array")
+    }
+
+    let out: Vec<bs_core.Release> = []
+    for i in 0..docs.len() {
+        let .Some(doc) = docs.at_view(i) else { continue }
+        if !doc.is_object() { continue }
+        let id = bs_core.trim_ascii(json_field_loose_str(doc, "identifier") ?? "")
+        if !is_archive_identifier(id) { continue }
+        let raw_hash = json_field_first_str(doc, "btih") ?? ""
+        let .Some(hash) = bs_core.normalize_info_hash(raw_hash) else { continue }
+        if is_zero_hash(hash) { continue }
+
+        let title_raw = json_field_first_str(doc, "title") ?? id.clone()
+        let name = unescape_html(title_raw)
+        if name.is_empty() { continue }
+        let size_bytes = json_field_u64(doc, "item_size") ?? 0u64
+
+        out.push(bs_core.Release {
+            name: name.clone(),
+            info_hash: hash.clone(),
+            magnet: bs_core.build_magnet(hash, name),
+            torrent_url: .Some("https://archive.org/download/$id/${id}_archive.torrent"),
+            size_bytes,
+            seeders: 0u32,
+            leechers: 0u32,
+            source: "archive.org",
+            span: .None,
+            quality: bs_core.parse_quality(name),
+            cached: .None,
+        })
+    }
+    out
+}
+
+/// Builds the Torznab query URL for `indexer`, `query`, optional `imdb_id`, and optional `episode`.
+priv fn build_torznab_url(
+    indexer: TorznabIndexer,
+    query: str,
+    imdb_id: Option<bs_core.TitleId>,
+    episode: Option<bs_core.Episode>,
+) -> str fails { bs_core.StreamError } {
+    let base = bs_core.trim_ascii(indexer.base_url)
+    if !is_http_url(base) {
+        fail .InvalidInput("torznab base_url '$base' must start with http:// or https://")
+    }
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let params: Vec<str> = []
+    match (episode, imdb_id) {
+        (.Some(ep), .Some(id)) => {
+            params.push("t=tvsearch")
+            params.push("imdbid=${bs_core.url_encode_component(id.id)}")
+            params.push("season=${ep.season}")
+            params.push("ep=${ep.episode}")
+            if !query.is_empty() {
+                params.push("q=${bs_core.url_encode_component(query)}")
+            }
+        }
+        (.Some(ep), .None) => {
+            params.push("t=tvsearch")
+            if !query.is_empty() {
+                params.push("q=${bs_core.url_encode_component(query)}")
+            }
+            params.push("season=${ep.season}")
+            params.push("ep=${ep.episode}")
+        }
+        (.None, .Some(id)) => {
+            params.push("t=movie")
+            params.push("imdbid=${bs_core.url_encode_component(id.id)}")
+            if !query.is_empty() {
+                params.push("q=${bs_core.url_encode_component(query)}")
+            }
+        }
+        (.None, .None) => {
+            params.push("t=search")
+            params.push("q=${bs_core.url_encode_component(query)}")
+        }
+    }
+    let key = bs_core.trim_ascii(indexer.api_key)
+    if !key.is_empty() {
+        params.push("apikey=${bs_core.url_encode_component(key)}")
+    }
+    "$base$sep${std.text.join(params, "&")}"
+}
+
+/// Searches a Torznab / Prowlarr / Jackett XML RSS endpoint (`<item>` + `<torznab:attr>`).
+pub fn search_torznab(
+    indexer: TorznabIndexer,
+    query: str,
+    imdb_id: Option<bs_core.TitleId>,
+    episode: Option<bs_core.Episode>,
+) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    search_torznab_with_ua(indexer, query, imdb_id, episode, DEFAULT_USER_AGENT)?
+}
+
+priv fn search_torznab_with_ua(
+    indexer: TorznabIndexer,
+    query: str,
+    imdb_id: Option<bs_core.TitleId>,
+    episode: Option<bs_core.Episode>,
+    user_agent: str,
+) -> Vec<bs_core.Release> needs { http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(query)
+    if trimmed.is_empty() && imdb_id.is_none() { return [] }
+    let source_name = if bs_core.trim_ascii(indexer.name).is_empty() { "torznab" } else { indexer.name.clone() }
+    let url = build_torznab_url(indexer, trimmed, imdb_id, episode)?
+    let body = http_get_bytes(url, user_agent)?
+    let items = parse_rss_items(body, source_name)?
+
+    let out: Vec<bs_core.Release> = []
+    for item in items {
+        let .Some(raw_title) = rss_field(item, "title") else { continue }
+        let name = bs_core.trim_ascii(raw_title)
+        if name.is_empty() { continue }
+
+        let links: Vec<str> = []
+        if item.enclosure_url is .Some(u) { links.push(u.clone()) }
+        if rss_field(item, "link") is .Some(u) { links.push(u) }
+
+        let magnet: str = match rss_attr(item, "magneturl") {
+            .Some(m) => if m.starts_with("magnet:") { m } else { "" },
+            .None => "",
+        }
+        let torrent_url: Option<str> = .None
+        for link in links {
+            if magnet.is_empty() && link.starts_with("magnet:") {
+                magnet = link.clone()
+            } else if torrent_url.is_none() && is_http_url(link) {
+                torrent_url = .Some(link.clone())
+            }
+        }
+
+        let hash_opt: Option<str> = match rss_attr(item, "infohash") {
+            .Some(h) => bs_core.normalize_info_hash(h),
+            .None => .None,
+        }
+        if hash_opt.is_none() && !magnet.is_empty() {
+            hash_opt = bs_core.extract_info_hash(magnet)
+        }
+        if hash_opt.is_none() {
+            if rss_field(item, "guid") is .Some(g) {
+                hash_opt = bs_core.extract_info_hash(g)
+            }
+        }
+
+        let info_hash = hash_opt ?? ""
+        if info_hash.is_empty() && torrent_url.is_none() { continue }
+        if magnet.is_empty() && !info_hash.is_empty() {
+            magnet = bs_core.build_magnet(info_hash, name)
+        }
+
+        let seeders = match rss_attr(item, "seeders") {
+            .Some(s) => bs_core.parse_u32(bs_core.trim_ascii(s)) ?? 0u32,
+            .None => 0u32,
+        }
+        let leechers = match rss_attr(item, "leechers") {
+            .Some(s) => bs_core.parse_u32(bs_core.trim_ascii(s)) ?? 0u32,
+            .None => match rss_attr(item, "peers") {
+                .Some(p_str) => match bs_core.parse_u32(bs_core.trim_ascii(p_str)) {
+                    .Some(p) => if p >= seeders { p - seeders } else { 0u32 },
+                    .None => 0u32,
+                },
+                .None => 0u32,
+            },
+        }
+        let size_bytes: u64 = match rss_attr(item, "size") {
+            .Some(s) => parse_size_str(s) ?? 0u64,
+            .None => match rss_field(item, "size") {
+                .Some(s) => parse_size_str(s) ?? 0u64,
+                .None => item.enclosure_length ?? 0u64,
+            },
+        }
+
+        out.push(bs_core.Release {
+            name: name.clone(),
+            info_hash,
+            magnet,
+            torrent_url,
+            size_bytes,
+            seeders,
+            leechers,
+            source: source_name.clone(),
+            span: .None,
+            quality: bs_core.parse_quality(name),
+            cached: .None,
+        })
+    }
+    out
+}

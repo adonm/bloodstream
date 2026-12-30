@@ -1,0 +1,268 @@
+/// Title and episode resolution across file path, parent folders, and torrent name
+/// (derived from torrential's `core/title.blood`).
+namespace bs_core
+
+/// A parsed film or series episode reading.
+@derive(Eq, Show)
+pub struct ParsedTitle {
+    pub name: str
+    pub year: Option<u16> = .None
+    pub episode: Option<Episode> = .None
+}
+
+/// A parsed release name with span (film, episode, season pack, multi-season, or complete).
+@derive(Eq, Show)
+pub struct NamedRelease {
+    pub name: str
+    pub year: Option<u16> = .None
+    pub span: Span
+    pub counted: Option<(u32, u32)> = .None
+    pub pack: bool = false
+}
+
+priv fn held_episode(r: NameReading) -> Option<Episode> {
+    let e = r.episode?
+    let season: u32 = match r.season { .Some(s) => s.0, .None => 1 }
+    .Some(Episode { season, episode: e.0 })
+}
+
+priv fn push_unique_title(mut out: Vec<ParsedTitle>, move t: ParsedTitle) {
+    if t.name.is_empty() { return }
+    for existing in out {
+        if existing == t { return }
+    }
+    out.push(move t)
+}
+
+/// Reads which film or episode a file at `path` inside `torrent` represents,
+/// combining the filename, parent folders, and torrent root name.
+pub fn read_titles(path: str, torrent: str) -> Vec<ParsedTitle> {
+    let folders = path.split("/")
+    let readings: Vec<NameReading> = []
+    if !folders.is_empty() {
+        let last = folders[folders.len() - 1]
+        readings.push(read_name(strip_media_extension(last)))
+        let i = folders.len() - 1
+        while i > 0 {
+            i -= 1
+            if !folders[i].is_empty() {
+                readings.push(read_name(folders[i]))
+            }
+        }
+    }
+    if !torrent.is_empty() {
+        readings.push(read_name(strip_media_extension(torrent)))
+    }
+    if readings.is_empty() { return [] }
+
+    let season: Option<u32> = .None
+    for r in readings {
+        if r.season is .Some(s) {
+            season = .Some(s.0)
+            break
+        }
+    }
+
+    let own: Option<u32> = match readings[0].episode {
+        .Some(e) => .Some(e.0),
+        .None => .None,
+    }
+    let counted: Option<u32> = if season.is_some() || readings[0].grouped {
+        readings[0].counted
+    } else {
+        .None
+    }
+    let number = if own.is_some() { own } else { counted }
+    if number is .Some(ep) {
+        let titles: Vec<ParsedTitle> = []
+        let from: u64 = if own.is_some() { 0 } else { 1 }
+        for i in from..readings.len() {
+            if !readings[i].words.is_empty() {
+                titles.push(ParsedTitle {
+                    name: std.text.join(readings[i].words, " "),
+                    year: readings[i].year,
+                    episode: .Some(Episode { season: season ?? 1, episode: ep }),
+                })
+                return titles
+            }
+        }
+        if !readings[0].counted_words.is_empty() {
+            titles.push(ParsedTitle {
+                name: std.text.join(readings[0].counted_words, " "),
+                year: .None,
+                episode: .Some(Episode { season: season ?? 1, episode: ep }),
+            })
+        }
+        return titles
+    }
+
+    let titles: Vec<ParsedTitle> = []
+    for r in readings {
+        if !r.words.is_empty() && (r.year.is_some() || r.episode.is_some()) {
+            push_unique_title(mut titles, ParsedTitle {
+                name: std.text.join(r.words, " "),
+                year: r.year,
+                episode: held_episode(r),
+            })
+            if r.with_year is .Some(wy) {
+                push_unique_title(mut titles, ParsedTitle {
+                    name: std.text.join(wy, " "),
+                    year: .None,
+                    episode: .None,
+                })
+            }
+            break
+        }
+    }
+    for r in readings {
+        push_unique_title(mut titles, ParsedTitle {
+            name: std.text.join(r.words, " "),
+            year: r.year,
+            episode: held_episode(r),
+        })
+    }
+    titles
+}
+
+/// Returns the episode a file at `path` inside `torrent` plays from its start.
+pub fn episode_in(path: str, torrent: str) -> Option<Episode> {
+    let folders = path.split("/")
+    let readings: Vec<NameReading> = []
+    if !folders.is_empty() {
+        readings.push(read_name(strip_media_extension(folders[folders.len() - 1])))
+        let i = folders.len() - 1
+        while i > 0 {
+            i -= 1
+            if !folders[i].is_empty() {
+                readings.push(read_name(folders[i]))
+            }
+        }
+    }
+    if !torrent.is_empty() {
+        readings.push(read_name(strip_media_extension(torrent)))
+    }
+    if readings.is_empty() { return .None }
+    let season: Option<u32> = .None
+    for r in readings {
+        if r.season is .Some(s) {
+            season = .Some(s.0)
+            break
+        }
+    }
+    if readings[0].episode is .Some(e) {
+        return .Some(Episode { season: season ?? 1, episode: e.0 })
+    }
+    if (season.is_some() || readings[0].grouped) && readings[0].counted is .Some(ep) {
+        return .Some(Episode { season: season ?? 1, episode: ep })
+    }
+    .None
+}
+
+/// Episode number counted without a season in a filename (`[Group] Title - 29.mkv`, `29.mkv`, `E29.mkv`).
+pub fn counted_in(name: str) -> Option<u32> {
+    let r = read_name(strip_media_extension(name))
+    if r.season.is_some() { return .None }
+    match r.episode {
+        .Some(e) => .Some(e.0),
+        .None => r.counted,
+    }
+}
+
+/// Season range named by a folder or torrent (`S02`, `Season 2`, `S01-S05`).
+pub fn seasons_in(name: str) -> Option<(u32, u32)> {
+    read_name(strip_media_extension(name)).season
+}
+
+/// Parses a torrent release name into candidate `NamedRelease` spans.
+pub fn named_releases(release: str) -> Vec<NamedRelease> {
+    let r = read_name(strip_media_extension(release))
+    let episodes: Option<(u32, u32)> = if r.episode.is_some() {
+        r.episode
+    } else if r.season.is_some() || r.grouped {
+        match r.counted {
+            .Some(n) => .Some((n, n)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let across: Option<(u32, u32)> = match (episodes, r.season) {
+        (.Some(e), .None) => .Some(e),
+        (.Some(e), .Some(s)) => if s.0 == 1 && s.1 == 1 { .Some(e) } else { .None },
+        (.None, .None) => r.batch,
+        _ => .None,
+    }
+    let spans: Vec<Span> = []
+    match (episodes, r.season) {
+        (.Some(e), _) => {
+            let season: u32 = match r.season { .Some(s) => s.0, .None => 1 }
+            let cur = e.0
+            while cur <= e.1 {
+                spans.push(.Episode(Episode { season, episode: cur }))
+                cur += 1
+            }
+        }
+        (.None, .Some(s)) => {
+            if s.0 == s.1 {
+                spans.push(.Season(s.0))
+            } else {
+                spans.push(.Seasons { first: s.0, last: s.1 })
+            }
+        }
+        (.None, .None) => {
+            spans.push(if r.complete { .Complete } else { .Film })
+        }
+    }
+    let pack = r.grouped
+    if !pack {
+        for tok in tokenize_tags(release) {
+            if tok == "batch" { pack = true }
+        }
+    }
+    let out: Vec<NamedRelease> = []
+    if !r.words.is_empty() {
+        let name = std.text.join(r.words, " ")
+        for span in spans {
+            out.push(NamedRelease { name: name.clone(), year: r.year, span, counted: across, pack })
+        }
+    }
+    if r.with_year is .Some(wy) {
+        let name = std.text.join(wy, " ")
+        if !name.is_empty() {
+            out.push(NamedRelease { name, year: .None, span: .Film, counted: .None, pack })
+        }
+    }
+    out
+}
+
+/// Checks whether a release name matches a target `TitleCard` (name + optional year within slack).
+pub fn matches_title(release_name: str, card: TitleCard, aliases: Vec<str>, episode: Option<Episode>) -> Option<Span> {
+    let want_names: Vec<str> = [normalize_title(card.name)]
+    for a in aliases {
+        let na = normalize_title(a)
+        if !na.is_empty() { want_names.push(na) }
+    }
+    let slack: u16 = if episode.is_some() { 0 } else { 1 }
+    for nr in named_releases(release_name) {
+        let got = normalize_title(nr.name)
+        let name_ok = for wn in want_names {
+            if got == wn { break true }
+        } else {
+            false
+        }
+        if !name_ok { continue }
+        if card.year is .Some(wy) {
+            if nr.year is .Some(gy) {
+                let diff = if gy >= wy { gy - wy } else { wy - gy }
+                if diff > slack { continue }
+            }
+        }
+        if nr.span.covers(episode) {
+            return .Some(nr.span)
+        }
+        if episode is .Some(_) && nr.pack && nr.span == .Film {
+            return .Some(.Complete)
+        }
+    }
+    .None
+}

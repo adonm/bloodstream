@@ -1,0 +1,1013 @@
+/// Unit and end-to-end TLS tests for `bs_cast`.
+namespace bs_cast
+
+priv fn j_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+priv fn j_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_u64()
+}
+
+priv fn j_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_i64()
+}
+
+priv fn j_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_f64()
+}
+
+priv fn j_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+test "wire: CastMessage string payload encode/decode round-trip" {
+    let msg = CastMessage {
+        protocol_version: 0,
+        source_id: SENDER_ID,
+        destination_id: RECEIVER_ID,
+        ns: NS_CONNECTION,
+        payload_utf8: .Some(json_connect()),
+        payload_binary: .None,
+    }
+    let raw = encode_cast_message(msg)
+    // Proto2 required fields 1 (varint 0) and 5 (varint 0) must be present on the wire.
+    assert raw.len() > 10
+    assert raw[0] == 0x08 && raw[1] == 0x00
+    let decoded = decode_cast_message(raw.view_of())?
+    assert decoded == msg
+}
+
+test "wire: CastMessage binary payload round-trip" {
+    let msg = CastMessage {
+        protocol_version: 0,
+        source_id: "sender-1",
+        destination_id: "transport-42",
+        ns: "urn:x-cast:com.google.cast.tp.deviceauth",
+        payload_utf8: .None,
+        payload_binary: .Some([0xde, 0xad, 0xbe, 0xef, 0x00, 0x7f]),
+    }
+    let raw = encode_cast_message(msg)
+    let decoded = decode_cast_message(raw.view_of())?
+    assert decoded == msg
+}
+
+test "wire: decode skips unknown protobuf fields" {
+    let w = proto.Writer.new()
+    w.present_uint32(1, 0)
+    w.present_string(2, SENDER_ID)
+    w.present_uint64(99, 123_456)
+    w.present_string(3, RECEIVER_ID)
+    w.present_bytes(100, b"ignored-unknown-bytes")
+    w.present_string(4, NS_HEARTBEAT)
+    w.present_uint32(5, 0)
+    w.present_string(6, json_ping())
+    let raw = w.finish()
+    let decoded = decode_cast_message(raw.view_of())?
+    assert decoded.protocol_version == 0
+    assert decoded.source_id == SENDER_ID
+    assert decoded.destination_id == RECEIVER_ID
+    assert decoded.ns == NS_HEARTBEAT
+    assert decoded.payload_utf8 == .Some(json_ping())
+    assert decoded.payload_binary is .None
+}
+
+test "wire: decode rejects invalid payload_type and missing routing fields" {
+    let bad_pt = proto.Writer.new()
+    bad_pt.present_uint32(1, 0)
+    bad_pt.present_string(2, SENDER_ID)
+    bad_pt.present_string(3, RECEIVER_ID)
+    bad_pt.present_string(4, NS_HEARTBEAT)
+    bad_pt.present_uint32(5, 9)
+    let r1: Result<CastMessage, bs_core.StreamError> = try {
+        .Ok(decode_cast_message(bad_pt.finish().view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert r1 is .Err(.Protocol(_))
+
+    let r2: Result<CastMessage, bs_core.StreamError> = try {
+        .Ok(decode_cast_message(b"")?)
+    } catch {
+        e => .Err(e),
+    }
+    assert r2 is .Err(.Protocol(_))
+}
+
+test "wire: framing handles partial chunks, concatenated frames, and rejects oversized" {
+    let m1 = CastMessage {
+        source_id: SENDER_ID,
+        destination_id: RECEIVER_ID,
+        ns: NS_HEARTBEAT,
+        payload_utf8: .Some(json_ping()),
+    }
+    let m2 = CastMessage {
+        source_id: RECEIVER_ID,
+        destination_id: SENDER_ID,
+        ns: NS_HEARTBEAT,
+        payload_utf8: .Some(json_pong()),
+    }
+    let f1 = encode_frame(m1)
+    let f2 = encode_frame(m2)
+
+    assert try_decode_frame(f1[0..3])? is .None
+    assert try_decode_frame(f1[0..f1.len() - 1])? is .None
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+
+    let .Some((d1, n1)) = try_decode_frame(stream.view_of())? else { assert false; return }
+    assert d1 == m1 && n1 == f1.len()
+    stream.consume(n1)
+
+    let .Some((d2, n2)) = try_decode_frame(stream.view_of())? else { assert false; return }
+    assert d2 == m2 && n2 == f2.len()
+    stream.consume(n2)
+    assert stream.is_empty()
+
+    let oversized = std.bytes.Bytes.new()
+    oversized.push_u32_be((MAX_FRAME_BYTES + 1).to_u32())
+    oversized.push_bytes(b"abcd")
+    let rejected: Result<Option<(CastMessage, u64)>, bs_core.StreamError> = try {
+        .Ok(try_decode_frame(oversized.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert rejected is .Err(.Protocol(_))
+
+    let zero_len = std.bytes.Bytes.new()
+    zero_len.push_u32_be(0)
+    let zero_rejected: Result<Option<(CastMessage, u64)>, bs_core.StreamError> = try {
+        .Ok(try_decode_frame(zero_len.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert zero_rejected is .Err(.Protocol(_))
+
+    // Valid length header enclosing corrupt protobuf fails Protocol
+    let corrupt = std.bytes.Bytes.new()
+    corrupt.push_u32_be(5)
+    corrupt.push_bytes([0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+    let corrupt_rejected: Result<Option<(CastMessage, u64)>, bs_core.StreamError> = try {
+        .Ok(try_decode_frame(corrupt.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert corrupt_rejected is .Err(.Protocol(_))
+}
+
+test "protocol: basic JSON builders and header parsers" {
+    assert parse_message_type(json_connect()) == .Some("CONNECT")
+    assert parse_message_type(json_close()) == .Some("CLOSE")
+    assert parse_message_type(json_ping()) == .Some("PING")
+    assert parse_message_type(json_pong()) == .Some("PONG")
+
+    let gs = json_get_status(7)
+    assert parse_message_type(gs) == .Some("GET_STATUS")
+    assert parse_request_id(gs) == .Some(7)
+
+    let lv = std.json.Value.parse(json_launch(8, DEFAULT_MEDIA_RECEIVER_APP_ID))?
+    assert j_str(lv, "type") == .Some("LAUNCH")
+    assert j_str(lv, "appId") == .Some("CC1AD845")
+    assert j_u64(lv, "requestId") == .Some(8)
+
+    let sv = std.json.Value.parse(json_stop_app(9, "sess-123"))?
+    assert j_str(sv, "type") == .Some("STOP")
+    assert j_str(sv, "sessionId") == .Some("sess-123")
+    assert j_u64(sv, "requestId") == .Some(9)
+
+    let v_hi = std.json.Value.parse(json_set_volume(10, 1.5))?
+    let .Some(vol_hi) = v_hi.get_view("volume") else { assert false; return }
+    assert j_f64(vol_hi, "level") == .Some(1.0)
+
+    let v_lo = std.json.Value.parse(json_set_volume(11, -0.25))?
+    let .Some(vol_lo) = v_lo.get_view("volume") else { assert false; return }
+    assert j_f64(vol_lo, "level") == .Some(0.0)
+
+    let v_nan = std.json.Value.parse(json_set_volume(12, 0.0 / 0.0))?
+    let .Some(vol_nan) = v_nan.get_view("volume") else { assert false; return }
+    assert j_f64(vol_nan, "level") == .Some(0.0)
+
+    let mute = std.json.Value.parse(json_set_mute(13, true))?
+    assert j_str(mute, "type") == .Some("SET_VOLUME")
+    let .Some(vol_m) = mute.get_view("volume") else { assert false; return }
+    assert j_bool(vol_m, "muted") == .Some(true)
+    assert j_u64(mute, "requestId") == .Some(13)
+
+    let play_v = std.json.Value.parse(json_media_play(14, 5))?
+    assert j_str(play_v, "type") == .Some("PLAY")
+    assert j_i64(play_v, "mediaSessionId") == .Some(5)
+
+    let pause_v = std.json.Value.parse(json_media_pause(15, 5))?
+    assert j_str(pause_v, "type") == .Some("PAUSE")
+    assert j_i64(pause_v, "mediaSessionId") == .Some(5)
+
+    let stop_v = std.json.Value.parse(json_media_stop(16, 5))?
+    assert j_str(stop_v, "type") == .Some("STOP")
+
+    let seek_v = std.json.Value.parse(json_media_seek(17, 5, 42.5))?
+    assert j_str(seek_v, "type") == .Some("SEEK")
+    assert j_f64(seek_v, "currentTime") == .Some(42.5)
+}
+
+test "protocol: json_media_load with and without subtitles" {
+    let item_sub = bs_core.MediaItem {
+        url: "http://192.168.1.10:8080/movie.mp4",
+        title: "The Matrix",
+        content_type: "video/mp4",
+        start_position_secs: 95.0,
+        subtitles: [
+            bs_core.SubtitleTrack {
+                url: "http://192.168.1.10:8080/en.vtt",
+                language: "en",
+                label: "English",
+                format: "vtt",
+            },
+            bs_core.SubtitleTrack {
+                url: "http://192.168.1.10:8080/es.vtt",
+                language: "es",
+                label: "Spanish",
+                format: "vtt",
+            },
+        ],
+    }
+    let v = std.json.Value.parse(json_media_load(21, item_sub))?
+    assert j_str(v, "type") == .Some("LOAD")
+    assert j_u64(v, "requestId") == .Some(21)
+    assert j_bool(v, "autoplay") == .Some(true)
+    assert j_f64(v, "currentTime") == .Some(95.0)
+
+    let .Some(media) = v.get_view("media") else { assert false; return }
+    assert j_str(media, "contentId") == .Some("http://192.168.1.10:8080/movie.mp4")
+    assert j_str(media, "contentType") == .Some("video/mp4")
+    assert j_str(media, "streamType") == .Some("BUFFERED")
+    let .Some(meta) = media.get_view("metadata") else { assert false; return }
+    assert j_u64(meta, "metadataType") == .Some(0)
+    assert j_str(meta, "title") == .Some("The Matrix")
+
+    let .Some(tracks) = media.get_view("tracks") else { assert false; return }
+    assert tracks.len() == 2
+    let .Some(t0) = tracks.at_view(0) else { assert false; return }
+    assert j_u64(t0, "trackId") == .Some(1)
+    assert j_str(t0, "type") == .Some("TEXT")
+    assert j_str(t0, "subtype") == .Some("SUBTITLES")
+    assert j_str(t0, "trackContentType") == .Some("text/vtt")
+    assert j_str(t0, "language") == .Some("en")
+    let .Some(t1) = tracks.at_view(1) else { assert false; return }
+    assert j_u64(t1, "trackId") == .Some(2)
+    assert j_str(t1, "name") == .Some("Spanish")
+
+    let .Some(active) = v.get_view("activeTrackIds") else { assert false; return }
+    assert active.len() == 1
+    let .Some(a0) = active.at_view(0) else { assert false; return }
+    assert a0.as_u64() == .Some(1)
+
+    let item_plain = bs_core.MediaItem {
+        url: "http://192.168.1.10:8080/clip.mkv",
+        title: "Clip",
+        content_type: "video/x-matroska",
+    }
+    let plain_v = std.json.Value.parse(json_media_load(22, item_plain))?
+    assert plain_v.get_view("activeTrackIds") is .None
+    let .Some(pm) = plain_v.get_view("media") else { assert false; return }
+    assert pm.get_view("tracks") is .None
+}
+
+test "protocol: parse_receiver_status and parse_media_status" {
+    let rs_json = """
+        {"type":"RECEIVER_STATUS","requestId":3,"status":{"applications":[{"appId":"CC1AD845","displayName":"Default Media Receiver","sessionId":"sess-abc","transportId":"web-99"}],"volume":{"level":0.65,"muted":false}}}
+        """
+    let .Some(rs) = parse_receiver_status(rs_json) else { assert false; return }
+    assert rs.volume_level == .Some(0.65)
+    assert rs.muted == .Some(false)
+    let .Some(app) = rs.app else { assert false; return }
+    assert app == ReceiverApp {
+        app_id: "CC1AD845",
+        session_id: "sess-abc",
+        transport_id: "web-99",
+        display_name: "Default Media Receiver",
+    }
+
+    let idle_rs_json = """
+        {"type":"RECEIVER_STATUS","requestId":4,"status":{"volume":{"level":0.5,"muted":true}}}
+        """
+    let .Some(idle_rs) = parse_receiver_status(idle_rs_json) else { assert false; return }
+    assert idle_rs.app is .None
+    assert idle_rs.volume_level == .Some(0.5)
+    assert idle_rs.muted == .Some(true)
+
+    let ms_json = """
+        {"type":"MEDIA_STATUS","requestId":5,"status":[{"mediaSessionId":42,"playerState":"PLAYING","currentTime":123.5,"media":{"duration":7200.0,"metadata":{"metadataType":0,"title":"Arrival"}}}]}
+        """
+    let .Some(ms) = parse_media_status(ms_json) else { assert false; return }
+    assert ms == MediaStatus {
+        media_session_id: 42,
+        state: .Playing,
+        current_time: 123.5,
+        duration: .Some(7200.0),
+        title: "Arrival",
+    }
+
+    let ms_paused = """
+        {"type":"MEDIA_STATUS","requestId":6,"status":[{"mediaSessionId":42,"playerState":"PAUSED","currentTime":200}]}
+        """
+    let .Some(mp) = parse_media_status(ms_paused) else { assert false; return }
+    assert mp.state == .Paused && mp.current_time == 200.0 && mp.duration is .None && mp.title == ""
+
+    let ms_empty = """
+        {"type":"MEDIA_STATUS","requestId":7,"status":[]}
+        """
+    assert parse_media_status(ms_empty) is .None
+    assert is_empty_media_status(ms_empty)
+}
+
+// --- Self-signed P-256 TLS 1.3 test server helper ---
+
+priv fn test_make_tls_server() -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let ca_serial: [u8; 16] = [0x01u8; 16]
+    let leaf_serial: [u8; 16] = [0x02u8; 16]
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_700_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 1_900_000_000i64 * 1_000_000_000i64 },
+    }
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Cast Test CA",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "cast.local",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    )?
+    let key = tls.ServerKey.p256(leaf_key)?
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity {
+            chain: [leaf_der],
+            key,
+            names: ["cast.local"],
+        }],
+        fallback: .Some(0),
+    })?
+}
+
+test "tls: end-to-end tls12 insecure client <-> tls.TlsServer CastV2 framing" {
+    let server = test_make_tls_server()?
+    let server_seed: [u8; 32] = [0x5au8; 32]
+    let client_seed: [u8; 32] = [0xa5u8; 32]
+    let shs = server.handshake(server_seed)
+    server.close()
+
+    let client = tls12.Client.new(
+        move tls.TrustStore.new(),
+        tls12.Options { insecure: true, versions: .Both, resume: false },
+    )
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let c_plain = std.bytes.Bytes.new()
+    let s_plain = std.bytes.Bytes.new()
+
+    let conn = tls12.Conn.new(mut client, "127.0.0.1", [], client_seed, 1_800_000_000i64, mut c2s)
+    assert !(conn.state() is .Failed)
+
+    let prog1 = shs.step(mut c2s, mut s2c)?
+    let shs2 = match prog1 {
+        .NeedMore { hs } => hs,
+        .Established { session, .. } => {
+            session.abort()
+            assert false
+            return
+        }
+    }
+    assert !s2c.is_empty()
+
+    let st = conn.receive(mut client, s2c.view_of(), mut c_plain, mut c2s)
+    s2c.clear()
+    assert st is .Open
+
+    let prog2 = shs2.step(mut c2s, mut s2c)?
+    let srv_sess = match prog2 {
+        .Established { session, .. } => session,
+        .NeedMore { hs } => {
+            let _ = hs.abort()
+            assert false
+            return
+        }
+    }
+    defer { srv_sess.abort() }
+
+    let connect_frame = encode_frame(CastMessage {
+        source_id: SENDER_ID,
+        destination_id: RECEIVER_ID,
+        ns: NS_CONNECTION,
+        payload_utf8: .Some(json_connect()),
+    })
+    let launch_frame = encode_frame(CastMessage {
+        source_id: SENDER_ID,
+        destination_id: RECEIVER_ID,
+        ns: NS_RECEIVER,
+        payload_utf8: .Some(json_launch(1, DEFAULT_MEDIA_RECEIVER_APP_ID)),
+    })
+    assert conn.send(connect_frame.view_of(), mut c2s)
+    assert conn.send(launch_frame.view_of(), mut c2s)
+
+    loop () {
+        let opened = srv_sess.open(mut c2s, mut s_plain, mut s2c)?
+        if opened is .NeedMore { break }
+    }
+    let .Some((got_conn, n1)) = try_decode_frame(s_plain.view_of())? else { assert false; return }
+    assert got_conn.ns == NS_CONNECTION && parse_message_type(got_conn.payload_utf8 ?? "") == .Some("CONNECT")
+    s_plain.consume(n1)
+    let .Some((got_launch, n2)) = try_decode_frame(s_plain.view_of())? else { assert false; return }
+    assert got_launch.ns == NS_RECEIVER && parse_message_type(got_launch.payload_utf8 ?? "") == .Some("LAUNCH")
+    assert parse_request_id(got_launch.payload_utf8 ?? "") == .Some(1)
+    s_plain.consume(n2)
+
+    let reply_json = """
+        {"type":"RECEIVER_STATUS","requestId":1,"status":{"applications":[{"appId":"CC1AD845","displayName":"Default Media Receiver","sessionId":"s1","transportId":"t1"}],"volume":{"level":0.8,"muted":false}}}
+        """
+    let reply_frame = encode_frame(CastMessage {
+        source_id: RECEIVER_ID,
+        destination_id: SENDER_ID,
+        ns: NS_RECEIVER,
+        payload_utf8: .Some(reply_json),
+    })
+    let _ = srv_sess.seal(reply_frame.view_of(), mut s2c)
+
+    let st2 = conn.receive(mut client, s2c.view_of(), mut c_plain, mut c2s)
+    s2c.clear()
+    assert st2 is .Open
+    let .Some((got_reply, nr)) = try_decode_frame(c_plain.view_of())? else { assert false; return }
+    c_plain.consume(nr)
+    let .Some(parsed) = parse_receiver_status(got_reply.payload_utf8 ?? "") else { assert false; return }
+    let .Some(parsed_app) = parsed.app else { assert false; return }
+    assert parsed_app.transport_id == "t1"
+    assert parsed.volume_level == .Some(0.8)
+
+    conn.close(mut c2s)
+    assert conn.state() is .Closed
+}
+
+// --- Full CastSession end-to-end loopback TCP + real TLS 1.3 receiver harness ---
+
+priv linear enum FakeTlsState {
+    Idle
+    Handshaking { hs: tls.ServerHandshake }
+    Open { sess: tls.Session }
+}
+
+priv linear struct FakeCastPeer {
+    priv listener: std.os.Fd
+    priv peer_fd: Option<std.os.Fd>
+    priv tls_server: tls.TlsServer
+    priv tls_state: FakeTlsState
+    priv net_rx: std.bytes.Bytes
+    priv net_tx: std.bytes.Bytes
+    priv plain_rx: std.bytes.Bytes
+    priv seed_counter: u8
+    priv app_running: bool
+    priv app_id: str
+    priv session_id: str
+    priv transport_id: str
+    priv has_media: bool
+    priv media_session_id: i64
+    priv player_state: str
+    priv current_time: f64
+    priv duration: f64
+    priv title: str
+    priv volume: f64
+    priv muted: bool
+    priv inject_ping_next: bool
+    priv pongs_received: u64
+    priv silent_after_tls: bool
+    priv last_load_json: str
+}
+
+priv fn fake_peer_new(move listener: std.os.Fd, move tls_server: tls.TlsServer) -> FakeCastPeer {
+    FakeCastPeer {
+        listener: move listener,
+        peer_fd: .None,
+        tls_server: move tls_server,
+        tls_state: .Idle,
+        net_rx: std.bytes.Bytes.new(),
+        net_tx: std.bytes.Bytes.new(),
+        plain_rx: std.bytes.Bytes.new(),
+        seed_counter: 0x30u8,
+        app_running: false,
+        app_id: "",
+        session_id: "",
+        transport_id: "",
+        has_media: false,
+        media_session_id: 7,
+        player_state: "IDLE",
+        current_time: 0.0,
+        duration: 5400.0,
+        title: "",
+        volume: 0.5,
+        muted: false,
+        inject_ping_next: false,
+        pongs_received: 0,
+        silent_after_tls: false,
+        last_load_json: "",
+    }
+}
+
+priv fn fake_tls_state_drop(move st: FakeTlsState) {
+    match st {
+        .Idle => (),
+        .Handshaking { hs } => {
+            let _ = hs.abort()
+        }
+        .Open { sess } => sess.abort(),
+    }
+}
+
+priv fn fake_peer_reset_conn(mut p: FakeCastPeer) needs { std.sys.Net } {
+    let old_fd = std.mem.replace(mut p.peer_fd, .None)
+    match old_fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+    let old_tls = std.mem.replace(mut p.tls_state, .Idle)
+    fake_tls_state_drop(move old_tls)
+    p.net_rx.clear()
+    p.net_tx.clear()
+    p.plain_rx.clear()
+}
+
+priv fn fake_peer_close(move p: FakeCastPeer) needs { std.sys.Net } {
+    match p {
+        FakeCastPeer { listener, peer_fd, tls_server, tls_state, .. } => {
+            fake_tls_state_drop(move tls_state)
+            match peer_fd {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => (),
+            }
+            std.sys.Net.close_quiet(move listener)
+            tls_server.close()
+        }
+    }
+}
+
+priv fn fake_build_receiver_status(p: FakeCastPeer, req_id: u64) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("type", "RECEIVER_STATUS")
+    w.field_u64("requestId", req_id)
+    w.key("status")
+    w.begin_object()
+    if p.app_running {
+        w.key("applications")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("appId", p.app_id)
+        w.field_str("displayName", "Default Media Receiver")
+        w.field_str("sessionId", p.session_id)
+        w.field_str("transportId", p.transport_id)
+        w.end_object()
+        w.end_array()
+    }
+    w.key("volume")
+    w.begin_object()
+    w.field_f64("level", p.volume)
+    w.field_bool("muted", p.muted)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn fake_build_media_status(p: FakeCastPeer, req_id: u64) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("type", "MEDIA_STATUS")
+    w.field_u64("requestId", req_id)
+    w.key("status")
+    w.begin_array()
+    if p.has_media {
+        w.begin_object()
+        w.field_i64("mediaSessionId", p.media_session_id)
+        w.field_str("playerState", p.player_state)
+        w.field_f64("currentTime", p.current_time)
+        w.key("media")
+        w.begin_object()
+        w.field_f64("duration", p.duration)
+        w.key("metadata")
+        w.begin_object()
+        w.field_u64("metadataType", 0)
+        w.field_str("title", p.title)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn fake_peer_queue_msg(mut sess: tls.Session, mut net_tx: std.bytes.Bytes, src: str, dest: str, ns: str, body: str) {
+    let frame = encode_frame(CastMessage {
+        protocol_version: 0,
+        source_id: src.clone(),
+        destination_id: dest.clone(),
+        ns: ns.clone(),
+        payload_utf8: .Some(body.clone()),
+        payload_binary: .None,
+    })
+    let _ = sess.seal(frame.view_of(), mut net_tx)
+}
+
+priv fn fake_peer_handle_msg(mut p: FakeCastPeer, mut sess: tls.Session, msg: CastMessage) {
+    if p.silent_after_tls { return }
+    let .Some(body) = msg.payload_utf8 else { return }
+    let .Some(ty) = parse_message_type(body) else { return }
+    let req_id = parse_request_id(body) ?? 0
+
+    if msg.ns == NS_HEARTBEAT {
+        if ty == "PONG" {
+            p.pongs_received += 1
+        } else if ty == "PING" {
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_HEARTBEAT, json_pong())
+        }
+        return
+    }
+    if msg.ns == NS_CONNECTION {
+        return
+    }
+    if msg.ns == NS_RECEIVER {
+        if p.inject_ping_next {
+            p.inject_ping_next = false
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_HEARTBEAT, json_ping())
+        }
+        if ty == "GET_STATUS" {
+            let reply = fake_build_receiver_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_RECEIVER, reply)
+        } else if ty == "LAUNCH" {
+            let app_id: str = match parse_json_opt(body) {
+                .Some(v) => j_str(v, "appId") ?? DEFAULT_MEDIA_RECEIVER_APP_ID,
+                .None => DEFAULT_MEDIA_RECEIVER_APP_ID,
+            }
+            p.app_running = true
+            p.app_id = app_id
+            p.session_id = "sess-cast-1"
+            p.transport_id = "web-cast-1"
+            let reply = fake_build_receiver_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_RECEIVER, reply)
+        } else if ty == "STOP" {
+            p.app_running = false
+            p.has_media = false
+            let reply = fake_build_receiver_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_RECEIVER, reply)
+        } else if ty == "SET_VOLUME" {
+            if parse_json_opt(body) is .Some(v) {
+                if v.get_view("volume") is .Some(vol) {
+                    if j_f64(vol, "level") is .Some(lv) { p.volume = lv }
+                    if j_bool(vol, "muted") is .Some(m) { p.muted = m }
+                }
+            }
+            let reply = fake_build_receiver_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, RECEIVER_ID, msg.source_id, NS_RECEIVER, reply)
+        }
+        return
+    }
+    if msg.ns == NS_MEDIA {
+        if ty == "GET_STATUS" {
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        } else if ty == "LOAD" {
+            p.last_load_json = body.clone()
+            p.has_media = true
+            p.player_state = "PLAYING"
+            if parse_json_opt(body) is .Some(v) {
+                if j_f64(v, "currentTime") is .Some(ct) { p.current_time = ct }
+                if v.get_view("media") is .Some(med) {
+                    if j_f64(med, "duration") is .Some(d) { p.duration = d }
+                    if med.get_view("metadata") is .Some(meta) {
+                        if j_str(meta, "title") is .Some(t) { p.title = t }
+                    }
+                }
+            }
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        } else if ty == "PLAY" {
+            p.player_state = "PLAYING"
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        } else if ty == "PAUSE" {
+            p.player_state = "PAUSED"
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        } else if ty == "SEEK" {
+            if parse_json_opt(body) is .Some(v) {
+                if j_f64(v, "currentTime") is .Some(ct) { p.current_time = ct }
+            }
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        } else if ty == "STOP" {
+            p.has_media = false
+            p.player_state = "IDLE"
+            let reply = fake_build_media_status(p, req_id)
+            fake_peer_queue_msg(mut sess, mut p.net_tx, p.transport_id, msg.source_id, NS_MEDIA, reply)
+        }
+    }
+}
+
+priv fn fake_peer_pump(mut p: FakeCastPeer) needs { std.sys.Net } {
+    if p.peer_fd is .None {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(p.listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match accepted {
+            .Some(fd) => {
+                let prev_fd = std.mem.replace(mut p.peer_fd, .Some(move fd))
+                match prev_fd {
+                    .Some(old_fd) => std.sys.Net.close_quiet(move old_fd),
+                    .None => (),
+                }
+                p.seed_counter += 1u8
+                let seed: [u8; 32] = [p.seed_counter; 32]
+                let old = std.mem.replace(mut p.tls_state, .Handshaking { hs: p.tls_server.handshake(seed) })
+                fake_tls_state_drop(move old)
+            }
+            .None => (),
+        }
+    }
+
+    let eof: bool = false
+    if p.peer_fd is .Some(fd) {
+        loop () {
+            let n: Option<u64> = try {
+                .Some(std.sys.Net.recv_upto(fd, mut p.net_rx, 16_384)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match n {
+                .Some(0) => {
+                    eof = true
+                    break
+                }
+                .Some(_) => (),
+                .None => break,
+            }
+        }
+    } else {
+        return
+    }
+
+    if eof && p.net_rx.is_empty() {
+        fake_peer_reset_conn(mut p)
+        return
+    }
+
+    let cur = std.mem.replace(mut p.tls_state, .Idle)
+    let next_state: FakeTlsState = match cur {
+        .Idle => .Idle,
+        .Handshaking { hs } => {
+            let stepped: Result<tls.ServerProgress, tls.Error> = try {
+                .Ok(hs.step(mut p.net_rx, mut p.net_tx)?)
+            } catch {
+                e => .Err(e),
+            }
+            match stepped {
+                .Ok(.NeedMore { hs: next_hs }) => .Handshaking { hs: move next_hs },
+                .Ok(.Established { session, .. }) => .Open { sess: move session },
+                .Err(_) => .Idle,
+            }
+        }
+        .Open { sess } => {
+            let peer_closed: bool = false
+            loop () {
+                let opened: Result<tls.Opened, tls.Error> = try {
+                    .Ok(sess.open(mut p.net_rx, mut p.plain_rx, mut p.net_tx)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match opened {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.Data | .Handled) => (),
+                    .Ok(.PeerClosed) => {
+                        peer_closed = true
+                        break
+                    }
+                    .Err(_) => {
+                        peer_closed = true
+                        break
+                    }
+                }
+            }
+            loop () {
+                let dec: Result<Option<(CastMessage, u64)>, bs_core.StreamError> = try {
+                    .Ok(try_decode_frame(p.plain_rx.view_of())?)
+                } catch {
+                    e => .Err(e),
+                }
+                match dec {
+                    .Ok(.Some((msg, used))) => {
+                        p.plain_rx.consume(used)
+                        fake_peer_handle_msg(mut p, mut sess, msg)
+                    }
+                    .Ok(.None) | .Err(_) => break,
+                }
+            }
+            if peer_closed {
+                sess.abort()
+                .Idle
+            } else {
+                .Open { sess: move sess }
+            }
+        }
+    }
+    let old2 = std.mem.replace(mut p.tls_state, move next_state)
+    fake_tls_state_drop(move old2)
+
+    if p.peer_fd is .Some(fd) && !p.net_tx.is_empty() {
+        let sent: u64 = std.sys.Net.send_from(fd, p.net_tx, 0) ?? 0u64
+        if sent > 0 {
+            p.net_tx.consume(sent)
+        }
+    }
+
+    if p.tls_state is .Idle || eof {
+        fake_peer_reset_conn(mut p)
+    }
+}
+
+priv fn pump_shared_peer(peer: view std.sync.Shared<std.sync.Mutex<FakeCastPeer>>) needs { std.sys.Net } {
+    peer.with_mutex { mut p => fake_peer_pump(mut p) }
+}
+
+priv layer CastLoopbackNet(peer: std.sync.Shared<std.sync.Mutex<FakeCastPeer>>): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let r = std.sys.Net.connect_start(addr)?
+        pump_shared_peer(peer)
+        r
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        pump_shared_peer(peer)
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        pump_shared_peer(peer)
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        pump_shared_peer(peer)
+    }
+    ..
+}
+
+priv layer CastLoopbackPoll(peer: std.sync.Shared<std.sync.Mutex<FakeCastPeer>>): std.sys.Poll needs { std.sys.Poll, std.sys.Net } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        pump_shared_peer(peer)
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+priv fn fake_peer_start() -> (u16, std.sync.Shared<std.sync.Mutex<FakeCastPeer>>) needs { std.sys.Net } fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let tls_srv = test_make_tls_server()?
+    let peer = std.sync.Shared.new_mutex<FakeCastPeer>(fake_peer_new(move listener, move tls_srv))
+    (port, move peer)
+}
+
+test "session: full CastSession loopback TLS playback lifecycle + auto-PONG + reconnect" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (port, peer) = fake_peer_start()?
+        defer { std.sync.Shared.release_mutex_with(move peer) { move p => fake_peer_close(move p) } }
+
+        // Ask the fake receiver to inject an unsolicited PING before its first status reply.
+        peer.with_mutex { mut p => p.inject_ping_next = true }
+
+        provide { CastLoopbackPoll(peer) } {
+            provide { CastLoopbackNet(peer) } {
+            {
+                let s = connect("127.0.0.1", port, 5_000)?
+                defer { close(move s) }
+
+                // 1. Initial receiver_status (triggers unsolicited PING -> automatic PONG!)
+                let rs = receiver_status(mut s)?
+                assert rs.app is .None
+                assert rs.volume_level == .Some(0.5)
+                assert rs.muted == .Some(false)
+                assert s.last_volume == .Some(50)
+                assert s.last_muted == .Some(false)
+
+                // 2. Load media with subtitles (auto-launches Default Media Receiver CC1AD845)
+                let item = bs_core.MediaItem {
+                    url: "http://192.168.1.10:8080/dune.mp4",
+                    title: "Dune",
+                    content_type: "video/mp4",
+                    duration_secs: .Some(9300.0),
+                    start_position_secs: 15.0,
+                    subtitles: [
+                        bs_core.SubtitleTrack {
+                            url: "http://192.168.1.10:8080/dune-en.vtt",
+                            language: "en",
+                            label: "English",
+                            format: "vtt",
+                        },
+                    ],
+                }
+                let st_loaded = load(mut s, item)?
+                assert st_loaded.state == .Playing
+                assert st_loaded.position_secs == 15.0
+                assert st_loaded.duration_secs == .Some(9300.0)
+                assert st_loaded.title == "Dune"
+                assert st_loaded.volume == .Some(50)
+                assert s.transport_id == .Some("web-cast-1")
+                assert s.media_session_id == .Some(7)
+
+                // 3. Pause, seek, play, volume, mute, status
+                pause(mut s)?
+                let st_paused = status(mut s)?
+                assert st_paused.state == .Paused
+
+                seek(mut s, 321.5)?
+                play(mut s)?
+                set_volume(mut s, 75)?
+                set_mute(mut s, true)?
+
+                let st_now = status(mut s)?
+                assert st_now.state == .Playing
+                assert st_now.position_secs == 321.5
+                assert st_now.volume == .Some(75)
+                assert st_now.muted == .Some(true)
+            }
+
+            // 4. Fresh session connects while media is already playing and pauses + stops directly
+            {
+                let s2 = connect("127.0.0.1", port, 5_000)?
+                defer { close(move s2) }
+                pause(mut s2)?
+                let st2 = status(mut s2)?
+                assert st2.state == .Paused && st2.title == "Dune"
+                stop(mut s2)?
+                assert s2.media_session_id is .None
+                let st_idle = status(mut s2)?
+                assert st_idle.state == .Idle
+                // Stopping again with no media stops the running receiver app itself
+                stop(mut s2)?
+                assert s2.transport_id is .None && s2.session_id is .None
+                let rs_after = receiver_status(mut s2)?
+                assert rs_after.app is .None
+            }
+            }
+        }
+
+        let pongs: u64 = peer.with_mutex { mut p => p.pongs_received }
+        assert pongs >= 1
+        let load_seen: str = peer.with_mutex { mut p => p.last_load_json.clone() }
+        assert load_seen.contains("activeTrackIds") && load_seen.contains("dune-en.vtt")
+    }
+}
+
+test "session: silent Cast peer fails cleanly with StreamError.Timeout" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (port, peer) = fake_peer_start()?
+        defer { std.sync.Shared.release_mutex_with(move peer) { move p => fake_peer_close(move p) } }
+
+        peer.with_mutex { mut p => p.silent_after_tls = true }
+
+        provide { CastLoopbackPoll(peer) } {
+            provide { CastLoopbackNet(peer) } {
+                let bad_host: Result<bool, bs_core.StreamError> = try {
+                    let bad_s = connect("", port, 120)?
+                    close(move bad_s)
+                    .Ok(true)
+                } catch {
+                    e => .Err(e),
+                }
+                assert bad_host is .Err(.InvalidInput(_))
+
+                let s = connect("127.0.0.1", port, 120)?
+                defer { close(move s) }
+                let res: Result<ReceiverStatus, bs_core.StreamError> = try {
+                    .Ok(receiver_status(mut s)?)
+                } catch {
+                    e => .Err(e),
+                }
+                assert res is .Err(.Timeout(_))
+            }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+/// SSDP (UPnP 1.1) M-SEARCH builder, response parser, and live LAN discovery.
+namespace bs_discovery
+
+/// Standard UPnP/SSDP IPv4 multicast address.
+pub const SSDP_MULTICAST_IP: str = "239.255.255.250"
+/// Standard UPnP/SSDP UDP port.
+pub const SSDP_PORT: u16 = 1900
+/// UPnP MediaRenderer v1 search target.
+pub const SSDP_MEDIA_RENDERER_ST: str = "urn:schemas-upnp-org:device:MediaRenderer:1"
+
+priv const SSDP_MAX_DATAGRAM: u64 = 8192
+priv const SSDP_RESEND_DELAY_NS: u64 = 200_000_000
+
+/// One SSDP M-SEARCH response heard on the local network.
+@derive(Eq, Show, std.Json)
+pub struct SsdpHit {
+    pub source_ip: str
+    pub location: str
+    pub usn: str
+    pub st: str
+    pub server: str
+}
+
+/// Builds a UPnP 1.1 `M-SEARCH` request datagram for search target `st` and `MX` window `mx_secs`.
+pub fn build_ssdp_msearch(st: str, mx_secs: u32 = 2) -> str {
+    let mx = if mx_secs == 0u32 { 1u32 } else { mx_secs }
+    let out = "M-SEARCH * HTTP/1.1\r\n"
+    out.push("HOST: $SSDP_MULTICAST_IP:$SSDP_PORT\r\n")
+    out.push("MAN: \"ssdp:discover\"\r\n")
+    out.push("MX: $mx\r\n")
+    out.push("ST: $st\r\n")
+    out.push("USER-AGENT: UPnP/1.1 bloodstream/0.1\r\n")
+    out.push("\r\n")
+    out
+}
+
+/// Parses an SSDP HTTP/1.x `200 OK` response datagram from `source_ip`.
+pub fn parse_ssdp_response(raw: str, source_ip: str) -> Option<SsdpHit> {
+    let lines = raw.split("\n")
+    if lines.is_empty() { return .None }
+    let status_line = bs_core.ascii_lower(bs_core.trim_ascii(lines[0]))
+    if !status_line.starts_with("http/1.1 200") && !status_line.starts_with("http/1.0 200") {
+        return .None
+    }
+    let location = ""
+    let usn = ""
+    let st = ""
+    let server = ""
+    for i in 1..lines.len() {
+        let line = bs_core.trim_ascii(lines[i])
+        if line.is_empty() { break }
+        let .Some(pair) = bs_core.split_byte(line, ':') else { continue }
+        let name = bs_core.ascii_lower(bs_core.trim_ascii(pair.0))
+        let val = bs_core.trim_ascii(pair.1)
+        match name {
+            "location" => location = val,
+            "usn" => usn = val,
+            "st" => st = val,
+            "server" => server = val,
+            _ => (),
+        }
+    }
+    if location.is_empty() { return .None }
+    let url = std.url.parse(location) ?? return .None
+    if url.scheme != "http" && url.scheme != "https" { return .None }
+    .Some(SsdpHit {
+        source_ip: source_ip.clone(),
+        location,
+        usn,
+        st,
+        server,
+    })
+}
+
+priv fn ssdp_has_hit(hits: Vec<SsdpHit>, candidate: SsdpHit) -> bool {
+    for h in hits {
+        if h.location == candidate.location && h.usn == candidate.usn {
+            return true
+        }
+    }
+    false
+}
+
+/// Discovers UPnP `MediaRenderer:1` devices on the LAN via SSDP multicast.
+pub fn discover_ssdp(timeout_ms: u64 = 2000) -> Vec<SsdpHit>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError }
+{
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0)) catch {
+        e => fail .Network("failed to bind SSDP UDP socket (${e.path})"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => fail .Network("failed to set SSDP UDP socket non-blocking"),
+    }
+
+    let target = std.sys.SocketAddr.parse_ip(SSDP_MULTICAST_IP, SSDP_PORT) catch {
+        _ => fail .InvalidInput("invalid SSDP multicast address"),
+    }
+
+    let mx_secs: u32 = if timeout_ms >= 2000u64 { 2u32 } else { 1u32 }
+    let req_bytes = std.bytes.of_str(build_ssdp_msearch(SSDP_MEDIA_RENDERER_ST, mx_secs))
+
+    let _ = std.sys.Net.send_to(fd, target, req_bytes.view_of()) catch {
+        _ => fail .Network("failed to send SSDP M-SEARCH to $SSDP_MULTICAST_IP:$SSDP_PORT"),
+    }
+
+    let poll = std.sys.Poll.open() catch {
+        _ => fail .Network("failed to open poller for SSDP discovery"),
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) catch {
+        _ => fail .Network("failed to register SSDP socket with poller"),
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1_000_000u64
+    let resend_at_ns = start_ns + SSDP_RESEND_DELAY_NS
+    let resent = false
+
+    let hits: Vec<SsdpHit> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(SSDP_MAX_DATAGRAM)
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        if !resent && now >= resend_at_ns {
+            let _ = std.sys.Net.send_to(fd, target, req_bytes.view_of()) ?? 0u64
+            resent = true
+        }
+        let next_stop = if !resent && resend_at_ns < deadline_ns { resend_at_ns } else { deadline_ns }
+        let wait_ns = if next_stop > now { next_stop - now } else { 0u64 }
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns)) ?? break
+        if ready == 0u64 { continue }
+        loop {
+            if std.sys.Clock.now() >= deadline_ns { break }
+            buf.clear()
+            let info = std.sys.Net.recv_from(fd, mut buf, SSDP_MAX_DATAGRAM) ?? break
+            let src_ip = info.addr.ip().text()
+            let raw = std.text.from_utf8_lossy(buf.view_of())
+            if parse_ssdp_response(raw, src_ip) is .Some(hit) {
+                if !ssdp_has_hit(hits, hit) {
+                    hits.push(move hit)
+                }
+            }
+        }
+    }
+    hits
+}

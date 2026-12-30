@@ -1,0 +1,6 @@
+/target
+/.blood
+*.o
+*.a
+build/
+build-dev/

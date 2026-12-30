@@ -1,0 +1,747 @@
+/// Offline unit tests for `bs_search` using `http.Client.Stub`.
+namespace bs_search
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+    }
+}
+
+test "search_titles queries Cinemeta movie and series catalogs, deduplicates by TitleId, and respects limit" {
+    let movie_json = """
+    {
+      "metas": [
+        {
+          "id": "tt0903747",
+          "type": "series",
+          "name": "Breaking Bad",
+          "releaseInfo": "2008-2013",
+          "poster": "https://img.example/bb.jpg"
+        },
+        {
+          "id": "tt9243946",
+          "type": "movie",
+          "name": "El Camino: A Breaking Bad Movie",
+          "year": 2019,
+          "poster": "https://img.example/elcamino.jpg"
+        }
+      ]
+    }
+    """
+    let series_json = """
+    {
+      "metas": [
+        {
+          "id": "tt0903747",
+          "type": "series",
+          "name": "Breaking Bad",
+          "releaseInfo": "2008-2013",
+          "poster": "https://img.example/bb-dup.jpg"
+        },
+        {
+          "id": "tt3032476",
+          "type": "series",
+          "name": "Better Call Saul &amp; Friends",
+          "releaseInfo": "2015-2022"
+        },
+        {
+          "id": "invalid_id",
+          "type": "series",
+          "name": "Ignored"
+        }
+      ]
+    }
+    """
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://v3-cinemeta.strem.io/catalog/movie/top/search=Breaking%20Bad.json" },
+            200u16,
+            movie_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://v3-cinemeta.strem.io/catalog/series/top/search=Breaking%20Bad.json" },
+            200u16,
+            series_json,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let cards = search_titles("Breaking Bad", 10)?
+        assert cards.len() == 3
+        assert cards[0].id.id == "tt0903747"
+        assert cards[0].year == .Some(2008u16)
+        assert cards[0].poster == .Some("https://img.example/bb.jpg")
+        assert cards[1].id.id == "tt9243946"
+        assert cards[1].kind == .Film
+        assert cards[1].year == .Some(2019u16)
+        assert cards[2].id.id == "tt3032476"
+        assert cards[2].name == "Better Call Saul & Friends"
+        assert cards[2].year == .Some(2015u16)
+
+        let capped = search_titles("Breaking Bad", 2)?
+        assert capped.len() == 2
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "search_titles tolerates failure of one Cinemeta catalog when the other succeeds" {
+    let series_json = """
+        {"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","year":"2008"}]}
+        """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/catalog/movie/top/search=Breaking%20Bad.json" },
+            503u16,
+            "unavailable",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/catalog/series/top/search=Breaking%20Bad.json" },
+            200u16,
+            series_json,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let cards = search_titles("Breaking Bad", 5)?
+        assert cards.len() == 1
+        assert cards[0].id.id == "tt0903747"
+    }
+}
+
+test "title_details parses Cinemeta meta and orders episodes for absolute_episode" {
+    let meta_json = """
+    {
+      "meta": {
+        "id": "tt2560140",
+        "type": "series",
+        "name": "Attack on Titan",
+        "releaseInfo": "2013-2023",
+        "poster": "https://img.example/aot.jpg",
+        "aliases": ["Shingeki no Kyojin"],
+        "videos": [
+          {"season": 2, "episode": 2, "name": "I&apos;m Home", "released": "2017-04-08"},
+          {"season": 0, "episode": 1, "title": "Ilse's Notebook"},
+          {"season": 1, "number": 2, "title": "That Day", "firstAired": "2013-04-14"},
+          {"season": 1, "episode": 1, "name": "To You, in 2000 Years"},
+          {"season": 1, "episode": 1, "name": "Duplicate S1E1"},
+          {"season": 2, "episode": 1, "name": "Beast Titan"},
+          {"season": 1, "episode": 3, "name": "A Dim Light"}
+        ]
+      }
+    }
+    """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://v3-cinemeta.strem.io/meta/series/tt2560140.json" },
+            200u16,
+            meta_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://v3-cinemeta.strem.io/meta/movie/tt9999999.json" },
+            200u16,
+            "{}",
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let id = bs_core.TitleId { id: "tt2560140" }
+        let details = title_details(id, .Series)?
+        assert details.card.name == "Attack on Titan"
+        assert details.card.year == .Some(2013u16)
+        assert details.aliases == ["Shingeki no Kyojin"]
+        assert details.episodes.len() == 6
+        assert details.episodes[0].episode == bs_core.Episode { season: 1, episode: 1 }
+        assert details.episodes[1].episode == bs_core.Episode { season: 1, episode: 2 }
+        assert details.episodes[1].released == .Some("2013-04-14")
+        assert details.episodes[2].episode == bs_core.Episode { season: 1, episode: 3 }
+        assert details.episodes[3].episode == bs_core.Episode { season: 2, episode: 1 }
+        assert details.episodes[4].episode == bs_core.Episode { season: 2, episode: 2 }
+        assert details.episodes[4].name == "I'm Home"
+        // Specials (season 0) are placed last.
+        assert details.episodes[5].episode == bs_core.Episode { season: 0, episode: 1 }
+        // Absolute episode numbering across seasons works cleanly for anime packs.
+        assert details.absolute_episode(bs_core.Episode { season: 2, episode: 2 }) == .Some(5u32)
+
+        let missing = try { title_details(bs_core.TitleId { id: "tt9999999" }, .Film)? }
+        assert missing is .Err(.NotFound(_))
+    }
+}
+
+test "search_apibay parses releases and filters empty sentinel" {
+    let ok_json = """
+    [
+      {
+        "id": "12345",
+        "name": "The.Matrix.1999.2160p.UHD.BluRay.x265.HDR-GROUP",
+        "info_hash": "AABBCCDDEEFF00112233445566778899AABBCCDD",
+        "seeders": "142",
+        "leechers": "19",
+        "size": "18500000000"
+      }
+    ]
+    """
+    let empty_json = """
+    [
+      {
+        "id": "0",
+        "name": "No results returned",
+        "info_hash": "0000000000000000000000000000000000000000",
+        "seeders": "0",
+        "leechers": "0",
+        "size": "0"
+      }
+    ]
+    """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=The%20Matrix%201999" },
+            200u16,
+            ok_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=nothing%20here" },
+            200u16,
+            empty_json,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let rels = search_apibay("The Matrix 1999")?
+        assert rels.len() == 1
+        assert rels[0].info_hash == "aabbccddeeff00112233445566778899aabbccdd"
+        assert rels[0].magnet.starts_with("magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd")
+        assert rels[0].seeders == 142u32
+        assert rels[0].leechers == 19u32
+        assert rels[0].size_bytes == 18_500_000_000u64
+        assert rels[0].source == "apibay"
+        assert rels[0].quality.resolution == .Some(.P2160)
+        assert rels[0].quality.codec == .Some(.Hevc)
+        assert rels[0].quality.hdr
+
+        let none = search_apibay("nothing here")?
+        assert none.is_empty()
+    }
+}
+
+test "search_knaben posts JSON to v1 and prefers liveSeeders" {
+    let resp_json = """
+    {
+      "hits": [
+        {
+          "title": "Dune.2021.1080p.BluRay.x264-GRP",
+          "hash": "1111111111111111111111111111111111111111",
+          "bytes": 12000000000,
+          "seeders": 10,
+          "peers": 2,
+          "liveSeeders": 88,
+          "livePeers": 14,
+          "link": "https://cdn.example/dune.torrent"
+        },
+        {
+          "title": "Dune.2021.720p.WEB-DL.x264-ALT",
+          "magnetUrl": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=Dune",
+          "bytes": 3200000000,
+          "seeders": 25,
+          "peers": 4
+        }
+      ]
+    }
+    """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Url { url: "https://api.knaben.org/v1" },
+            200u16,
+            resp_json,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let rels = search_knaben("Dune 2021")?
+        assert rels.len() == 2
+        assert rels[0].info_hash == "1111111111111111111111111111111111111111"
+        assert rels[0].seeders == 88u32
+        assert rels[0].leechers == 14u32
+        assert rels[0].torrent_url == .Some("https://cdn.example/dune.torrent")
+        assert rels[0].source == "knaben"
+        assert rels[1].info_hash == "2222222222222222222222222222222222222222"
+        assert rels[1].seeders == 25u32
+        assert rels[1].magnet.starts_with("magnet:?xt=urn:btih:2222222222222222222222222222222222222222")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == .Post
+        let body = request_body_text(reqs[0])
+        assert body.contains("\"query\":\"Dune 2021\"")
+    }
+}
+
+test "search_nyaa parses RSS XML with nyaa namespace via pkg/xml" {
+    let nyaa_xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0">
+      <channel>
+        <title>Nyaa - RSS</title>
+        <item>
+          <title><![CDATA[[SubsPlease] Attack on Titan - 29 (1080p) [ABCDEF01].mkv]]></title>
+          <link>https://nyaa.si/download/123456.torrent</link>
+          <nyaa:seeders>310</nyaa:seeders>
+          <nyaa:leechers>12</nyaa:leechers>
+          <nyaa:infoHash>abcdef0123456789abcdef0123456789abcdef01</nyaa:infoHash>
+          <nyaa:size>1.5 GiB</nyaa:size>
+        </item>
+      </channel>
+    </rss>
+    """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://nyaa.si/?page=rss&q=Attack%20on%20Titan&c=1_2&f=0" },
+            200u16,
+            nyaa_xml,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Url { url: "https://nyaa.si/?page=rss&q=empty&c=1_2&f=0" },
+            200u16,
+            "   \n  ",
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let rels = search_nyaa("Attack on Titan")?
+        assert rels.len() == 1
+        assert rels[0].name == "[SubsPlease] Attack on Titan - 29 (1080p) [ABCDEF01].mkv"
+        assert rels[0].info_hash == "abcdef0123456789abcdef0123456789abcdef01"
+        assert rels[0].seeders == 310u32
+        assert rels[0].leechers == 12u32
+        assert rels[0].size_bytes == 1_610_612_736u64
+        assert rels[0].torrent_url == .Some("https://nyaa.si/download/123456.torrent")
+        assert rels[0].source == "nyaa"
+        assert rels[0].quality.resolution == .Some(.P1080)
+
+        let empty_res = try { search_nyaa("empty")? }
+        assert empty_res is .Err(.Protocol(_))
+    }
+}
+
+test "search_archive_org parses string and array fields from advancedsearch JSON" {
+    let arch_json = """
+    {
+      "response": {
+        "docs": [
+          {
+            "identifier": "night_of_the_living_dead_1968",
+            "title": ["Night of the Living Dead (1968)"],
+            "btih": ["3333333333333333333333333333333333333333"],
+            "item_size": 1900000000,
+            "mediatype": "movies"
+          },
+          {
+            "identifier": "bad/id",
+            "title": "Should Skip",
+            "btih": "4444444444444444444444444444444444444444"
+          }
+        ]
+      }
+    }
+    """
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/advancedsearch.php" },
+            200u16,
+            arch_json,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let rels = search_archive_org("Night of the Living Dead")?
+        assert rels.len() == 1
+        assert rels[0].name == "Night of the Living Dead (1968)"
+        assert rels[0].info_hash == "3333333333333333333333333333333333333333"
+        assert rels[0].size_bytes == 1_900_000_000u64
+        assert rels[0].torrent_url == .Some("https://archive.org/download/night_of_the_living_dead_1968/night_of_the_living_dead_1968_archive.torrent")
+        assert rels[0].source == "archive.org"
+    }
+}
+
+test "search_torznab parses torznab:attr fields, computes leechers from peers, and handles auth error XML" {
+    let torz_xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>Breaking.Bad.S05E03.1080p.BluRay.x265-GRP</title>
+          <enclosure url="https://prowlarr.local/dl/1.torrent" length="2400000000" type="application/x-bittorrent"/>
+          <torznab:attr name="infohash" value="5555555555555555555555555555555555555555"/>
+          <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:5555555555555555555555555555555555555555&amp;dn=Breaking.Bad.S05E03"/>
+          <torznab:attr name="seeders" value="90"/>
+          <torznab:attr name="peers" value="105"/>
+          <torznab:attr name="size" value="2400000000"/>
+        </item>
+      </channel>
+    </rss>
+    """
+    let err_xml = """
+        <?xml version="1.0" encoding="UTF-8"?><error code="100" description="Invalid API Key"/>
+        """
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/1/api" },
+            200u16,
+            torz_xml,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/bad/api" },
+            200u16,
+            err_xml,
+        ))
+
+    provide { http.Client.Stub(move cfg) } {
+        let idx = TorznabIndexer {
+            name: "prowlarr",
+            base_url: "http://prowlarr.local:9696/1/api",
+            api_key: "secretkey",
+        }
+        let rels = search_torznab(
+            idx,
+            "Breaking Bad",
+            .Some(bs_core.TitleId { id: "tt0903747" }),
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+        )?
+
+        assert rels.len() == 1
+        assert rels[0].info_hash == "5555555555555555555555555555555555555555"
+        assert rels[0].seeders == 90u32
+        assert rels[0].leechers == 15u32
+        assert rels[0].size_bytes == 2_400_000_000u64
+        assert rels[0].torrent_url == .Some("https://prowlarr.local/dl/1.torrent")
+        assert rels[0].source == "prowlarr"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url.contains("t=tvsearch")
+        assert reqs[0].url.contains("imdbid=tt0903747")
+        assert reqs[0].url.contains("season=5")
+        assert reqs[0].url.contains("ep=3")
+        assert reqs[0].url.contains("apikey=secretkey")
+
+        let bad_idx = TorznabIndexer {
+            name: "bad",
+            base_url: "http://prowlarr.local:9696/bad/api",
+            api_key: "wrong",
+        }
+        let bad_res = try { search_torznab(bad_idx, "Breaking Bad", .None, .None)? }
+        assert bad_res is .Err(.Auth(_))
+    }
+}
+
+test "search_releases tolerates failing indexers and deduplicates across sources" {
+    let knaben_json = """
+    {
+      "hits": [
+        {
+          "title": "The.Matrix.1999.1080p.BluRay.x264-GRP",
+          "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bytes": 8000000000,
+          "liveSeeders": 120,
+          "livePeers": 10
+        }
+      ]
+    }
+    """
+    let arch_json = """
+    {
+      "response": {
+        "docs": [
+          {
+            "identifier": "matrix_dup",
+            "title": "The.Matrix.1999.1080p.BluRay.x264-GRP",
+            "btih": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "item_size": 8000000000
+          },
+          {
+            "identifier": "matrix_alt",
+            "title": "The.Matrix.1999.720p.WEB-DL",
+            "btih": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "item_size": 2500000000
+          }
+        ]
+      }
+    }
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/q.php" }, 503u16, "down"))
+        .with_route(http.StubRoute.err(.Get, .Exact { path: "/" }, .Transport { detail: "connection refused" }))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/v1" }, 200u16, knaben_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/advancedsearch.php" }, 200u16, arch_json))
+
+    provide { http.Client.Stub(move stub) } {
+        let rels = search_releases("The Matrix 1999", IndexerConfig {})?
+        assert rels.len() == 2
+        assert rels[0].info_hash == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert rels[0].seeders == 120u32
+        assert rels[1].info_hash == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+}
+
+test "search_for_title runs smart episode and pack queries, filters mismatches, sets span/quality, and ranks" {
+    let ep_json = """
+    [
+      {
+        "id": "1",
+        "name": "Breaking.Bad.S05E03.1080p.BluRay.x264-GRP",
+        "info_hash": "1111111111111111111111111111111111111111",
+        "seeders": "80",
+        "leechers": "5",
+        "size": "2400000000"
+      },
+      {
+        "id": "2",
+        "name": "Breaking.Bad.S05E04.1080p.BluRay.x264-GRP",
+        "info_hash": "2222222222222222222222222222222222222222",
+        "seeders": "999",
+        "leechers": "5",
+        "size": "2400000000"
+      },
+      {
+        "id": "3",
+        "name": "Better.Call.Saul.S05E03.1080p.BluRay.x264-GRP",
+        "info_hash": "3333333333333333333333333333333333333333",
+        "seeders": "500",
+        "leechers": "5",
+        "size": "2400000000"
+      }
+    ]
+    """
+    let season_json = """
+    [
+      {
+        "id": "4",
+        "name": "Breaking.Bad.S05.2160p.UHD.BluRay.x265.HDR-PACK",
+        "info_hash": "4444444444444444444444444444444444444444",
+        "seeders": "65",
+        "leechers": "10",
+        "size": "42000000000"
+      }
+    ]
+    """
+    let complete_json = """
+    [
+      {
+        "id": "5",
+        "name": "Breaking.Bad.Complete.720p.WEB-DL.x264-ALL",
+        "info_hash": "5555555555555555555555555555555555555555",
+        "seeders": "40",
+        "leechers": "3",
+        "size": "65000000000"
+      }
+    ]
+    """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=Breaking%20Bad%20S05E03" },
+            200u16,
+            ep_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=Breaking%20Bad%20S05" },
+            200u16,
+            season_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=Breaking%20Bad%20complete" },
+            200u16,
+            complete_json,
+        ))
+
+    let details = bs_core.TitleDetails {
+        card: bs_core.TitleCard {
+            id: bs_core.TitleId { id: "tt0903747" },
+            kind: .Series,
+            name: "Breaking Bad",
+            year: .Some(2008u16),
+        },
+    }
+    let icfg = IndexerConfig {
+        enable_apibay: true,
+        enable_knaben: false,
+        enable_nyaa: false,
+        enable_archive_org: false,
+    }
+    let want_ep = bs_core.Episode { season: 5, episode: 3 }
+
+    provide { http.Client.Stub(move stub) } {
+        let ranked = search_for_title(details, .Some(want_ep), icfg, bs_core.DeviceProfile.dlna_4k())?
+        // Only the 3 valid Breaking Bad releases remain; S05E04 and Better Call Saul are filtered out.
+        assert ranked.len() == 3
+        assert ranked[0].info_hash == "1111111111111111111111111111111111111111"
+        assert ranked[0].span == .Some(.Episode(want_ep))
+        assert ranked[0].quality.resolution == .Some(.P1080)
+
+        assert ranked[1].info_hash == "4444444444444444444444444444444444444444"
+        assert ranked[1].span == .Some(.Season(5u32))
+        assert ranked[1].quality.resolution == .Some(.P2160)
+        assert ranked[1].quality.hdr
+
+        assert ranked[2].info_hash == "5555555555555555555555555555555555555555"
+        assert ranked[2].span == .Some(.Complete)
+
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+test "search_for_title handles film year queries and filters wrong year or title" {
+    let film_json = """
+    [
+      {
+        "id": "10",
+        "name": "The.Matrix.1999.2160p.UHD.BluRay.x265.HDR-GRP",
+        "info_hash": "6666666666666666666666666666666666666666",
+        "seeders": "150",
+        "leechers": "12",
+        "size": "22000000000"
+      },
+      {
+        "id": "11",
+        "name": "The.Matrix.2021.1080p.WEB-DL.x264-WRONGYEAR",
+        "info_hash": "7777777777777777777777777777777777777777",
+        "seeders": "900",
+        "leechers": "30",
+        "size": "4000000000"
+      },
+      {
+        "id": "12",
+        "name": "The.Matrix.1999.HDCAM.x264-BAD",
+        "info_hash": "8888888888888888888888888888888888888888",
+        "seeders": "400",
+        "leechers": "50",
+        "size": "1200000000"
+      }
+    ]
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=The%20Matrix%201999" },
+            200u16,
+            film_json,
+        ))
+
+    let details = bs_core.TitleDetails {
+        card: bs_core.TitleCard {
+            id: bs_core.TitleId { id: "tt0133093" },
+            kind: .Film,
+            name: "The Matrix",
+            year: .Some(1999u16),
+        },
+    }
+    let icfg = IndexerConfig {
+        enable_apibay: true,
+        enable_knaben: false,
+        enable_nyaa: false,
+        enable_archive_org: false,
+    }
+
+    provide { http.Client.Stub(move stub) } {
+        let ranked = search_for_title(details, .None, icfg, bs_core.DeviceProfile.dlna_4k())?
+        assert ranked.len() == 2
+        // 2021 remake filtered out; 2160p HDR beats HDCAM despite lower seeders.
+        assert ranked[0].info_hash == "6666666666666666666666666666666666666666"
+        assert ranked[0].span == .Some(.Film)
+        assert ranked[1].info_hash == "8888888888888888888888888888888888888888"
+        assert ranked[1].quality.cam
+    }
+}
+
+test "search_for_title matches anime releases by absolute episode number" {
+    let nyaa_xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0">
+      <channel>
+        <item>
+          <title>[SubsPlease] Attack on Titan - 04 (1080p).mkv</title>
+          <link>https://nyaa.si/download/4.torrent</link>
+          <nyaa:seeders>200</nyaa:seeders>
+          <nyaa:leechers>5</nyaa:leechers>
+          <nyaa:infoHash>9999999999999999999999999999999999999999</nyaa:infoHash>
+          <nyaa:size>1.4 GiB</nyaa:size>
+        </item>
+      </channel>
+    </rss>
+    """
+    let empty_xml = """
+        <?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>
+        """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/?page=rss&q=Attack%20on%20Titan%20S02E01&c=1_2&f=0" },
+            200u16,
+            nyaa_xml,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/" },
+            200u16,
+            empty_xml,
+        ))
+
+    let details = bs_core.TitleDetails {
+        card: bs_core.TitleCard {
+            id: bs_core.TitleId { id: "tt2560140" },
+            kind: .Series,
+            name: "Attack on Titan",
+            year: .Some(2013u16),
+        },
+        episodes: [
+            bs_core.EpisodeInfo { episode: bs_core.Episode { season: 1, episode: 1 }, name: "E1" },
+            bs_core.EpisodeInfo { episode: bs_core.Episode { season: 1, episode: 2 }, name: "E2" },
+            bs_core.EpisodeInfo { episode: bs_core.Episode { season: 1, episode: 3 }, name: "E3" },
+            bs_core.EpisodeInfo { episode: bs_core.Episode { season: 2, episode: 1 }, name: "S2E1" },
+        ],
+    }
+    let icfg = IndexerConfig {
+        enable_apibay: false,
+        enable_knaben: false,
+        enable_nyaa: true,
+        enable_archive_org: false,
+    }
+    let want = bs_core.Episode { season: 2, episode: 1 }
+
+    provide { http.Client.Stub(move stub) } {
+        let ranked = search_for_title(details, .Some(want), icfg, bs_core.DeviceProfile.dlna_4k())?
+        assert ranked.len() == 1
+        assert ranked[0].info_hash == "9999999999999999999999999999999999999999"
+        assert ranked[0].span == .Some(.Episode(want))
+    }
+}
+test "search_imdb_titles parses IMDb suggestion response" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/suggestion/b/" },
+            200u16,
+            r#"{"d":[{"id":"tt0903747","l":"Breaking Bad","qid":"tvSeries","y":2008},{"id":"nm0186505","l":"Bryan Cranston"},{"id":"tt9243946","l":"El Camino","qid":"movie","y":2019}]}"#,
+        )
+        let cards = search_imdb_titles("Breaking Bad", 5)?
+        assert cards.len() == 2
+        assert cards[0].id.id == "tt0903747"
+        assert cards[0].kind == .Series
+        assert cards[0].year == .Some(2008u16)
+        assert cards[1].id.id == "tt9243946"
+        assert cards[1].kind == .Film
+    }
+}

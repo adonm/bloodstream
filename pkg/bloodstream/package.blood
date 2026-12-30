@@ -1,0 +1,19 @@
+/// `bloodstream`: unified pure-Blood facade combining torrent search, Premiumize
+/// cached resolution, LAN discovery, DLNA, Google Cast, AirPlay, and LAN proxy.
+Package {
+    name: "bloodstream"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "bs_search", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_premiumize", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_discovery", caps: [.Clock, .Net] }
+        Dep { name: "bs_dlna", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_cast", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bs_airplay", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bs_proxy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

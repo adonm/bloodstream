@@ -1,0 +1,896 @@
+/// `bs_cli`: standalone pure-Blood CLI for discovering TVs (DLNA, Google Cast, AirPlay),
+/// searching titles and torrent releases, resolving cached Premiumize streams,
+/// pairing AirPlay receivers, and casting/controlling media playback.
+namespace bs_cli
+
+/// Playback transport control sub-action.
+@derive(Copy, Eq, Show)
+pub enum ControlAction {
+    Status,
+    Pause,
+    Resume,
+    Stop,
+    Seek { secs: f64 },
+    Volume { level: u32 },
+    Mute { muted: bool },
+}
+
+/// Parsed CLI command.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help,
+    Discover {
+        timeout_ms: u64 = 2000,
+        json: bool = false,
+    },
+    Info {
+        host: str,
+        port: u16 = 0,
+        protocol: bs_core.CastProtocol = .AirPlay,
+        location_url: str = "",
+        timeout_ms: u64 = 5000,
+        handshake: bool = false,
+    },
+    Account {
+        api_key: str = "",
+    },
+    Search {
+        query: str,
+        limit: u64 = 10,
+        api_key: str = "",
+    },
+    Resolve {
+        query: str,
+        protocol: bs_core.CastProtocol = .Dlna,
+        queue_if_uncached: bool = false,
+        api_key: str = "",
+        json: bool = false,
+    },
+    Cast {
+        target: str,
+        device_query: str = "",
+        title: str = "",
+        subtitle_url: str = "",
+        protocol: Option<bs_core.CastProtocol> = .None,
+        creds_path: str = "",
+        api_key: str = "",
+        queue_if_uncached: bool = false,
+        timeout_ms: u64 = 10_000,
+    },
+    PairAirPlay {
+        host: str,
+        port: u16 = 7000,
+        out_path: str = "",
+        timeout_ms: u64 = 10_000,
+    },
+    Control {
+        device_query: str,
+        action: ControlAction,
+        protocol: Option<bs_core.CastProtocol> = .None,
+        creds_path: str = "",
+        timeout_ms: u64 = 10_000,
+    },
+}
+
+/// CLI usage text.
+pub fn help_text() -> str {
+    std.text.join([
+        "bloodstream - pure-Blood streaming & TV casting CLI",
+        "",
+        "USAGE:",
+        "  bs_cli discover [--timeout <ms>] [--json]",
+        "  bs_cli info <host> [--protocol airplay|dlna|cast] [--port <p>] [--location <url>] [--handshake] [--timeout <ms>]",
+        "  bs_cli account [--api-key <key>]",
+        "  bs_cli search <query...> [--limit <n>] [--api-key <key>]",
+        "  bs_cli resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--api-key <key>] [--json]",
+        "  bs_cli cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--api-key <key>]",
+        "  bs_cli pair-airplay <host> [--port <p>] [--out <file>] [--timeout <ms>]",
+        "  bs_cli control <device> <status|pause|resume|stop|seek <secs>|volume <0-100>|mute|unmute> [--protocol dlna|cast|airplay] [--creds <file>]",
+        "",
+        "ENVIRONMENT:",
+        "  PREMIUMIZE_API_KEY   Default Premiumize API key when --api-key is omitted",
+        "",
+    ], "\n")
+}
+
+/// Parses command-line arguments (excluding `argv[0]`).
+pub fn parse_args(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    if args.is_empty() {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return .Help
+    }
+    if cmd == "discover" {
+        return parse_discover(args)?
+    }
+    if cmd == "info" {
+        return parse_info(args)?
+    }
+    if cmd == "account" {
+        return parse_account(args)?
+    }
+    if cmd == "search" {
+        return parse_search(args)?
+    }
+    if cmd == "resolve" {
+        return parse_resolve(args)?
+    }
+    if cmd == "cast" {
+        return parse_cast(args)?
+    }
+    if cmd == "pair-airplay" {
+        return parse_pair_airplay(args)?
+    }
+    if cmd == "control" {
+        return parse_control(args)?
+    }
+    fail .InvalidInput("unknown command '$cmd' (run `bs_cli help` for usage)")
+}
+
+priv fn need_arg(args: [str], i: u64, flag: str) -> str fails { bs_core.StreamError } {
+    if i + 1 >= args.len() {
+        fail .InvalidInput("missing value after $flag")
+    }
+    args[i + 1].clone()
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { bs_core.StreamError } {
+    match bs_core.parse_u64(val) {
+        .Some(n) => n,
+        .None => fail .InvalidInput("invalid integer '$val' for $flag"),
+    }
+}
+
+priv fn parse_u16_flag(val: str, flag: str) -> u16 fails { bs_core.StreamError } {
+    match bs_core.parse_u32(val) {
+        .Some(n) if n <= 65535 => n.to_u16(),
+        _ => fail .InvalidInput("invalid port '$val' for $flag"),
+    }
+}
+
+priv fn parse_proto_flag(val: str, flag: str) -> bs_core.CastProtocol fails { bs_core.StreamError } {
+    match bloodstream.parse_protocol(val) {
+        .Some(p) => p,
+        .None => fail .InvalidInput("unknown protocol '$val' for $flag (use dlna, cast, or airplay)"),
+    }
+}
+
+priv fn parse_f64_arg(val: str, label: str) -> f64 fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(val)
+    if trimmed.is_empty() {
+        fail .InvalidInput("empty $label")
+    }
+    match bs_core.split_byte(trimmed, '.') {
+        .Some(pair) => {
+            let whole = match bs_core.parse_u64(pair.0) {
+                .Some(w) => w,
+                .None => fail .InvalidInput("invalid number '$val' for $label"),
+            }
+            if pair.1.is_empty() {
+                return whole.to_f64()
+            }
+            let frac = match bs_core.parse_u64(pair.1) {
+                .Some(f) => f,
+                .None => fail .InvalidInput("invalid number '$val' for $label"),
+            }
+            let scale: f64 = 1.0
+            for _ in 0..pair.1.len() {
+                scale *= 10.0
+            }
+            whole.to_f64() + frac.to_f64() / scale
+        }
+        .None => match bs_core.parse_u64(trimmed) {
+            .Some(w) => w.to_f64(),
+            .None => fail .InvalidInput("invalid number '$val' for $label"),
+        },
+    }
+}
+
+priv fn parse_discover(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let timeout_ms: u64 = 2000
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--timeout" {
+            timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--json" {
+            json = true
+            i += 1
+        } else {
+            fail .InvalidInput("unexpected argument '$a' for discover")
+        }
+    }
+    .Discover { timeout_ms, json }
+}
+
+priv fn parse_info(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let host = ""
+    let port: u16 = 0
+    let protocol: bs_core.CastProtocol = .AirPlay
+    let location_url = ""
+    let timeout_ms: u64 = 5000
+    let handshake = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--protocol" || a == "-p" {
+            protocol = parse_proto_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--port" {
+            port = parse_u16_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--location" {
+            location_url = need_arg(args, i, a)?
+            protocol = .Dlna
+            i += 2
+        } else if a == "--timeout" {
+            timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--handshake" {
+            handshake = true
+            i += 1
+        } else if !a.starts_with("-") && host.is_empty() {
+            host = a.clone()
+            i += 1
+        } else {
+            fail .InvalidInput("unexpected argument '$a' for info")
+        }
+    }
+    if host.is_empty() && location_url.is_empty() {
+        fail .InvalidInput("info requires <host> or --location <url>")
+    }
+    .Info { host, port, protocol, location_url, timeout_ms, handshake }
+}
+
+priv fn parse_account(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let api_key = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--api-key" {
+            api_key = need_arg(args, i, a)?
+            i += 2
+        } else {
+            fail .InvalidInput("unexpected argument '$a' for account")
+        }
+    }
+    .Account { api_key }
+}
+
+priv fn parse_search(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let parts: Vec<str> = []
+    let limit: u64 = 10
+    let api_key = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" {
+            limit = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--api-key" {
+            api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a.starts_with("--") {
+            fail .InvalidInput("unknown flag '$a' for search")
+        } else {
+            parts.push(a.clone())
+            i += 1
+        }
+    }
+    let query = std.text.join(parts, " ")
+    if query.is_empty() {
+        fail .InvalidInput("search requires a <query>")
+    }
+    .Search { query, limit, api_key }
+}
+
+priv fn parse_resolve(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let parts: Vec<str> = []
+    let protocol: bs_core.CastProtocol = .Dlna
+    let queue_if_uncached = false
+    let api_key = ""
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--protocol" || a == "-p" {
+            protocol = parse_proto_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--queue" {
+            queue_if_uncached = true
+            i += 1
+        } else if a == "--api-key" {
+            api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--json" {
+            json = true
+            i += 1
+        } else if a.starts_with("--") {
+            fail .InvalidInput("unknown flag '$a' for resolve")
+        } else {
+            parts.push(a.clone())
+            i += 1
+        }
+    }
+    let query = std.text.join(parts, " ")
+    if query.is_empty() {
+        fail .InvalidInput("resolve requires a <query>")
+    }
+    .Resolve { query, protocol, queue_if_uncached, api_key, json }
+}
+
+priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let parts: Vec<str> = []
+    let device_query = ""
+    let title = ""
+    let subtitle_url = ""
+    let protocol: Option<bs_core.CastProtocol> = .None
+    let creds_path = ""
+    let api_key = ""
+    let queue_if_uncached = false
+    let timeout_ms: u64 = 10_000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--to" {
+            device_query = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--title" {
+            title = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--sub" {
+            subtitle_url = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--protocol" || a == "-p" {
+            protocol = .Some(parse_proto_flag(need_arg(args, i, a)?, a)?)
+            i += 2
+        } else if a == "--creds" {
+            creds_path = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--api-key" {
+            api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--queue" {
+            queue_if_uncached = true
+            i += 1
+        } else if a == "--timeout" {
+            timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a.starts_with("--") {
+            fail .InvalidInput("unknown flag '$a' for cast")
+        } else {
+            parts.push(a.clone())
+            i += 1
+        }
+    }
+    let target = std.text.join(parts, " ")
+    if target.is_empty() {
+        fail .InvalidInput("cast requires a media URL or watch query")
+    }
+    .Cast { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms }
+}
+
+priv fn parse_pair_airplay(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let host = ""
+    let port: u16 = 7000
+    let out_path = ""
+    let timeout_ms: u64 = 10_000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" {
+            port = parse_u16_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--out" {
+            out_path = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--timeout" {
+            timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if !a.starts_with("-") && host.is_empty() {
+            host = a.clone()
+            i += 1
+        } else {
+            fail .InvalidInput("unexpected argument '$a' for pair-airplay")
+        }
+    }
+    if host.is_empty() {
+        fail .InvalidInput("pair-airplay requires <host>")
+    }
+    .PairAirPlay { host, port, out_path, timeout_ms }
+}
+
+priv fn parse_control(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let positional: Vec<str> = []
+    let protocol: Option<bs_core.CastProtocol> = .None
+    let creds_path = ""
+    let timeout_ms: u64 = 10_000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--protocol" || a == "-p" {
+            protocol = .Some(parse_proto_flag(need_arg(args, i, a)?, a)?)
+            i += 2
+        } else if a == "--creds" {
+            creds_path = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--timeout" {
+            timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
+        } else if a.starts_with("--") {
+            fail .InvalidInput("unknown flag '$a' for control")
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+    if positional.len() < 2 {
+        fail .InvalidInput("control requires <device> <status|pause|resume|stop|seek|volume|mute|unmute>")
+    }
+    let device_query = positional[0].clone()
+    let verb = bs_core.ascii_lower(positional[1])
+    let action: ControlAction = if verb == "status" {
+        .Status
+    } else if verb == "pause" {
+        .Pause
+    } else if verb == "resume" || verb == "play" {
+        .Resume
+    } else if verb == "stop" {
+        .Stop
+    } else if verb == "mute" {
+        .Mute { muted: true }
+    } else if verb == "unmute" {
+        .Mute { muted: false }
+    } else if verb == "seek" {
+        if positional.len() < 3 { fail .InvalidInput("control seek requires <seconds>") }
+        .Seek { secs: parse_f64_arg(positional[2], "seek seconds")? }
+    } else if verb == "volume" {
+        if positional.len() < 3 { fail .InvalidInput("control volume requires <0-100>") }
+        let lvl = parse_u64_flag(positional[2], "volume")?
+        if lvl > 100 { fail .InvalidInput("volume must be between 0 and 100") }
+        .Volume { level: lvl.to_u32() }
+    } else {
+        fail .InvalidInput("unknown control action '$verb'")
+    }
+    .Control { device_query, action, protocol, creds_path, timeout_ms }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { bs_core.StreamError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        err => fail .Protocol("stdout write failed: $err")
+    }
+}
+
+priv fn resolve_api_key(explicit: str) -> str needs { std.sys.Env } fails { bs_core.StreamError } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    match std.sys.Env.var("PREMIUMIZE_API_KEY") {
+        .Some(k) if !bs_core.trim_ascii(k).is_empty() => bs_core.trim_ascii(k),
+        _ => fail .Auth("Premiumize API key required: pass --api-key or set PREMIUMIZE_API_KEY"),
+    }
+}
+
+priv fn load_airplay_creds(path: str) -> Option<bs_airplay.HapCredentials> needs { std.sys.Fs } fails { bs_core.StreamError } {
+    if path.is_empty() {
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+        err => fail .InvalidInput("failed to read AirPlay credentials '$path': $err")
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed => fail .InvalidInput("AirPlay credentials file '$path' is not valid UTF-8")
+    }
+    .Some(bs_airplay.HapCredentials.from_json_str(text)?)
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { bs_core.StreamError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut buf, 256) catch {
+        err => fail .Protocol("failed to read PIN from stdin: $err")
+    }
+    let raw = std.text.from_utf8_slice(buf.view_of()) catch {
+        std.Malformed => fail .InvalidInput("stdin PIN is not valid UTF-8")
+    }
+    bs_core.trim_ascii(raw)
+}
+
+priv fn format_airplay_flags(f: bs_core.AirPlayFeatures) -> str {
+    let parts: Vec<str> = []
+    if f.video_v1 { parts.push("video-v1") }
+    if f.video_v2 { parts.push("video-v2") }
+    if f.hls { parts.push("hls") }
+    if f.unified_media_control { parts.push("playqueue") }
+    if f.transient_pairing { parts.push("transient") }
+    if f.one_time_pairing { parts.push("one-time") }
+    if f.pin_required { parts.push("pin-req") }
+    if f.password_required { parts.push("pw-req") }
+    if parts.is_empty() { "audio-only" } else { std.text.join(parts, ",") }
+}
+
+priv fn run_discover(timeout_ms: u64, json: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let devices = bloodstream.discover_devices(timeout_ms)?
+    if json {
+        write_stdout("${std.json.encode(devices)}\n")?
+        return
+    }
+    if devices.is_empty() {
+        write_stdout("No DLNA, Google Cast, or AirPlay devices discovered.\n")?
+        return
+    }
+    for d in devices {
+        let extra = match d.protocol {
+            .Dlna => if d.location_url.is_empty() { "" } else { "  loc=${d.location_url}" },
+            .GoogleCast => "",
+            .AirPlay => match d.airplay_features {
+                .Some(f) => "  [${format_airplay_flags(f)}]",
+                .None => "",
+            },
+        }
+        let model_part = if d.model.is_empty() { "" } else { " (${d.model})" }
+        write_stdout("[${d.protocol.label()}] ${d.name}$model_part  ${d.host}:${d.port}$extra\n")?
+    }
+}
+
+priv fn run_info(
+    host: str,
+    port: u16,
+    protocol: bs_core.CastProtocol,
+    location_url: str,
+    timeout_ms: u64,
+    handshake: bool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    match protocol {
+        .AirPlay => {
+            let p = if port == 0 { 7000u16 } else { port }
+            let info = bs_airplay.fetch_info(host, p, timeout_ms)?
+            write_stdout("AirPlay ${host}:${p}\n")?
+            write_stdout("  name:         ${info.name}\n")?
+            write_stdout("  model:        ${info.model}\n")?
+            write_stdout("  manufacturer: ${info.manufacturer}\n")?
+            write_stdout("  device_id:    ${info.device_id}\n")?
+            write_stdout("  version:      ${info.source_version}\n")?
+            write_stdout("  features:     ${format_airplay_flags(info.features)}\n")?
+            if handshake {
+                let mode: bs_airplay.AirPlayMode = if info.features.unified_media_control && !info.features.video_v1 {
+                    .PlayQueue
+                } else {
+                    .Auto
+                }
+                let sess = bs_airplay.AirPlaySession.connect_transient(host, p, mode, timeout_ms)?
+                defer sess.close()
+                write_stdout("  hap_transient: ok (SRP-6a 3072-bit + ChaCha20-Poly1305 encrypted)\n")?
+            }
+        }
+        .Dlna => {
+            let loc = if !location_url.is_empty() {
+                location_url.clone()
+            } else {
+                let hits = bs_discovery.discover_ssdp(timeout_ms)?
+                let found: Option<str> = for h in hits {
+                    if h.source_ip == host { break .Some(h.location.clone()) }
+                } else {
+                    .None
+                }
+                match found {
+                    .Some(u) => u,
+                    .None => fail .NotFound("no SSDP MediaRenderer found at $host (or pass --location <url>)"),
+                }
+            }
+            let r = bs_dlna.describe_renderer(loc)?
+            let st = bs_dlna.status(r)?
+            write_stdout("DLNA ${r.device.name} (${r.device.host}:${r.device.port})\n")?
+            write_stdout("  manufacturer: ${r.device.manufacturer}\n")?
+            write_stdout("  model:        ${r.device.model}\n")?
+            write_stdout("  udn:          ${r.udn}\n")?
+            write_stdout("  location:     $loc\n")?
+            write_stdout("  sink_mimes:   ${r.sink_mimes.len()}\n")?
+            write_stdout("  state:        ${st.state}  pos=${st.position_secs}s\n")?
+        }
+        .GoogleCast => {
+            let p = if port == 0 { 8009u16 } else { port }
+            let sess = bs_cast.connect(host, p, timeout_ms)?
+            defer bs_cast.close(move sess)
+            let rs = bs_cast.receiver_status(mut sess)?
+            write_stdout("Google Cast ${host}:${p}\n")?
+            match rs.app {
+                .Some(app) => write_stdout("  active_app:   ${app.display_name} (${app.app_id})\n")?,
+                .None => write_stdout("  active_app:   none\n")?,
+            }
+            if rs.volume_level is .Some(v) {
+                write_stdout("  volume:       $v\n")?
+            }
+            if rs.muted is .Some(m) {
+                write_stdout("  muted:        $m\n")?
+            }
+        }
+    }
+}
+
+priv fn run_account(api_key: str) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let key = resolve_api_key(api_key)?
+    let info = bs_premiumize.account_info(bs_premiumize.Config { api_key: key })?
+    write_stdout("Premiumize Account\n")?
+    write_stdout("  customer_id:   ${info.customer_id}\n")?
+    write_stdout("  premium_until: ${info.premium_until}\n")?
+    write_stdout("  limit_used:    ${info.limit_used}\n")?
+    write_stdout("  space_used:    ${info.space_used}\n")?
+}
+
+priv fn run_search(query: str, limit: u64, api_key: str) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let parsed = bloodstream.parse_watch_query(query)
+    let cards = bs_search.search_titles(parsed.title, limit)?
+    write_stdout("Catalog matches for '${parsed.title}':\n")?
+    for c in cards {
+        let yr = match c.year { .Some(y) => " ($y)", .None => "" }
+        write_stdout("  [${c.id.id}] ${c.name}$yr\n")?
+    }
+    if cards.is_empty() {
+        return
+    }
+    let .Some(chosen) = bloodstream.select_best_card(cards, parsed.title, parsed.episode) else {
+        return
+    }
+    let details = bs_search.title_details(chosen.id, chosen.kind)?
+    write_stdout("\nSelected: [${chosen.id.id}] ${chosen.name}\n")?
+    let releases = bs_search.search_for_title(
+        details,
+        parsed.episode,
+        bs_search.IndexerConfig {},
+        bs_core.DeviceProfile.dlna_4k(),
+    )?
+    let key_opt: Option<str> = if !api_key.is_empty() {
+        .Some(api_key.clone())
+    } else {
+        std.sys.Env.var("PREMIUMIZE_API_KEY")
+    }
+    let checked_releases = if key_opt is .Some(k) && !bs_core.trim_ascii(k).is_empty() && !releases.is_empty() {
+        let hashes: Vec<str> = []
+        for r in releases {
+            if !r.info_hash.is_empty() { hashes.push(r.info_hash.clone()) }
+        }
+        let entries = bs_premiumize.check_cache(bs_premiumize.Config { api_key: bs_core.trim_ascii(k) }, hashes)?
+        let out: Vec<bs_core.Release> = []
+        let ei: u64 = 0
+        for r in releases {
+            let nr = r.clone()
+            if !nr.info_hash.is_empty() && ei < entries.len() {
+                nr.cached = .Some(entries[ei].cached)
+                ei += 1
+            }
+            out.push(nr)
+        }
+        bs_core.rank_releases(out, parsed.episode, bs_core.DeviceProfile.dlna_4k())
+    } else {
+        releases
+    }
+    let show_count = if checked_releases.len() < limit { checked_releases.len() } else { limit }
+    write_stdout("\nTop $show_count releases (${checked_releases.len()} total):\n")?
+    for i in 0..show_count {
+        let r = checked_releases[i]
+        let tag = match r.cached {
+            .Some(true) => "[CACHED] ",
+            .Some(false) => "[uncached] ",
+            .None => "",
+        }
+        let q = bs_core.format_quality(r.quality)
+        write_stdout("  ${i + 1}. $tag${r.name} ($q, seeds=${r.seeders}, ${r.source})\n")?
+    }
+}
+
+priv fn run_resolve(
+    query: str,
+    protocol: bs_core.CastProtocol,
+    queue_if_uncached: bool,
+    api_key: str,
+    json: bool,
+) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let key = resolve_api_key(api_key)?
+    let profile = match protocol {
+        .Dlna => bs_core.DeviceProfile.dlna_4k(),
+        .GoogleCast => bs_core.DeviceProfile.chromecast(),
+        .AirPlay => bs_core.DeviceProfile.airplay(),
+    }
+    let pb = bloodstream.search_and_resolve(
+        query,
+        bs_premiumize.Config { api_key: key },
+        bs_search.IndexerConfig {},
+        profile,
+        queue_if_uncached,
+    )?
+    if json {
+        write_stdout("${std.json.encode(pb.item)}\n")?
+        return
+    }
+    write_stdout("Title:   ${pb.item.title}\n")?
+    write_stdout("Release: ${pb.stream.release.name}\n")?
+    write_stdout("File:    ${pb.stream.video_file.path}\n")?
+    write_stdout("MIME:    ${pb.item.content_type}\n")?
+    write_stdout("URL:     ${pb.item.url}\n")?
+    if pb.item.fallback_url is .Some(fb) {
+        write_stdout("Stream:  $fb\n")?
+    }
+    for sub in pb.item.subtitles {
+        write_stdout("Sub:     [${sub.language}] ${sub.url}\n")?
+    }
+}
+
+priv fn pick_device_live(
+    device_query: str,
+    protocol: Option<bs_core.CastProtocol>,
+    timeout_ms: u64,
+) -> bs_core.CastDevice needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let disc_ms = if timeout_ms < 2500 { timeout_ms } else { 2500 }
+    let devices = bloodstream.discover_devices(disc_ms)?
+    match bloodstream.find_device(devices, device_query, protocol) {
+        .Some(d) => d,
+        .None => fail .NotFound("no matching cast device found for '$device_query'"),
+    }
+}
+
+priv struct CastArgs {
+    target: str
+    device_query: str
+    title: str
+    subtitle_url: str
+    protocol: Option<bs_core.CastProtocol>
+    creds_path: str
+    api_key: str
+    queue_if_uncached: bool
+    timeout_ms: u64
+}
+
+priv fn run_cast(
+    ca: CastArgs,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let device = pick_device_live(ca.device_query, ca.protocol, ca.timeout_ms)?
+    let creds = load_airplay_creds(ca.creds_path)?
+    let item = if ca.target.starts_with("http://") || ca.target.starts_with("https://") {
+        let subs: Vec<bs_core.SubtitleTrack> = if ca.subtitle_url.is_empty() {
+            []
+        } else {
+            let ext = bs_core.extension(ca.subtitle_url)
+            [bs_core.SubtitleTrack { url: ca.subtitle_url.clone(), format: if ext.is_empty() { "srt" } else { ext } }]
+        }
+        bs_core.MediaItem {
+            url: ca.target.clone(),
+            title: if ca.title.is_empty() { bs_core.basename(ca.target) } else { ca.title.clone() },
+            content_type: bs_core.mime_of_path(ca.target),
+            subtitles: subs,
+        }
+    } else {
+        let key = resolve_api_key(ca.api_key)?
+        let profile = bloodstream.profile_for_device(device)
+        let pb = bloodstream.search_and_resolve(
+            ca.target,
+            bs_premiumize.Config { api_key: key },
+            bs_search.IndexerConfig {},
+            profile,
+            ca.queue_if_uncached,
+        )?
+        pb.item
+    }
+    let handle = bloodstream.CastHandle.connect(device, creds, ca.timeout_ms)?
+    defer handle.close()
+    handle.play(item)?
+    write_stdout("Casting '${item.title}' -> ${device.name} [${device.protocol.label()} ${device.host}:${device.port}]\n")?
+}
+
+priv fn run_pair_airplay(
+    host: str,
+    port: u16,
+    out_path: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { bs_core.StreamError } {
+    write_stdout("Starting AirPlay PIN pairing with ${host}:${port}...\n")?
+    let pairing = bs_airplay.pair_pin_start(host, port, timeout_ms)?
+    let pin = try {
+        write_stdout("Enter the 4-digit PIN displayed on the TV: ")?
+        read_stdin_line()?
+    } catch {
+        err => {
+            pairing.cancel()
+            fail err
+        }
+    }
+    let creds = bs_airplay.pair_pin_finish(move pairing, pin)?
+    let json = creds.to_json_str()
+    if !out_path.is_empty() {
+        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(json).view_of()) catch {
+            err => fail .Protocol("failed to write credentials to '$out_path': $err")
+        }
+        write_stdout("Paired successfully! Saved AirPlay credentials to $out_path\n")?
+    } else {
+        write_stdout("$json\n")?
+    }
+}
+
+priv fn run_control(
+    device_query: str,
+    action: ControlAction,
+    protocol: Option<bs_core.CastProtocol>,
+    creds_path: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let device = pick_device_live(device_query, protocol, timeout_ms)?
+    let creds = load_airplay_creds(creds_path)?
+    let handle = bloodstream.CastHandle.connect(device, creds, timeout_ms)?
+    defer handle.close()
+    match action {
+        .Status => {
+            let st = handle.status()?
+            write_stdout("${device.name} [${device.protocol.label()}]: state=${st.state} pos=${st.position_secs}s")?
+            if st.duration_secs is .Some(d) { write_stdout(" dur=${d}s")? }
+            if st.volume is .Some(v) { write_stdout(" vol=$v")? }
+            if st.muted is .Some(m) { write_stdout(" muted=$m")? }
+            write_stdout("\n")?
+        }
+        .Pause => { handle.pause()?; write_stdout("Paused ${device.name}\n")? }
+        .Resume => { handle.resume()?; write_stdout("Resumed ${device.name}\n")? }
+        .Stop => { handle.stop()?; write_stdout("Stopped ${device.name}\n")? }
+        .Seek { secs } => { handle.seek(secs)?; write_stdout("Seeked ${device.name} to ${secs}s\n")? }
+        .Volume { level } => { handle.set_volume(level)?; write_stdout("Set ${device.name} volume to $level\n")? }
+        .Mute { muted } => { handle.set_mute(muted)?; write_stdout("Set ${device.name} muted=$muted\n")? }
+    }
+}
+
+/// CLI entry point for `bs_cli`.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let args = std.os.args()
+    let cmd = try {
+        parse_args(args.view_of())?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bs_cli: ${err.message()}")
+            return 1u8
+        }
+    }
+    if cmd is .Help {
+        if (try std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of())) is .Err(_) {
+            return 1u8
+        }
+        return 0u8
+    }
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+    } {
+        try {
+            match cmd {
+                .Help => (),
+                .Discover { timeout_ms, json } => run_discover(timeout_ms, json)?,
+                .Info { host, port, protocol, location_url, timeout_ms, handshake } => {
+                    run_info(host, port, protocol, location_url, timeout_ms, handshake)?
+                }
+                .Account { api_key } => run_account(api_key)?,
+                .Search { query, limit, api_key } => run_search(query, limit, api_key)?,
+                .Resolve { query, protocol, queue_if_uncached, api_key, json } => {
+                    run_resolve(query, protocol, queue_if_uncached, api_key, json)?
+                }
+                .Cast { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms } => {
+                    run_cast(CastArgs { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms })?
+                }
+                .PairAirPlay { host, port, out_path, timeout_ms } => {
+                    run_pair_airplay(host, port, out_path, timeout_ms)?
+                }
+                .Control { device_query, action, protocol, creds_path, timeout_ms } => {
+                    run_control(device_query, action, protocol, creds_path, timeout_ms)?
+                }
+            }
+            0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bs_cli: ${err.message()}")
+                1u8
+            }
+        }
+    }
+}

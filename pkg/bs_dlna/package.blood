@@ -1,0 +1,13 @@
+/// `bs_dlna`: pure-Blood UPnP/DLNA MediaRenderer client (AVTransport, RenderingControl,
+/// ConnectionManager, DIDL-Lite with subtitle tags) derived from torrential.
+Package {
+    name: "bs_dlna"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+    ]
+}

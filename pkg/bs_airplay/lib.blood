@@ -1,0 +1,4 @@
+/// Pure-Blood AirPlay 1 and AirPlay 2 client with HAP TLV8, 3072-bit SRP-6a
+/// Pair-Setup (transient and PIN), Pair-Verify, HAP encrypted HTTP/RTSP
+/// transport, `/play`, and Unified Media Control (PlayQueue).
+namespace bs_airplay

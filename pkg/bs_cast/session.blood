@@ -1,0 +1,796 @@
+/// TLS 1.2/1.3 CastV2 client transport and playback session over TCP:8009.
+namespace bs_cast
+
+priv const RECV_CHUNK_BYTES: u64 = 16_384
+priv const NS_PER_MS: u64 = 1_000_000
+priv const MAX_TLS_TIME_SECS: i64 = 9_223_372_036
+
+/// Active Google Cast (CastV2) TLS session.
+///
+/// Linear because it owns the underlying TCP socket `fd`; finish with [[close]].
+pub linear struct CastSession {
+    priv fd: std.os.Fd
+    priv tls_client: tls12.Client
+    priv tls_conn: tls12.Conn
+    priv plain_rx: std.bytes.Bytes
+    priv next_req_id: u64
+    pub transport_id: Option<str>
+    pub session_id: Option<str>
+    pub media_session_id: Option<i64>
+    pub last_volume: Option<u32>
+    pub last_muted: Option<bool>
+    pub timeout_ms: u64
+}
+
+priv fn io_to_stream_err(e: std.sys.IoError, ctx: str) -> bs_core.StreamError {
+    if e.kind is .TimedOut {
+        return .Timeout("$ctx: ${e.kind.message()}")
+    }
+    .Network("$ctx: ${e.kind.message()}")
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let limit = std.u64.MAX / NS_PER_MS
+    let delta = if timeout_ms > limit { std.u64.MAX } else { timeout_ms * NS_PER_MS }
+    if delta > std.u64.MAX - now { std.u64.MAX } else { now + delta }
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return .None }
+    .Some(deadline_ns - now)
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let t = bs_core.trim_ascii(host)
+    if t.len() >= 2 && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn parse_cast_addr(host: str, port: u16) -> (std.sys.SocketAddr, str) fails { bs_core.StreamError } {
+    let clean = strip_brackets(host)
+    if clean.is_empty() {
+        fail .InvalidInput("Cast host cannot be empty")
+    }
+    if bs_core.eq_ascii_case(clean, "localhost") {
+        return (std.sys.SocketAddr.localhost(port), "localhost")
+    }
+    let addr = try { std.sys.SocketAddr.parse_ip(clean, port)? } catch {
+        std.Malformed { .. } => fail bs_core.StreamError.InvalidInput("invalid Cast IP address '$host'")
+    }
+    (addr, clean)
+}
+
+priv fn wait_ready(
+    fd: view std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+    what: str,
+) needs { std.sys.Clock, std.sys.Poll } fails { bs_core.StreamError } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => fail io_to_stream_err(e, "open poller")
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    try {
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        e => fail io_to_stream_err(e, "register Cast socket")
+    }
+    defer { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd)) ?? () }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+    loop () {
+        let .Some(rem) = remaining_ns(deadline_ns) else {
+            fail .Timeout("timed out waiting for $what")
+        }
+        let ready = try { std.sys.Poll.wait(mut poller, mut events, .Some(rem))? } catch {
+            e => {
+                if e.is_interrupted() { continue }
+                fail io_to_stream_err(e, "poll $what")
+            }
+        }
+        if ready > 0 { return }
+        if poller.was_interrupted() { continue }
+        if remaining_ns(deadline_ns) is .None {
+            fail .Timeout("timed out waiting for $what")
+        }
+    }
+}
+
+priv fn dial_tcp(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let started = try { std.sys.Net.connect_start(addr)? } catch {
+        e => fail io_to_stream_err(e, "TCP connect to ${addr.text()}")
+    }
+    match started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            wait_ready(fd, std.sys.Interest.of(.Writable), deadline_ns, "TCP connect")?
+            try { std.sys.Net.connect_finish(fd)? } catch {
+                e => fail io_to_stream_err(e, "TCP connect finish to ${addr.text()}")
+            }
+            fd
+        }
+    }
+}
+
+priv fn flush_wire_fd(
+    fd: view std.os.Fd,
+    wire: std.bytes.Bytes,
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let off: u64 = 0
+    while off < wire.len() {
+        let wrote: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, wire, off)?)
+        } catch {
+            e => {
+                if e.is_interrupted() { continue }
+                if e.kind is .WouldBlock { .None } else {
+                    fail io_to_stream_err(e, "write Cast socket")
+                }
+            }
+        }
+        match wrote {
+            .Some(0) => fail .Network("Cast socket accepted zero bytes"),
+            .Some(n) => off += n,
+            .None => wait_ready(fd, std.sys.Interest.of(.Writable), deadline_ns, "socket write")?,
+        }
+    }
+}
+
+priv fn read_chunk_fd(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+    what: str,
+) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    loop () {
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, RECV_CHUNK_BYTES)?)
+        } catch {
+            e => {
+                if e.is_interrupted() { continue }
+                if e.kind is .WouldBlock { .None } else {
+                    fail io_to_stream_err(e, "read Cast socket")
+                }
+            }
+        }
+        match got {
+            .Some(n) => return n,
+            .None => wait_ready(fd, std.sys.Interest.of(.Readable), deadline_ns, what)?,
+        }
+    }
+}
+
+priv fn volume_to_pct(level: f64) -> u32 {
+    let clamped = clamp_volume_level(level)
+    let scaled = clamped * 100.0 + 0.5
+    let pct = scaled.to_u32()
+    if pct > 100 { 100 } else { pct }
+}
+
+priv fn update_volume_cache(mut s: CastSession, rs: ReceiverStatus) {
+    if rs.volume_level is .Some(level) {
+        s.last_volume = .Some(volume_to_pct(level))
+    }
+    if rs.muted is .Some(m) {
+        s.last_muted = .Some(m)
+    }
+}
+
+priv fn next_id(mut s: CastSession) -> u64 {
+    s.next_req_id += 1
+    s.next_req_id
+}
+
+priv fn send_cast(
+    mut s: CastSession,
+    dest: str,
+    ns: str,
+    payload: str,
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let msg = CastMessage {
+        protocol_version: 0,
+        source_id: SENDER_ID,
+        destination_id: dest.clone(),
+        ns: ns.clone(),
+        payload_utf8: .Some(payload.clone()),
+        payload_binary: .None,
+    }
+    let frame = encode_frame(msg)
+    let wire = std.bytes.Bytes.with_capacity(frame.len() + 64)
+    if !s.tls_conn.send(frame.view_of(), mut wire) {
+        fail .Network("TLS send failed: ${s.tls_conn.error().message}")
+    }
+    flush_wire_fd(s.fd, wire, deadline_ns)?
+}
+
+priv fn recv_cast(
+    mut s: CastSession,
+    deadline_ns: u64,
+) -> CastMessage needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let net_rx = std.bytes.Bytes.with_capacity(4096)
+    let wire = std.bytes.Bytes.new()
+    loop () {
+        if try_decode_frame(s.plain_rx.view_of())? is .Some((msg, consumed)) {
+            s.plain_rx.consume(consumed)
+            if msg.ns == NS_HEARTBEAT {
+                if msg.payload_utf8 is .Some(body) {
+                    let ty = parse_message_type(body)
+                    if ty == .Some("PING") {
+                        let target = if msg.source_id.is_empty() { RECEIVER_ID } else { msg.source_id }
+                        send_cast(mut s, target, NS_HEARTBEAT, json_pong(), deadline_ns)?
+                        continue
+                    }
+                    if ty == .Some("PONG") {
+                        continue
+                    }
+                }
+            }
+            if msg.ns == NS_CONNECTION {
+                if msg.payload_utf8 is .Some(body) && parse_message_type(body) == .Some("CLOSE") {
+                    if msg.source_id == RECEIVER_ID {
+                        fail .Network("Cast receiver closed virtual connection")
+                    }
+                    let is_current_tid = match s.transport_id {
+                        .Some(tid) => tid == msg.source_id,
+                        .None => false,
+                    }
+                    if is_current_tid {
+                        s.transport_id = .None
+                        s.session_id = .None
+                        s.media_session_id = .None
+                    }
+                }
+            }
+            return msg
+        }
+
+        match s.tls_conn.state() {
+            .Failed => fail .Network("TLS error: ${s.tls_conn.error().message}"),
+            .Closed => fail .Network("Cast TLS connection closed"),
+            .Handshaking | .Open => (),
+        }
+
+        net_rx.clear()
+        let n = read_chunk_fd(s.fd, mut net_rx, deadline_ns, "Cast message")?
+        if n == 0 {
+            let _ = s.tls_conn.eof()
+            fail .Network("Cast device closed connection")
+        }
+
+        wire.clear()
+        let st = s.tls_conn.receive(mut s.tls_client, net_rx.view_of(), mut s.plain_rx, mut wire)
+        if !wire.is_empty() {
+            if st is .Failed {
+                let _ = std.sys.Net.send_from(s.fd, wire, 0) ?? 0u64
+            } else {
+                flush_wire_fd(s.fd, wire, deadline_ns)?
+            }
+        }
+        if st is .Failed {
+            fail .Network("TLS receive failed: ${s.tls_conn.error().message}")
+        }
+        if st is .Closed && s.plain_rx.is_empty() {
+            fail .Network("Cast device closed TLS session")
+        }
+    }
+}
+
+priv fn tls_now_secs() -> i64 needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if secs < -MAX_TLS_TIME_SECS { return -MAX_TLS_TIME_SECS }
+    if secs > MAX_TLS_TIME_SECS { return MAX_TLS_TIME_SECS }
+    secs
+}
+
+priv fn handshake_tls(
+    move fd: std.os.Fd,
+    tls_host: str,
+    timeout_ms: u64,
+    deadline_ns: u64,
+) -> CastSession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    let seed_vec = try { std.sys.Random.bytes(32)? } catch {
+        e => fail bs_core.StreamError.Network("random seed failed (errno ${e.code})")
+    }
+    if seed_vec.len() != 32 {
+        fail .Network("random seed returned ${seed_vec.len()} bytes (expected 32)")
+    }
+    let seed = tls.array32(seed_vec.view_of())
+    let now_s = tls_now_secs()
+
+    let tls_client = tls12.Client.new(
+        move tls.TrustStore.new(),
+        tls12.Options { insecure: true, versions: .Both, resume: false },
+    )
+    let wire = std.bytes.Bytes.with_capacity(512)
+    let plain_rx = std.bytes.Bytes.new()
+    let tls_conn = tls12.Conn.new(mut tls_client, tls_host, [], seed, now_s, mut wire)
+
+    let net_rx = std.bytes.Bytes.with_capacity(4096)
+    loop () {
+        if !wire.is_empty() {
+            if tls_conn.state() is .Failed {
+                let _ = std.sys.Net.send_from(fd, wire, 0) ?? 0u64
+            } else {
+                flush_wire_fd(fd, wire, deadline_ns)?
+            }
+            wire.clear()
+        }
+        match tls_conn.state() {
+            .Open => break,
+            .Failed => fail .Network("TLS handshake failed: ${tls_conn.error().message}"),
+            .Closed => fail .Network("TLS connection closed during handshake"),
+            .Handshaking => {
+                net_rx.clear()
+                let n = read_chunk_fd(fd, mut net_rx, deadline_ns, "TLS handshake")?
+                if n == 0 {
+                    let _ = tls_conn.eof()
+                    fail .Network("Cast device closed connection during TLS handshake")
+                }
+                let _ = tls_conn.receive(mut tls_client, net_rx.view_of(), mut plain_rx, mut wire)
+            }
+        }
+    }
+
+    CastSession {
+        fd: move fd,
+        tls_client,
+        tls_conn,
+        plain_rx,
+        next_req_id: 0,
+        transport_id: .None,
+        session_id: .None,
+        media_session_id: .None,
+        last_volume: .None,
+        last_muted: .None,
+        timeout_ms,
+    }
+}
+
+/// Opens a TCP + TLS 1.2/1.3 CastV2 connection to `host:port` (default `8009`) and sends the
+/// initial `CONNECT` handshake to `receiver-0`.
+pub fn connect(
+    host: str,
+    port: u16 = 8009,
+    timeout_ms: u64 = 10_000,
+) -> CastSession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { bs_core.StreamError } {
+    let (addr, tls_host) = parse_cast_addr(host, port)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let fd = dial_tcp(addr, deadline_ns)?
+    let s = handshake_tls(move fd, tls_host, timeout_ms, deadline_ns)?
+    try {
+        send_cast(mut s, RECEIVER_ID, NS_CONNECTION, json_connect(), deadline_ns)?
+    } catch {
+        err => {
+            close(move s)
+            fail err
+        }
+    }
+    s
+}
+
+priv fn wait_receiver_status_req(
+    mut s: CastSession,
+    req_id: u64,
+    prefer_app_id: str,
+    deadline_ns: u64,
+) -> ReceiverStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns != NS_RECEIVER { continue }
+        let .Some(body) = msg.payload_utf8 else { continue }
+        let rid = parse_request_id(body)
+        let ty = parse_message_type(body)
+        if ty == .Some("INVALID_REQUEST") || ty == .Some("LAUNCH_ERROR") {
+            if rid == .Some(req_id) || rid is .None {
+                fail .Protocol("Cast receiver error: $body")
+            }
+            continue
+        }
+        if parse_receiver_status_preferred(body, prefer_app_id) is .Some(rs) {
+            update_volume_cache(mut s, rs)
+            if rid == .Some(req_id) || rid is .None {
+                return rs
+            }
+        }
+    }
+}
+
+/// Queries the receiver's current status (`GET_STATUS` on `NS_RECEIVER`).
+pub fn receiver_status(
+    mut s: CastSession,
+) -> ReceiverStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_get_status(req_id), deadline_ns)?
+    wait_receiver_status_req(mut s, req_id, DEFAULT_MEDIA_RECEIVER_APP_ID, deadline_ns)?
+}
+
+priv fn connect_app_transport(
+    mut s: CastSession,
+    app: ReceiverApp,
+    deadline_ns: u64,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let same_tid = match s.transport_id {
+        .Some(tid) => tid == app.transport_id,
+        .None => false,
+    }
+    if !same_tid {
+        send_cast(mut s, app.transport_id, NS_CONNECTION, json_connect(), deadline_ns)?
+        s.transport_id = .Some(app.transport_id.clone())
+        s.session_id = .Some(app.session_id.clone())
+        s.media_session_id = .None
+    } else {
+        let same_sid = match s.session_id {
+            .Some(sid) => sid == app.session_id,
+            .None => false,
+        }
+        if !same_sid {
+            s.session_id = .Some(app.session_id.clone())
+        }
+    }
+    app.transport_id.clone()
+}
+
+/// Ensures `app_id` (default `DEFAULT_MEDIA_RECEIVER_APP_ID`) is running and virtually connected,
+/// launching it if needed, and returns its `transport_id`.
+pub fn ensure_media_app(
+    mut s: CastSession,
+    app_id: str = DEFAULT_MEDIA_RECEIVER_APP_ID,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let status_req = next_id(mut s)
+    send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_get_status(status_req), deadline_ns)?
+    let rs = wait_receiver_status_req(mut s, status_req, app_id, deadline_ns)?
+    if rs.app is .Some(app) && app.app_id == app_id {
+        return connect_app_transport(mut s, app, deadline_ns)?
+    }
+
+    s.transport_id = .None
+    s.session_id = .None
+    s.media_session_id = .None
+
+    let launch_req = next_id(mut s)
+    send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_launch(launch_req, app_id), deadline_ns)?
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns != NS_RECEIVER { continue }
+        let .Some(body) = msg.payload_utf8 else { continue }
+        let rid = parse_request_id(body)
+        let ty = parse_message_type(body)
+        if ty == .Some("LAUNCH_ERROR") || ty == .Some("INVALID_REQUEST") {
+            if rid == .Some(launch_req) || rid is .None {
+                fail .Protocol("failed to launch Cast app '$app_id': $body")
+            }
+            continue
+        }
+        if parse_receiver_status_preferred(body, app_id) is .Some(launched) {
+            update_volume_cache(mut s, launched)
+            if launched.app is .Some(app) && app.app_id == app_id {
+                return connect_app_transport(mut s, app, deadline_ns)?
+            }
+        }
+    }
+}
+
+priv fn playback_from_media(
+    s: CastSession,
+    ms: MediaStatus,
+    fallback_title: str,
+) -> bs_core.PlaybackStatus {
+    let title = if ms.title.is_empty() { fallback_title.clone() } else { ms.title.clone() }
+    bs_core.PlaybackStatus {
+        state: ms.state,
+        position_secs: ms.current_time,
+        duration_secs: ms.duration,
+        volume: s.last_volume,
+        muted: s.last_muted,
+        title,
+    }
+}
+
+priv fn wait_media_command_reply(
+    mut s: CastSession,
+    req_id: u64,
+    allow_unsolicited_active: bool,
+    deadline_ns: u64,
+) -> MediaStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns == NS_RECEIVER {
+            if msg.payload_utf8 is .Some(rbody) {
+                if parse_receiver_status(rbody) is .Some(rs) {
+                    update_volume_cache(mut s, rs)
+                }
+            }
+            continue
+        }
+        if msg.ns != NS_MEDIA { continue }
+        let .Some(body) = msg.payload_utf8 else { continue }
+        let rid = parse_request_id(body)
+        let ty = parse_message_type(body)
+        if ty == .Some("LOAD_FAILED") || ty == .Some("LOAD_CANCELLED") || ty == .Some("INVALID_REQUEST") {
+            if rid == .Some(req_id) || rid is .None {
+                fail .Protocol("Cast media command failed: $body")
+            }
+            continue
+        }
+        if parse_media_status(body) is .Some(ms) {
+            s.media_session_id = .Some(ms.media_session_id)
+            if rid == .Some(req_id) || rid is .None {
+                return ms
+            }
+            if allow_unsolicited_active && rid == .Some(0) && !(ms.state is .Idle) {
+                return ms
+            }
+        }
+    }
+}
+
+/// Ensures the Default Media Receiver is running and loads `item` for playback.
+pub fn load(
+    mut s: CastSession,
+    item: bs_core.MediaItem,
+) -> bs_core.PlaybackStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let tid = ensure_media_app(mut s, DEFAULT_MEDIA_RECEIVER_APP_ID)?
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, tid, NS_MEDIA, json_media_load(req_id, item), deadline_ns)?
+    let ms = wait_media_command_reply(mut s, req_id, true, deadline_ns)?
+    playback_from_media(s, ms, item.title)
+}
+
+priv fn require_media_target(
+    mut s: CastSession,
+) -> (str, i64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.transport_id is .Some(tid) && s.media_session_id is .Some(msid) {
+        return (tid.clone(), msid)
+    }
+    let _ = status(mut s)?
+    if s.transport_id is .Some(tid) && s.media_session_id is .Some(msid) {
+        return (tid.clone(), msid)
+    }
+    fail .NotFound("no active Cast media session")
+}
+
+/// Resumes playback (`PLAY` on `NS_MEDIA`).
+pub fn play(
+    mut s: CastSession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let (tid, msid) = require_media_target(mut s)?
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, tid, NS_MEDIA, json_media_play(req_id, msid), deadline_ns)?
+    let _ = wait_media_command_reply(mut s, req_id, false, deadline_ns)?
+}
+
+/// Pauses playback (`PAUSE` on `NS_MEDIA`).
+pub fn pause(
+    mut s: CastSession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let (tid, msid) = require_media_target(mut s)?
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, tid, NS_MEDIA, json_media_pause(req_id, msid), deadline_ns)?
+    let _ = wait_media_command_reply(mut s, req_id, false, deadline_ns)?
+}
+
+priv fn wait_media_stop_reply(
+    mut s: CastSession,
+    req_id: u64,
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns == NS_RECEIVER {
+            if msg.payload_utf8 is .Some(rbody) {
+                if parse_receiver_status(rbody) is .Some(rs) {
+                    update_volume_cache(mut s, rs)
+                }
+            }
+            continue
+        }
+        if msg.ns != NS_MEDIA { continue }
+        let .Some(body) = msg.payload_utf8 else { continue }
+        let rid = parse_request_id(body)
+        if rid != .Some(req_id) && !(rid is .None) { continue }
+        if parse_message_type(body) == .Some("INVALID_REQUEST") {
+            fail .Protocol("Cast media STOP failed: $body")
+        }
+        if is_empty_media_status(body) || parse_media_status(body) is .Some(_) {
+            return
+        }
+    }
+}
+
+/// Stops media playback (`STOP` on `NS_MEDIA`), or stops the running receiver app if no media
+/// session is active.
+pub fn stop(
+    mut s: CastSession,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    if s.transport_id is .None || s.media_session_id is .None {
+        let _ = status(mut s)?
+    }
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    if s.transport_id is .Some(tid) && s.media_session_id is .Some(msid) {
+        let target = tid.clone()
+        let req_id = next_id(mut s)
+        send_cast(mut s, target, NS_MEDIA, json_media_stop(req_id, msid), deadline_ns)?
+        wait_media_stop_reply(mut s, req_id, deadline_ns)?
+        s.media_session_id = .None
+        return
+    }
+    if s.session_id is .Some(sid) {
+        let app_sid = sid.clone()
+        let req_id = next_id(mut s)
+        send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_stop_app(req_id, app_sid), deadline_ns)?
+        let _ = wait_receiver_status_req(mut s, req_id, DEFAULT_MEDIA_RECEIVER_APP_ID, deadline_ns)?
+        s.transport_id = .None
+        s.session_id = .None
+        s.media_session_id = .None
+        return
+    }
+    fail .NotFound("no active Cast media session")
+}
+
+/// Seeks playback to `secs` seconds (`SEEK` on `NS_MEDIA`).
+pub fn seek(
+    mut s: CastSession,
+    secs: f64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let (tid, msid) = require_media_target(mut s)?
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, tid, NS_MEDIA, json_media_seek(req_id, msid, secs), deadline_ns)?
+    let _ = wait_media_command_reply(mut s, req_id, false, deadline_ns)?
+}
+
+/// Sets device volume from `0` to `100` (`SET_VOLUME` on `NS_RECEIVER`).
+pub fn set_volume(
+    mut s: CastSession,
+    volume_0_100: u32,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let clamped = if volume_0_100 > 100 { 100u32 } else { volume_0_100 }
+    let level = clamped.to_f64() / 100.0
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_set_volume(req_id, level), deadline_ns)?
+    let _ = wait_receiver_status_req(mut s, req_id, DEFAULT_MEDIA_RECEIVER_APP_ID, deadline_ns)?
+}
+
+/// Sets device mute state (`SET_VOLUME` on `NS_RECEIVER`).
+pub fn set_mute(
+    mut s: CastSession,
+    muted: bool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let req_id = next_id(mut s)
+    send_cast(mut s, RECEIVER_ID, NS_RECEIVER, json_set_mute(req_id, muted), deadline_ns)?
+    let _ = wait_receiver_status_req(mut s, req_id, DEFAULT_MEDIA_RECEIVER_APP_ID, deadline_ns)?
+}
+
+/// Queries current receiver & media playback status.
+pub fn status(
+    mut s: CastSession,
+) -> bs_core.PlaybackStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let deadline_ns = deadline_from_ms(s.timeout_ms)
+    let rs = receiver_status(mut s)?
+    let .Some(app) = rs.app else {
+        s.transport_id = .None
+        s.session_id = .None
+        s.media_session_id = .None
+        return bs_core.PlaybackStatus {
+            state: .Idle,
+            position_secs: 0.0,
+            duration_secs: .None,
+            volume: s.last_volume,
+            muted: s.last_muted,
+            title: "",
+        }
+    }
+
+    let tid = connect_app_transport(mut s, app, deadline_ns)?
+    let req_id = next_id(mut s)
+    send_cast(mut s, tid, NS_MEDIA, json_get_status(req_id), deadline_ns)?
+    loop () {
+        let msg = recv_cast(mut s, deadline_ns)?
+        if msg.ns == NS_RECEIVER {
+            if msg.payload_utf8 is .Some(rbody) {
+                if parse_receiver_status(rbody) is .Some(updated) {
+                    update_volume_cache(mut s, updated)
+                }
+            }
+            continue
+        }
+        if msg.ns == NS_CONNECTION {
+            if msg.payload_utf8 is .Some(cbody) && parse_message_type(cbody) == .Some("CLOSE") && msg.source_id == tid {
+                return bs_core.PlaybackStatus {
+                    state: .Idle,
+                    position_secs: 0.0,
+                    duration_secs: .None,
+                    volume: s.last_volume,
+                    muted: s.last_muted,
+                    title: "",
+                }
+            }
+            continue
+        }
+        if msg.ns != NS_MEDIA { continue }
+        let .Some(body) = msg.payload_utf8 else { continue }
+        let rid = parse_request_id(body)
+        if rid != .Some(req_id) && !(rid is .None) { continue }
+        if parse_message_type(body) == .Some("INVALID_REQUEST") {
+            s.media_session_id = .None
+            return bs_core.PlaybackStatus {
+                state: .Idle,
+                position_secs: 0.0,
+                duration_secs: .None,
+                volume: s.last_volume,
+                muted: s.last_muted,
+                title: "",
+            }
+        }
+        if is_empty_media_status(body) {
+            s.media_session_id = .None
+            return bs_core.PlaybackStatus {
+                state: .Idle,
+                position_secs: 0.0,
+                duration_secs: .None,
+                volume: s.last_volume,
+                muted: s.last_muted,
+                title: "",
+            }
+        }
+        if parse_media_status(body) is .Some(ms) {
+            s.media_session_id = .Some(ms.media_session_id)
+            return playback_from_media(s, ms, "")
+        }
+    }
+}
+
+/// Closes the CastV2 TLS session and underlying TCP socket cleanly.
+pub fn close(move s: CastSession) needs { std.sys.Net } {
+    match s {
+        CastSession { fd, tls_conn, transport_id, .. } => {
+            let wire = std.bytes.Bytes.new()
+            if tls_conn.state() is .Open {
+                if transport_id is .Some(tid) {
+                    let close_app = encode_frame(CastMessage {
+                        protocol_version: 0,
+                        source_id: SENDER_ID,
+                        destination_id: tid,
+                        ns: NS_CONNECTION,
+                        payload_utf8: .Some(json_close()),
+                        payload_binary: .None,
+                    })
+                    let _ = tls_conn.send(close_app.view_of(), mut wire)
+                }
+                let close_rx = encode_frame(CastMessage {
+                    protocol_version: 0,
+                    source_id: SENDER_ID,
+                    destination_id: RECEIVER_ID,
+                    ns: NS_CONNECTION,
+                    payload_utf8: .Some(json_close()),
+                    payload_binary: .None,
+                })
+                let _ = tls_conn.send(close_rx.view_of(), mut wire)
+            }
+            tls_conn.close(mut wire)
+            if !wire.is_empty() {
+                let _ = std.sys.Net.send_from(fd, wire, 0) ?? 0u64
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}

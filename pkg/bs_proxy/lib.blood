@@ -1,0 +1,409 @@
+/// `bs_proxy`: LAN HTTP media and subtitle byte-range proxy with DLNA & CORS headers
+/// and on-the-fly SRT -> WebVTT subtitle conversion.
+///
+/// Designed to embed directly into any `pkg/http` server (such as `larkd` on `:8765`)
+/// by routing `/bloodstream/media/<token>/<name>` and `/bloodstream/sub/<token>/<name>`
+/// to `handle_request`.
+namespace bs_proxy
+
+/// Standard DLNA 1.5 contentFeatures header advertising byte-range seeking and streaming mode.
+pub const DLNA_CONTENT_FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
+/// Maximum buffered media chunk size for a single proxied range request (16 MiB).
+pub const MAX_PROXY_CHUNK_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum subtitle body size (4 MiB).
+pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024
+
+/// Registered upstream media or subtitle target.
+@derive(Eq, Show)
+pub struct ProxyEntry {
+    pub token: str
+    pub upstream_url: str
+    pub filename: str
+    pub content_type: str
+    pub size_bytes: u64 = 0
+    pub is_subtitle: bool = false
+    pub convert_srt_to_vtt: bool = false
+}
+
+/// Parsed incoming proxy route.
+@derive(Eq, Show)
+pub enum ProxyRoute {
+    Media { token: str, filename: str },
+    Subtitle { token: str, filename: str },
+}
+
+/// Internal mutex-guarded registry state.
+priv struct RegistryState {
+    entries: Map<str, ProxyEntry>
+    counter: u64
+}
+
+/// Thread-safe registry mapping short opaque tokens to upstream HTTPS media/subtitle URLs.
+pub linear struct ProxyRegistry {
+    priv state: std.sync.Mutex<RegistryState>
+}
+
+pub fn ProxyRegistry.new() -> ProxyRegistry {
+    ProxyRegistry {
+        state: std.sync.Mutex.new(RegistryState { entries: Map.new(), counter: 0 }),
+    }
+}
+
+pub fn ProxyRegistry.close(move reg: ProxyRegistry) {
+    let ProxyRegistry { state } = move reg
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Registers an upstream media stream and returns its LAN HTTP URL under `base_lan_url`
+/// (e.g. `http://192.168.8.155:8765/bloodstream/media/m1/Show.S05E03.mkv`).
+pub fn ProxyRegistry.register_media(
+    reg: ProxyRegistry,
+    upstream_url: str,
+    filename: str,
+    content_type: str,
+    size_bytes: u64,
+    base_lan_url: str,
+) -> str {
+    let clean_name = if filename.is_empty() { "video.mp4" } else { bs_core.basename(filename) }
+    let token = reg.state.with { mut st =>
+        st.counter += 1
+        let tok = "m${st.counter}"
+        st.entries.insert(tok.clone(), ProxyEntry {
+            token: tok.clone(),
+            upstream_url: upstream_url.clone(),
+            filename: clean_name.clone(),
+            content_type: content_type.clone(),
+            size_bytes,
+            is_subtitle: false,
+            convert_srt_to_vtt: false,
+        })
+        tok
+    }
+    let base = strip_trailing_slash(base_lan_url)
+    "$base/bloodstream/media/$token/${bs_core.url_encode_component(clean_name)}"
+}
+
+/// Registers an upstream subtitle track. When `as_vtt` is true and the upstream subtitle is SRT,
+/// the proxy serves it as `text/vtt` with automatic SRT -> WebVTT conversion (required by Google Cast).
+pub fn ProxyRegistry.register_subtitle(
+    reg: ProxyRegistry,
+    upstream_url: str,
+    filename: str,
+    format: str,
+    as_vtt: bool,
+    base_lan_url: str,
+) -> str {
+    let lower_fmt = bs_core.ascii_lower(format)
+    let needs_vtt = as_vtt && lower_fmt != "vtt"
+    let base_name = if filename.is_empty() {
+        if as_vtt { "subtitles.vtt" } else { "subtitles.$lower_fmt" }
+    } else if needs_vtt {
+        "${bs_core.strip_media_extension(bs_core.basename(filename))}.vtt"
+    } else {
+        bs_core.basename(filename)
+    }
+    let ct = if as_vtt || lower_fmt == "vtt" {
+        "text/vtt; charset=utf-8"
+    } else {
+        "application/x-subrip; charset=utf-8"
+    }
+    let token = reg.state.with { mut st =>
+        st.counter += 1
+        let tok = "s${st.counter}"
+        st.entries.insert(tok.clone(), ProxyEntry {
+            token: tok.clone(),
+            upstream_url: upstream_url.clone(),
+            filename: base_name.clone(),
+            content_type: ct.clone(),
+            size_bytes: 0,
+            is_subtitle: true,
+            convert_srt_to_vtt: needs_vtt,
+        })
+        tok
+    }
+    let base = strip_trailing_slash(base_lan_url)
+    "$base/bloodstream/sub/$token/${bs_core.url_encode_component(base_name)}"
+}
+
+pub fn ProxyRegistry.lookup(reg: ProxyRegistry, token: str) -> Option<ProxyEntry> {
+    reg.state.with { mut st => st.entries.get_cloned(token) }
+}
+
+pub fn ProxyRegistry.remove(reg: ProxyRegistry, token: str) {
+    reg.state.with { mut st =>
+        let _ = st.entries.remove(token)
+    }
+}
+
+pub fn ProxyRegistry.clear(reg: ProxyRegistry) {
+    reg.state.with { mut st => st.entries.clear() }
+}
+
+/// Rewrites an upstream `MediaItem` (and its subtitles) into plain LAN HTTP URLs hosted by `reg`.
+/// Set `subtitles_as_vtt = true` for Google Cast / AirPlay HLS, or `false` for DLNA `.srt`.
+pub fn ProxyRegistry.rewrite_media_item(
+    reg: ProxyRegistry,
+    item: bs_core.MediaItem,
+    base_lan_url: str,
+    subtitles_as_vtt: bool = false,
+) -> bs_core.MediaItem {
+    let ext = match bs_core.file_type_of(item.url) {
+        .Some(ft) => ft.ext,
+        .None => if item.content_type.contains("matroska") { "mkv" } else { "mp4" },
+    }
+    let media_name = "${sanitize_filename(item.title)}.$ext"
+    let proxied_url = reg.register_media(
+        item.url,
+        media_name,
+        item.content_type,
+        item.size_bytes,
+        base_lan_url,
+    )
+    let proxied_fallback: Option<str> = match item.fallback_url {
+        .Some(fb) => .Some(reg.register_media(
+            fb,
+            "${sanitize_filename(item.title)}.mp4",
+            "video/mp4",
+            0,
+            base_lan_url,
+        )),
+        .None => .None,
+    }
+    let proxied_subs: Vec<bs_core.SubtitleTrack> = []
+    for sub in item.subtitles {
+        let sub_url = reg.register_subtitle(
+            sub.url,
+            "${sanitize_filename(item.title)}.${sub.language}.${sub.format}",
+            sub.format,
+            subtitles_as_vtt,
+            base_lan_url,
+        )
+        proxied_subs.push(bs_core.SubtitleTrack {
+            url: sub_url,
+            language: sub.language.clone(),
+            label: sub.label.clone(),
+            format: if subtitles_as_vtt { "vtt" } else { sub.format.clone() },
+        })
+    }
+    bs_core.MediaItem {
+        url: proxied_url,
+        fallback_url: proxied_fallback,
+        title: item.title.clone(),
+        content_type: item.content_type.clone(),
+        size_bytes: item.size_bytes,
+        duration_secs: item.duration_secs,
+        is_film: item.is_film,
+        start_position_secs: item.start_position_secs,
+        subtitles: proxied_subs,
+    }
+}
+
+/// Parses `/bloodstream/media/<token>/<filename>` or `/bloodstream/sub/<token>/<filename>`.
+pub fn parse_route(path: str) -> Option<ProxyRoute> {
+    let media_prefix = "/bloodstream/media/"
+    let sub_prefix = "/bloodstream/sub/"
+    if path.starts_with(media_prefix) {
+        let rest = path[media_prefix.len()..path.len()].clone()
+        return match bs_core.split_byte(rest, '/') {
+            .Some(pair) => {
+                if pair.0.is_empty() { .None } else { .Some(.Media { token: pair.0, filename: pair.1 }) }
+            }
+            .None => if rest.is_empty() { .None } else { .Some(.Media { token: rest, filename: "" }) },
+        }
+    }
+    if path.starts_with(sub_prefix) {
+        let rest = path[sub_prefix.len()..path.len()].clone()
+        return match bs_core.split_byte(rest, '/') {
+            .Some(pair) => {
+                if pair.0.is_empty() { .None } else { .Some(.Subtitle { token: pair.0, filename: pair.1 }) }
+            }
+            .None => if rest.is_empty() { .None } else { .Some(.Subtitle { token: rest, filename: "" }) },
+        }
+    }
+    .None
+}
+
+/// Converts SubRip (`.srt`) subtitle text into WebVTT (`.vtt`) format for Google Cast & AirPlay.
+pub fn srt_to_vtt(srt: str) -> str {
+    let clean = if srt.len() >= 3 && srt.byte(0) == 0xEFu8 && srt.byte(1) == 0xBBu8 && srt.byte(2) == 0xBFu8 {
+        srt[3..srt.len()].clone()
+    } else {
+        srt.clone()
+    }
+    let normalized = clean.replace("\r\n", "\n").replace("\r", "\n")
+    let out = "WEBVTT\n\n"
+    for line in normalized.lines() {
+        if line.contains("-->") {
+            out.push("${convert_srt_cue_line(line)}\n")
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out
+}
+
+priv fn convert_srt_cue_line(line: str) -> str {
+    // Replace decimal comma in timestamps `00:01:23,456 --> 00:01:25,789` with `.`.
+    line.replace(",", ".")
+}
+
+/// Clamps an open-ended byte range header (`bytes=0-`) into a bounded upstream chunk
+/// so buffered HTTP handlers never attempt to pull a multi-gigabyte file in one shot.
+pub fn bound_range_header(range_hdr: Option<str>, max_chunk: u64 = MAX_PROXY_CHUNK_BYTES) -> str {
+    let cap = if max_chunk == 0 { MAX_PROXY_CHUNK_BYTES } else { max_chunk }
+    match range_hdr {
+        .None => "bytes=0-${cap - 1}",
+        .Some(raw) => {
+            let trimmed = bs_core.trim_ascii(raw)
+            if !trimmed.starts_with("bytes=") { return "bytes=0-${cap - 1}" }
+            let spec = trimmed[6..trimmed.len()].clone()
+            let first_range = match bs_core.split_byte(spec, ',') {
+                .Some(p) => bs_core.trim_ascii(p.0),
+                .None => bs_core.trim_ascii(spec),
+            }
+            let .Some(parts) = bs_core.split_byte(first_range, '-') else {
+                return "bytes=0-${cap - 1}"
+            }
+            let start_s = bs_core.trim_ascii(parts.0)
+            let end_s = bs_core.trim_ascii(parts.1)
+            if start_s.is_empty() {
+                // Suffix range like `bytes=-65536`: pass through as-is.
+                return "bytes=$first_range"
+            }
+            let .Some(start) = bs_core.parse_u64(start_s) else {
+                return "bytes=0-${cap - 1}"
+            }
+            match bs_core.parse_u64(end_s) {
+                .Some(end_val) => {
+                    let capped_end = if end_val >= start && (end_val - start + 1) > cap {
+                        start + cap - 1
+                    } else {
+                        end_val
+                    }
+                    "bytes=$start-$capped_end"
+                }
+                .None => "bytes=$start-${start + cap - 1}",
+            }
+        }
+    }
+}
+
+/// Handles an incoming `pkg/http` request for `/bloodstream/media/...` or `/bloodstream/sub/...`.
+pub fn handle_request(reg: ProxyRegistry, req: http.Request) -> http.Response needs { http.Client } {
+    let method = req.method()
+    if method == .Options {
+        return http.Response.no_content()
+            .with_header("Access-Control-Allow-Origin", "*")
+            .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Range, Content-Type")
+    }
+    if method != .Get && method != .Head {
+        return http.Response.wrong_method("GET, HEAD, OPTIONS")
+    }
+    let path_str = std.text.from_utf8_slice(req.path()) catch { std.Malformed => return http.Response.status(400u16) }
+    let .Some(route) = parse_route(path_str) else {
+        return http.Response.text(404u16, "not a bloodstream proxy route")
+    }
+    let token = match route {
+        .Media { token, .. } => token,
+        .Subtitle { token, .. } => token,
+    }
+    let .Some(entry) = reg.lookup(token) else {
+        return http.Response.text(404u16, "unknown proxy token")
+    }
+    if entry.is_subtitle {
+        return serve_subtitle(entry, method)
+    }
+    serve_media(entry, method, req.header("Range"))
+}
+
+priv fn serve_subtitle(entry: ProxyEntry, method: http.Method) -> http.Response needs { http.Client } {
+    let creq = http.ClientRequest.get(entry.upstream_url)
+        .with_max_response_bytes(MAX_SUBTITLE_BYTES)
+    let resp = http.execute_with_redirects(creq, http.RedirectConfig {}) catch {
+        err => return http.Response.text(502u16, "failed to fetch upstream subtitle: $err")
+    }
+    if !resp.is_ok() {
+        return http.Response.text(resp.status, "upstream subtitle error")
+    }
+    let raw_text = resp.text() catch {
+        err => return http.Response.text(502u16, "upstream subtitle not valid UTF-8: $err")
+    }
+    let body = if entry.convert_srt_to_vtt { srt_to_vtt(raw_text) } else { raw_text }
+    let out = if method == .Head {
+        http.Response.empty(200u16)
+            .with_header("Content-Length", "${body.len()}")
+    } else {
+        http.Response.text(200u16, body)
+    }
+    out.with_content_type(entry.content_type)
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("transferMode.dlna.org", "Background")
+}
+
+priv fn serve_media(entry: ProxyEntry, method: http.Method, range_hdr: Option<str>) -> http.Response needs { http.Client } {
+    if method == .Head {
+        let hreq = http.ClientRequest.head(entry.upstream_url)
+            .with_max_response_bytes(65536)
+        let resp = http.execute_with_redirects(hreq, http.RedirectConfig {}) catch {
+            err => return http.Response.text(502u16, "failed to probe upstream media: $err")
+        }
+        let out = http.Response.empty(if resp.is_ok() { 200u16 } else { resp.status })
+            .with_content_type(entry.content_type)
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("transferMode.dlna.org", "Streaming")
+            .with_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
+            .with_header("Access-Control-Allow-Origin", "*")
+        if resp.header("content-length") is .Some(cl) {
+            return out.with_header("Content-Length", cl)
+        }
+        if entry.size_bytes > 0 {
+            return out.with_header("Content-Length", "${entry.size_bytes}")
+        }
+        return out
+    }
+
+    let bounded_range = bound_range_header(range_hdr, MAX_PROXY_CHUNK_BYTES)
+    let base_req = http.ClientRequest.get(entry.upstream_url)
+        .with_max_response_bytes(MAX_PROXY_CHUNK_BYTES + 4096)
+    let ranged_req = base_req.with_header("Range", bounded_range) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(entry.upstream_url)
+            .with_max_response_bytes(MAX_PROXY_CHUNK_BYTES + 4096)
+    }
+    let resp = http.execute_with_redirects(ranged_req, http.RedirectConfig {}) catch {
+        err => return http.Response.text(502u16, "failed to fetch upstream media: $err")
+    }
+    let status = resp.status
+    let content_range = resp.header("content-range")
+    let out = http.Response.bytes(status, move resp.body)
+        .with_content_type(entry.content_type)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("transferMode.dlna.org", "Streaming")
+        .with_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
+        .with_header("Access-Control-Allow-Origin", "*")
+    match content_range {
+        .Some(cr) => out.with_header("Content-Range", cr),
+        .None => out,
+    }
+}
+
+priv fn strip_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+priv fn sanitize_filename(title: str) -> str {
+    let out = ""
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        if bs_core.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+            out.push(title[i..i + 1].clone())
+        } else if b == ' ' {
+            out.push(".")
+        }
+    }
+    if out.is_empty() { "media" } else { out }
+}

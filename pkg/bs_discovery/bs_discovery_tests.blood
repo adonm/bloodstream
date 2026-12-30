@@ -1,0 +1,312 @@
+namespace bs_discovery
+
+priv fn mdns_response_header(ancount: u16, arcount: u16) -> dns_wire.DnsHeader {
+    dns_wire.DnsHeader {
+        id: 0u16,
+        qr: true,
+        opcode: .Query,
+        aa: true,
+        tc: false,
+        rd: false,
+        ra: false,
+        z: false,
+        ad: false,
+        cd: false,
+        rcode: .NoError,
+        qdcount: 0u16,
+        ancount,
+        nscount: 0u16,
+        arcount,
+    }
+}
+
+priv fn rec_ptr(service: str, instance: str) -> dns_wire.DnsRecord {
+    dns_wire.DnsRecord {
+        name: service.clone(),
+        rrtype: .PTR,
+        rclass: dns_wire.DNS_CLASS_IN,
+        ttl: 4500u32,
+        rdata: .PTR(instance.clone()),
+    }
+}
+
+priv fn rec_srv(instance: str, port: u16, target: str) -> dns_wire.DnsRecord {
+    dns_wire.DnsRecord {
+        name: instance.clone(),
+        rrtype: .SRV,
+        rclass: 0x8001u16,
+        ttl: 120u32,
+        rdata: .SRV { priority: 0u16, weight: 0u16, port, target: target.clone() },
+    }
+}
+
+priv fn rec_txt(instance: str, chunks: Vec<str>) -> dns_wire.DnsRecord {
+    dns_wire.DnsRecord {
+        name: instance.clone(),
+        rrtype: .TXT,
+        rclass: 0x8001u16,
+        ttl: 4500u32,
+        rdata: .TXT(chunks.clone()),
+    }
+}
+
+priv fn rec_a(host: str, octets: [u8; 4]) -> dns_wire.DnsRecord {
+    dns_wire.DnsRecord {
+        name: host.clone(),
+        rrtype: .A,
+        rclass: 0x8001u16,
+        ttl: 120u32,
+        rdata: .A(octets),
+    }
+}
+
+test "build_ssdp_msearch formats UPnP 1.1 M-SEARCH datagram" {
+    let msg = build_ssdp_msearch(SSDP_MEDIA_RENDERER_ST)
+    assert msg.starts_with("M-SEARCH * HTTP/1.1\r\n")
+    assert msg.contains("HOST: 239.255.255.250:1900\r\n")
+    assert msg.contains("MAN: \"ssdp:discover\"\r\n")
+    assert msg.contains("MX: 2\r\n")
+    assert msg.contains("ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n")
+    assert msg.ends_with("\r\n\r\n")
+
+    let custom = build_ssdp_msearch("ssdp:all", 0u32)
+    assert custom.contains("MX: 1\r\n")
+    assert custom.contains("ST: ssdp:all\r\n")
+}
+
+test "parse_ssdp_response parses Sony Bravia response and rejects invalid datagrams" {
+    let bravia = "HTTP/1.1 200 OK\r\n"
+    bravia.push("CACHE-CONTROL: max-age=1800\r\n")
+    bravia.push("EXT:\r\n")
+    bravia.push("Location: http://192.168.8.113:60606/MediaRenderer.xml\r\n")
+    bravia.push("SERVER: Linux/4.19 UPnP/1.0 Sony-BRAVIA/1.0\r\n")
+    bravia.push("ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n")
+    bravia.push("USN: uuid:00000000-0000-1010-8000-aabbccddeeff::urn:schemas-upnp-org:device:MediaRenderer:1\r\n")
+    bravia.push("\r\n")
+
+    let hit = parse_ssdp_response(bravia, "192.168.8.113")
+    assert hit == .Some(SsdpHit {
+        source_ip: "192.168.8.113",
+        location: "http://192.168.8.113:60606/MediaRenderer.xml",
+        usn: "uuid:00000000-0000-1010-8000-aabbccddeeff::urn:schemas-upnp-org:device:MediaRenderer:1",
+        st: "urn:schemas-upnp-org:device:MediaRenderer:1",
+        server: "Linux/4.19 UPnP/1.0 Sony-BRAVIA/1.0",
+    })
+
+    // NOTIFY multicast announcements and missing/non-HTTP locations are ignored.
+    assert parse_ssdp_response("NOTIFY * HTTP/1.1\r\nLOCATION: http://192.168.8.113/a.xml\r\n\r\n", "192.168.8.113") == .None
+    assert parse_ssdp_response("HTTP/1.1 200 OK\r\nST: ssdp:all\r\n\r\n", "192.168.8.113") == .None
+    assert parse_ssdp_response("HTTP/1.1 200 OK\r\nLOCATION: ftp://192.168.8.113/a.xml\r\n\r\n", "192.168.8.113") == .None
+}
+
+test "build_mdns_ptr_query builds valid DNS-SD PTR packets with QU and QM classes" {
+    let qu = build_mdns_ptr_query(MDNS_GOOGLECAST_SERVICE)?
+    let msg_qu = dns_wire.decode_message(qu.view_of())?
+    assert msg_qu.header.id == 0u16
+    assert !msg_qu.header.qr
+    assert !msg_qu.header.rd
+    assert msg_qu.questions.len() == 1u64
+    assert msg_qu.questions[0].name == "_googlecast._tcp.local"
+    assert msg_qu.questions[0].qtype == .PTR
+    assert msg_qu.questions[0].qclass == 0x8001u16
+
+    let qm = build_mdns_ptr_query(MDNS_AIRPLAY_SERVICE, false)?
+    let msg_qm = dns_wire.decode_message(qm.view_of())?
+    assert msg_qm.questions[0].name == "_airplay._tcp.local"
+    assert msg_qm.questions[0].qtype == .PTR
+    assert msg_qm.questions[0].qclass == 0x0001u16
+
+    let empty_err: Result<Vec<u8>, bs_core.StreamError> = try build_mdns_ptr_query("   ")
+    assert empty_err.is_err()
+}
+
+test "MdnsCollector decodes Chromecast, Sony Bravia AirPlay, Apple TV, and audio-only HomePod" {
+    let collector = MdnsCollector.new()
+
+    // 1. Chromecast / Google Cast response (answers + additionals)
+    let cast_inst = "BRAVIA-4K-VH2-0123456789abcdef._googlecast._tcp.local"
+    let cast_pkt = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(1u16, 3u16),
+        questions: [],
+        answers: [rec_ptr("_googlecast._tcp.local", cast_inst)],
+        authorities: [],
+        additionals: [
+            rec_srv(cast_inst, 8009u16, "bravia-4k-vh2.local"),
+            rec_txt(cast_inst, [
+                "id=0123456789abcdef0123456789abcdef",
+                "md=BRAVIA 4K VH2",
+                "fn=Living Room TV",
+                "ca=205829",
+            ]),
+            rec_a("BRAVIA-4K-VH2.local", [192u8, 168u8, 8u8, 113u8]),
+        ],
+    })?
+    collector.ingest(cast_pkt.view_of(), "192.168.8.113")
+
+    // 2. Sony Bravia AirPlay response (features=0x7F8AD0,0x18BCF46, flags=0x244)
+    let bravia_ap = "BRAVIA 4K VH2._airplay._tcp.local"
+    let bravia_ap_pkt = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(1u16, 3u16),
+        questions: [],
+        answers: [rec_ptr("_airplay._tcp.local", bravia_ap)],
+        authorities: [],
+        additionals: [
+            rec_srv(bravia_ap, 7000u16, "BRAVIA-4K-VH2.local"),
+            rec_txt(bravia_ap, [
+                "deviceid=AA:BB:CC:DD:EE:FF",
+                "features=0x7F8AD0,0x18BCF46",
+                "flags=0x244",
+                "model=BRAVIA 4K VH2",
+                "manufacturer=Sony",
+                "srcvers=377.40.00",
+            ]),
+            rec_a("bravia-4k-vh2.local", [192u8, 168u8, 8u8, 113u8]),
+        ],
+    })?
+    collector.ingest(bravia_ap_pkt.view_of(), "192.168.8.113")
+
+    // 3. Apple TV 4K (AppleTV14,1) split across two packets
+    let atv_inst = "Living Room Apple TV._airplay._tcp.local"
+    let atv_pkt1 = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(1u16, 0u16),
+        questions: [],
+        answers: [rec_ptr("_airplay._tcp.local", atv_inst)],
+        authorities: [],
+        additionals: [],
+    })?
+    let atv_pkt2 = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(2u16, 1u16),
+        questions: [],
+        answers: [
+            rec_srv(atv_inst, 7000u16, "Apple-TV.local"),
+            rec_txt(atv_inst, [
+                "deviceid=11:22:33:44:55:66",
+                "model=AppleTV14,1",
+                "features=0x4A7FDFD5,0xBC155FDE",
+                "flags=0x18404",
+            ]),
+        ],
+        authorities: [],
+        additionals: [rec_a("apple-tv.local", [192u8, 168u8, 8u8, 135u8])],
+    })?
+    collector.ingest(atv_pkt1.view_of(), "192.168.8.135")
+    collector.ingest(atv_pkt2.view_of(), "192.168.8.135")
+
+    // 4. Audio-only HomePod (must NOT be skipped; airplay_features shows video_v1/video_v2 false)
+    let hp_inst = "Kitchen HomePod._airplay._tcp.local"
+    let hp_pkt = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(1u16, 2u16),
+        questions: [],
+        answers: [rec_ptr("_airplay._tcp.local", hp_inst)],
+        authorities: [],
+        additionals: [
+            rec_srv(hp_inst, 7000u16, "Kitchen-HomePod.local"),
+            rec_txt(hp_inst, [
+                "deviceid=99:88:77:66:55:44",
+                "model=AudioAccessory5,1",
+                "features=0x4A7FCA00,0x3C354BD0",
+                "flags=0x18644",
+            ]),
+        ],
+    })?
+    // No A record for HomePod: falls back to packet source_ip.
+    collector.ingest(hp_pkt.view_of(), "192.168.8.140")
+
+    // Malformed packet is silently ignored.
+    let garbage: [u8; 4] = [0xFFu8, 0x00u8, 0x12u8, 0x34u8]
+    collector.ingest(garbage, "192.168.8.1")
+
+    let devices = collector.devices()
+    assert devices.len() == 4u64
+
+    // Check Google Cast device
+    let cast = devices[0]
+    assert cast.protocol == .GoogleCast
+    assert cast.name == "Living Room TV"
+    assert cast.model == "BRAVIA 4K VH2"
+    assert cast.id == "0123456789abcdef0123456789abcdef"
+    assert cast.host == "192.168.8.113"
+    assert cast.port == 8009u16
+    assert cast.airplay_features == .None
+
+    // Check Sony Bravia AirPlay
+    let bravia = devices[1]
+    assert bravia.protocol == .AirPlay
+    assert bravia.name == "BRAVIA 4K VH2"
+    assert bravia.model == "BRAVIA 4K VH2"
+    assert bravia.manufacturer == "Sony"
+    assert bravia.id == "AA:BB:CC:DD:EE:FF"
+    assert bravia.host == "192.168.8.113"
+    assert bravia.port == 7000u16
+    let .Some(bf) = bravia.airplay_features else { assert false; return }
+    assert bf.hls
+    assert bf.unified_media_control
+    assert bf.transient_pairing
+    assert bf.video_v2
+    assert bf.one_time_pairing
+    assert !bf.pin_required
+
+    // Check Apple TV AirPlay
+    let atv = devices[2]
+    assert atv.protocol == .AirPlay
+    assert atv.name == "Living Room Apple TV"
+    assert atv.model == "AppleTV14,1"
+    assert atv.id == "11:22:33:44:55:66"
+    assert atv.host == "192.168.8.135"
+    assert atv.port == 7000u16
+    let .Some(af) = atv.airplay_features else { assert false; return }
+    assert af.video_v1
+    assert af.hls
+
+    // Check HomePod audio-only AirPlay
+    let hp = devices[3]
+    assert hp.protocol == .AirPlay
+    assert hp.name == "Kitchen HomePod"
+    assert hp.model == "AudioAccessory5,1"
+    assert hp.host == "192.168.8.140"
+    assert hp.port == 7000u16
+    let .Some(hf) = hp.airplay_features else { assert false; return }
+    assert !hf.video_v1
+    assert !hf.video_v2
+}
+
+test "select_local_ip_for_peer prefers same /24 subnet and falls back to first address" {
+    let addrs: Vec<str> = ["10.0.0.5", "192.168.8.155", "172.17.0.1"]
+    assert select_local_ip_for_peer(addrs, "192.168.8.113") == .Some("192.168.8.155")
+    assert select_local_ip_for_peer(addrs, "192.168.1.50") == .Some("10.0.0.5")
+    assert select_local_ip_for_peer([], "192.168.8.113") == .None
+}
+
+test "MdnsCollector handles default ports, fallback names, and duplicate PTRs" {
+    let collector = MdnsCollector.new()
+    let inst = "Bedroom Speaker._googlecast._tcp.local"
+    let pkt = dns_wire.encode_message(dns_wire.DnsMessage {
+        header: mdns_response_header(2u16, 0u16),
+        questions: [],
+        answers: [
+            rec_ptr("_googlecast._tcp.local", inst),
+            rec_ptr("_GOOGLECAST._TCP.LOCAL", "bedroom speaker._googlecast._tcp.local"),
+        ],
+        authorities: [],
+        additionals: [],
+    })?
+    collector.ingest(pkt.view_of(), "192.168.8.199")
+
+    let devices = collector.devices()
+    assert devices.len() == 1u64
+    assert devices[0].name == "Bedroom Speaker"
+    assert devices[0].host == "192.168.8.199"
+    assert devices[0].port == 8009u16
+    assert devices[0].protocol == .GoogleCast
+}
+
+test "lan_ipv4_addrs filters loopback and link-local addresses" {
+    provide { std.sys.Net.Live } {
+        let addrs = lan_ipv4_addrs()
+        for a in addrs {
+            assert !a.starts_with("127.")
+            assert !a.starts_with("169.254.")
+            assert a != "0.0.0.0"
+        }
+    }
+}

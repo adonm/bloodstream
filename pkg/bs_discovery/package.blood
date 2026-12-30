@@ -1,0 +1,12 @@
+/// `bs_discovery`: pure-Blood LAN discovery for DLNA (SSDP), Google Cast (mDNS),
+/// and AirPlay (mDNS) using `std.sys.Net` and `dns_wire`.
+Package {
+    name: "bs_discovery"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+    test_caps: [.Clock, .Net]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "dns_wire", source: .Git { url: "https://github.com/tedin7/blood-dns-wire.git", tag: "v0.1.0" }, caps: [] }
+    ]
+}

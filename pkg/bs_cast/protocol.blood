@@ -1,0 +1,401 @@
+/// Pure CastV2 JSON message builders and status parsers (zero I/O).
+namespace bs_cast
+
+/// Running receiver application descriptor from `RECEIVER_STATUS`.
+@derive(Eq, Show)
+pub struct ReceiverApp {
+    pub app_id: str
+    pub session_id: str
+    pub transport_id: str
+    pub display_name: str
+}
+
+/// Parsed receiver status from `urn:x-cast:com.google.cast.receiver`.
+@derive(Eq, Show)
+pub struct ReceiverStatus {
+    pub app: Option<ReceiverApp> = .None
+    pub volume_level: Option<f64> = .None
+    pub muted: Option<bool> = .None
+}
+
+/// Parsed media status from `urn:x-cast:com.google.cast.media`.
+@derive(Eq, Show)
+pub struct MediaStatus {
+    pub media_session_id: i64
+    pub state: bs_core.PlaybackState
+    pub current_time: f64
+    pub duration: Option<f64> = .None
+    pub title: str
+}
+
+priv fn clamp_volume_level(level: f64) -> f64 {
+    if std.f64.is_nan(level) || level <= 0.0 { return 0.0 }
+    if std.f64.is_infinite(level) || level >= 1.0 { return 1.0 }
+    level
+}
+
+priv fn sanitize_nonneg_time(secs: f64) -> f64 {
+    if !std.f64.is_finite(secs) || secs < 0.0 { return 0.0 }
+    secs
+}
+
+priv fn subtitle_content_type(format: str) -> str {
+    let trimmed = bs_core.trim_ascii(format)
+    if trimmed.contains("/") { return trimmed }
+    if bs_core.eq_ascii_case(trimmed, "ttml") { return "application/ttml+xml" }
+    "text/vtt"
+}
+
+/// Builds a `CONNECT` message for `NS_CONNECTION`.
+pub fn json_connect() -> str {
+    let w = std.json.Writer.with_capacity(40)
+    w.begin_object()
+    w.field_str("type", "CONNECT")
+    w.key("origin")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `CLOSE` message for `NS_CONNECTION`.
+pub fn json_close() -> str {
+    let w = std.json.Writer.with_capacity(24)
+    w.begin_object()
+    w.field_str("type", "CLOSE")
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `PING` message for `NS_HEARTBEAT`.
+pub fn json_ping() -> str {
+    let w = std.json.Writer.with_capacity(24)
+    w.begin_object()
+    w.field_str("type", "PING")
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `PONG` message for `NS_HEARTBEAT`.
+pub fn json_pong() -> str {
+    let w = std.json.Writer.with_capacity(24)
+    w.begin_object()
+    w.field_str("type", "PONG")
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `GET_STATUS` message (used on both `NS_RECEIVER` and `NS_MEDIA`).
+pub fn json_get_status(req_id: u64) -> str {
+    let w = std.json.Writer.with_capacity(48)
+    w.begin_object()
+    w.field_str("type", "GET_STATUS")
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `LAUNCH` message for `NS_RECEIVER`.
+pub fn json_launch(req_id: u64, app_id: str) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("type", "LAUNCH")
+    w.field_str("appId", app_id)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an application `STOP` message for `NS_RECEIVER`.
+pub fn json_stop_app(req_id: u64, session_id: str) -> str {
+    let w = std.json.Writer.with_capacity(72)
+    w.begin_object()
+    w.field_str("type", "STOP")
+    w.field_str("sessionId", session_id)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `SET_VOLUME` level message for `NS_RECEIVER` (`level` clamped to `0.0..=1.0`).
+pub fn json_set_volume(req_id: u64, level: f64) -> str {
+    let clamped = clamp_volume_level(level)
+    let w = std.json.Writer.with_capacity(72)
+    w.begin_object()
+    w.field_str("type", "SET_VOLUME")
+    w.key("volume")
+    w.begin_object()
+    w.field_f64("level", clamped)
+    w.end_object()
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `SET_VOLUME` mute toggle message for `NS_RECEIVER`.
+pub fn json_set_mute(req_id: u64, muted: bool) -> str {
+    let w = std.json.Writer.with_capacity(72)
+    w.begin_object()
+    w.field_str("type", "SET_VOLUME")
+    w.key("volume")
+    w.begin_object()
+    w.field_bool("muted", muted)
+    w.end_object()
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `LOAD` message for `NS_MEDIA`, including subtitle `tracks` and `activeTrackIds`
+/// when `item.subtitles` is non-empty.
+pub fn json_media_load(req_id: u64, item: bs_core.MediaItem) -> str {
+    let content_type = if item.content_type.is_empty() { "video/mp4" } else { item.content_type }
+    let start_time = sanitize_nonneg_time(item.start_position_secs)
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("type", "LOAD")
+    w.field_u64("requestId", req_id)
+    w.field_bool("autoplay", true)
+    w.field_f64("currentTime", start_time)
+    w.key("media")
+    w.begin_object()
+    w.field_str("contentId", item.url)
+    w.field_str("contentType", content_type)
+    w.field_str("streamType", "BUFFERED")
+    if item.duration_secs is .Some(dur) && std.f64.is_finite(dur) && dur > 0.0 {
+        w.field_f64("duration", dur)
+    }
+    w.key("metadata")
+    w.begin_object()
+    w.field_u64("metadataType", 0)
+    w.field_str("title", item.title)
+    w.end_object()
+    if !item.subtitles.is_empty() {
+        w.key("tracks")
+        w.begin_array()
+        for i in 0..item.subtitles.len() {
+            let sub = item.subtitles[i]
+            let track_id = i + 1
+            let name = if sub.label.is_empty() { "Subtitle $track_id" } else { sub.label }
+            let lang = if sub.language.is_empty() { "en" } else { sub.language }
+            w.begin_object()
+            w.field_u64("trackId", track_id)
+            w.field_str("type", "TEXT")
+            w.field_str("subtype", "SUBTITLES")
+            w.field_str("trackContentId", sub.url)
+            w.field_str("trackContentType", subtitle_content_type(sub.format))
+            w.field_str("name", name)
+            w.field_str("language", lang)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    if !item.subtitles.is_empty() {
+        w.key("activeTrackIds")
+        w.begin_array()
+        w.u64(1)
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `PLAY` message for `NS_MEDIA`.
+pub fn json_media_play(req_id: u64, media_session_id: i64) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("type", "PLAY")
+    w.field_i64("mediaSessionId", media_session_id)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `PAUSE` message for `NS_MEDIA`.
+pub fn json_media_pause(req_id: u64, media_session_id: i64) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("type", "PAUSE")
+    w.field_i64("mediaSessionId", media_session_id)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `STOP` message for `NS_MEDIA`.
+pub fn json_media_stop(req_id: u64, media_session_id: i64) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("type", "STOP")
+    w.field_i64("mediaSessionId", media_session_id)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `SEEK` message for `NS_MEDIA`.
+pub fn json_media_seek(req_id: u64, media_session_id: i64, current_time: f64) -> str {
+    let pos = sanitize_nonneg_time(current_time)
+    let w = std.json.Writer.with_capacity(80)
+    w.begin_object()
+    w.field_str("type", "SEEK")
+    w.field_i64("mediaSessionId", media_session_id)
+    w.field_f64("currentTime", pos)
+    w.field_u64("requestId", req_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_json_opt(json_text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(json_text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Extracts the top-level `"type"` string from a CastV2 JSON message.
+pub fn parse_message_type(json_text: str) -> Option<str> {
+    let .Some(root) = parse_json_opt(json_text) else { return .None }
+    let .Some(ty) = root.get_view("type") else { return .None }
+    ty.as_str()
+}
+
+/// Extracts the top-level `"requestId"` unsigned integer from a CastV2 JSON message.
+pub fn parse_request_id(json_text: str) -> Option<u64> {
+    let .Some(root) = parse_json_opt(json_text) else { return .None }
+    let .Some(rid) = root.get_view("requestId") else { return .None }
+    rid.as_u64()
+}
+
+priv fn parse_receiver_app_value(v: view std.json.Value) -> Option<ReceiverApp> {
+    let .Some(app_id_v) = v.get_view("appId") else { return .None }
+    let .Some(app_id) = app_id_v.as_str() else { return .None }
+    let .Some(session_id_v) = v.get_view("sessionId") else { return .None }
+    let .Some(session_id) = session_id_v.as_str() else { return .None }
+    let .Some(transport_id_v) = v.get_view("transportId") else { return .None }
+    let .Some(transport_id) = transport_id_v.as_str() else { return .None }
+    let display_name: str = match v.get_view("displayName") {
+        .Some(dn) => dn.as_str() ?? "",
+        .None => "",
+    }
+    .Some(ReceiverApp { app_id, session_id, transport_id, display_name })
+}
+
+priv fn parse_receiver_status_preferred(json_text: str, prefer_app_id: str) -> Option<ReceiverStatus> {
+    let .Some(root) = parse_json_opt(json_text) else { return .None }
+    if root.get_view("type") is .Some(ty) {
+        if ty.as_str() != .Some("RECEIVER_STATUS") { return .None }
+    }
+    let .Some(status) = root.get_view("status") else { return .None }
+    if !status.is_object() { return .None }
+
+    let volume_level: Option<f64> = .None
+    let muted: Option<bool> = .None
+    if status.get_view("volume") is .Some(vol) && vol.is_object() {
+        if vol.get_view("level") is .Some(lv) {
+            volume_level = lv.as_f64()
+        }
+        if vol.get_view("muted") is .Some(mv) {
+            muted = mv.as_bool()
+        }
+    }
+
+    let first_app: Option<ReceiverApp> = .None
+    let matched_app: Option<ReceiverApp> = .None
+    if status.get_view("applications") is .Some(apps) && apps.is_array() {
+        for i in 0..apps.len() {
+            let .Some(entry) = apps.at_view(i) else { continue }
+            let .Some(app) = parse_receiver_app_value(entry) else { continue }
+            if matched_app is .None && app.app_id == prefer_app_id {
+                matched_app = .Some(app)
+            } else if first_app is .None {
+                first_app = .Some(app)
+            }
+        }
+    }
+    let chosen_app: Option<ReceiverApp> = match matched_app {
+        .Some(a) => .Some(a),
+        .None => first_app,
+    }
+
+    .Some(ReceiverStatus {
+        app: chosen_app,
+        volume_level,
+        muted,
+    })
+}
+
+/// Parses a `RECEIVER_STATUS` JSON message (preferring `DEFAULT_MEDIA_RECEIVER_APP_ID` when
+/// multiple applications are listed, otherwise returning the first running application).
+pub fn parse_receiver_status(json_text: str) -> Option<ReceiverStatus> {
+    parse_receiver_status_preferred(json_text, DEFAULT_MEDIA_RECEIVER_APP_ID)
+}
+
+priv fn parse_player_state(state_text: str) -> bs_core.PlaybackState {
+    if bs_core.eq_ascii_case(state_text, "PLAYING") { return .Playing }
+    if bs_core.eq_ascii_case(state_text, "PAUSED") { return .Paused }
+    if bs_core.eq_ascii_case(state_text, "BUFFERING") || bs_core.eq_ascii_case(state_text, "LOADING") {
+        return .Buffering
+    }
+    if bs_core.eq_ascii_case(state_text, "IDLE") { return .Idle }
+    .Unknown
+}
+
+/// Parses a `MEDIA_STATUS` JSON message, returning `.None` when the status array is absent or empty.
+pub fn parse_media_status(json_text: str) -> Option<MediaStatus> {
+    let .Some(root) = parse_json_opt(json_text) else { return .None }
+    if root.get_view("type") is .Some(ty) {
+        if ty.as_str() != .Some("MEDIA_STATUS") { return .None }
+    }
+    let .Some(status_list) = root.get_view("status") else { return .None }
+    if !status_list.is_array() || status_list.len() == 0 { return .None }
+    let .Some(entry) = status_list.at_view(0) else { return .None }
+    if !entry.is_object() { return .None }
+
+    let .Some(msid_v) = entry.get_view("mediaSessionId") else { return .None }
+    let .Some(media_session_id) = msid_v.as_i64() else { return .None }
+
+    let state: bs_core.PlaybackState = match entry.get_view("playerState") {
+        .Some(ps) => match ps.as_str() {
+            .Some(s) => parse_player_state(s),
+            .None => .Unknown,
+        },
+        .None => .Unknown,
+    }
+
+    let current_time: f64 = match entry.get_view("currentTime") {
+        .Some(ct) => ct.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+
+    let duration: Option<f64> = .None
+    let title: str = ""
+    if entry.get_view("media") is .Some(media) && media.is_object() {
+        if media.get_view("duration") is .Some(dv) {
+            duration = dv.as_f64()
+        }
+        if media.get_view("metadata") is .Some(meta) && meta.is_object() {
+            if meta.get_view("title") is .Some(tv) {
+                title = tv.as_str() ?? ""
+            }
+        }
+    }
+
+    .Some(MediaStatus {
+        media_session_id,
+        state,
+        current_time,
+        duration,
+        title,
+    })
+}
+
+/// Returns `true` when `json_text` is a valid `MEDIA_STATUS` message with an empty `status` array.
+priv fn is_empty_media_status(json_text: str) -> bool {
+    let .Some(root) = parse_json_opt(json_text) else { return false }
+    if root.get_view("type") is .Some(ty) {
+        if ty.as_str() != .Some("MEDIA_STATUS") { return false }
+    } else {
+        return false
+    }
+    let .Some(status_list) = root.get_view("status") else { return false }
+    status_list.is_array() && status_list.len() == 0
+}

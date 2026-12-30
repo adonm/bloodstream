@@ -1,0 +1,771 @@
+/// HAP credentials, HKDF-SHA512 key derivation, RFC 7539 / HAP §5.2.2 framed
+/// ChaCha20-Poly1305 cipher, and Pair-Setup / Pair-Verify cryptographic steps.
+namespace bs_airplay
+
+/// Maximum plaintext bytes per HAP encrypted frame (HAP R2 §5.2.2).
+pub const HAP_FRAME_MAX_LEN: u64 = 1024
+/// Poly1305 authentication tag length appended to every HAP frame.
+pub const HAP_TAG_LEN: u64 = 16
+/// Fixed SRP PIN used for HAP transient pairing (`X-Apple-HKP: 4`).
+pub const TRANSIENT_PAIRING_PIN: str = "3939"
+
+/// Persistent Ed25519 credentials produced by HAP PIN Pair-Setup and reused by
+/// subsequent Pair-Verify sessions.
+@derive(Eq, Show)
+pub struct HapCredentials {
+    pub client_id: str
+    pub client_private_key: [u8; 32]
+    pub client_public_key: [u8; 32]
+    pub server_id: str
+    pub server_public_key: [u8; 32]
+}
+
+@derive(std.Json)
+priv struct HapCredentialsJson {
+    client_id: str
+    client_private_key: str
+    client_public_key: str
+    server_id: str
+    server_public_key: str
+}
+
+/// Decodes a 64-character hex string into a fixed 32-byte key array.
+priv fn decode_hex_key32(hex: str, label: str) -> [u8; 32] fails { bs_core.StreamError } {
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(hex, mut out) catch {
+        std.Malformed => fail .InvalidInput("invalid hex encoding for $label")
+    }
+    if n != 32 {
+        fail .InvalidInput("$label must decode to 32 bytes (got $n)")
+    }
+    out
+}
+
+/// Copies a slice of length 32 into a `[u8; 32]` array.
+priv fn slice_to_key32(bytes: [u8], label: str) -> [u8; 32] fails { bs_core.StreamError } {
+    if bytes.len() != 32 {
+        fail .Protocol("$label must be 32 bytes (got ${bytes.len()})")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+/// Copies a `[u8; 32]` array into an owned `Vec<u8>`.
+priv fn key32_to_vec(k: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        v.push(k[i])
+    }
+    v
+}
+
+/// Copies a `[u8; 64]` array into an owned `Vec<u8>`.
+priv fn bytes64_to_vec(b: [u8; 64]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64 {
+        v.push(b[i])
+    }
+    v
+}
+
+/// Serializes persistent [[HapCredentials]] to JSON with hex-encoded keys.
+pub fn HapCredentials.to_json_str(c: HapCredentials) -> str {
+    let wire = HapCredentialsJson {
+        client_id: c.client_id.clone(),
+        client_private_key: std.enc.hex_32(c.client_private_key),
+        client_public_key: std.enc.hex_32(c.client_public_key),
+        server_id: c.server_id.clone(),
+        server_public_key: std.enc.hex_32(c.server_public_key),
+    }
+    std.json.encode(wire)
+}
+
+/// Parses [[HapCredentials]] previously produced by [[HapCredentials.to_json_str]].
+pub fn HapCredentials.from_json_str(text: str) -> HapCredentials fails { bs_core.StreamError } {
+    let wire: HapCredentialsJson = std.json.decode<HapCredentialsJson>(text) catch {
+        b => fail .InvalidInput("invalid HapCredentials JSON: ${b.format()}")
+    }
+    HapCredentials {
+        client_id: wire.client_id,
+        client_private_key: decode_hex_key32(wire.client_private_key, "client_private_key")?,
+        client_public_key: decode_hex_key32(wire.client_public_key, "client_public_key")?,
+        server_id: wire.server_id,
+        server_public_key: decode_hex_key32(wire.server_public_key, "server_public_key")?,
+    }
+}
+
+/// Derives `len` key bytes via HKDF-SHA512 (`extract` + `expand`).
+pub fn hkdf_sha512(
+    ikm: [u8],
+    salt: [u8],
+    info: [u8],
+    len: u64,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let prk = std.crypto.hkdf_sha512_extract(salt, ikm)
+    std.crypto.hkdf_sha512_expand(prk, info, len) catch {
+        e => fail .Protocol("HKDF-SHA512 expand failed: $e")
+    }
+}
+
+/// Derives a 32-byte key via HKDF-SHA512 with UTF-8 salt and info labels.
+pub fn hkdf_sha512_32(
+    ikm: [u8],
+    salt: str,
+    info: str,
+) -> [u8; 32] fails { bs_core.StreamError } {
+    let prk = std.crypto.hkdf_sha512_extract(std.bytes.of_str(salt), ikm)
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha512_expand_into(prk, std.bytes.of_str(info), mut out) catch {
+        e => fail .Protocol("HKDF-SHA512 expand failed: $e")
+    }
+    out
+}
+
+/// Derives `(write_key, read_key)` for the HAP encrypted control channel.
+pub fn derive_hap_control_keys(
+    shared_secret: [u8],
+) -> ([u8; 32], [u8; 32]) fails { bs_core.StreamError } {
+    let write_key = hkdf_sha512_32(shared_secret, "Control-Salt", "Control-Write-Encryption-Key")?
+    let read_key = hkdf_sha512_32(shared_secret, "Control-Salt", "Control-Read-Encryption-Key")?
+    (write_key, read_key)
+}
+
+/// Derives `(write_key, read_key)` for the AirPlay 2 event channel (reversed
+/// relative to the control channel because the receiver initiates requests).
+pub fn derive_hap_event_keys(
+    shared_secret: [u8],
+) -> ([u8; 32], [u8; 32]) fails { bs_core.StreamError } {
+    let write_key = hkdf_sha512_32(shared_secret, "Events-Salt", "Events-Read-Encryption-Key")?
+    let read_key = hkdf_sha512_32(shared_secret, "Events-Salt", "Events-Write-Encryption-Key")?
+    (write_key, read_key)
+}
+
+/// Builds a 12-byte HAP frame nonce: 4 zero bytes followed by an 8-byte LE counter.
+pub fn hap_counter_nonce(counter: u64) -> [u8; 12] {
+    [
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        (counter & 0xFFu64).to_u8(),
+        ((counter >> 8) & 0xFFu64).to_u8(),
+        ((counter >> 16) & 0xFFu64).to_u8(),
+        ((counter >> 24) & 0xFFu64).to_u8(),
+        ((counter >> 32) & 0xFFu64).to_u8(),
+        ((counter >> 40) & 0xFFu64).to_u8(),
+        ((counter >> 48) & 0xFFu64).to_u8(),
+        ((counter >> 56) & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Left-zero-pads a HAP pairing nonce label (e.g. `"PS-Msg05"`, `"PV-Msg02"`) to 12 bytes.
+pub fn hap_pad_nonce(label: str) -> [u8; 12] fails { bs_core.StreamError } {
+    let raw = std.bytes.of_str(label)
+    if raw.len() > 12 {
+        fail .InvalidInput("HAP nonce label exceeds 12 bytes: '$label'")
+    }
+    let out: [u8; 12] = [0u8; 12]
+    let offset = 12 - raw.len()
+    for i in 0..raw.len() {
+        out[offset + i] = raw[i]
+    }
+    out
+}
+
+/// Encrypts `plain` with ChaCha20-Poly1305 and empty AAD, returning `ciphertext || tag16`.
+priv fn hap_aead_seal(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    plain: [u8],
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let aad: [u8; 0] = []
+    let out = std.bytes.Bytes.with_capacity(plain.len() + HAP_TAG_LEN)
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out) catch {
+        e => fail .Auth("HAP ChaCha20-Poly1305 seal failed: $e")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decrypts `sealed` (`ciphertext || tag16`) with ChaCha20-Poly1305 and empty AAD.
+priv fn hap_aead_open(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    sealed: [u8],
+) -> Vec<u8> fails { bs_core.StreamError } {
+    if sealed.len() < HAP_TAG_LEN {
+        fail .Auth("HAP encrypted payload shorter than 16-byte tag")
+    }
+    let aad: [u8; 0] = []
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - HAP_TAG_LEN)
+    std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out) catch {
+        _ => fail .Auth("HAP ChaCha20-Poly1305 authentication failed")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// HAP encrypted socket framing layer (RFC 7539 / HAP R2 §5.2.2).
+///
+/// Each wire frame is `[len_lo, len_hi] || AEAD(key, 0000||le64(nonce), aad=[len_lo,len_hi], chunk)`
+/// with chunks of at most 1024 plaintext bytes.
+pub struct HapCipher {
+    pub write_key: [u8; 32]
+    pub read_key: [u8; 32]
+    pub write_nonce: u64
+    pub read_nonce: u64
+}
+
+/// Constructs a [[HapCipher]] with zeroed nonce counters.
+pub fn HapCipher.new(write_key: [u8; 32], read_key: [u8; 32]) -> HapCipher {
+    HapCipher {
+        write_key,
+        read_key,
+        write_nonce: 0u64,
+        read_nonce: 0u64,
+    }
+}
+
+/// Derives control-channel keys from `shared_secret` and constructs a [[HapCipher]].
+pub fn HapCipher.from_shared_secret(
+    shared_secret: [u8],
+) -> HapCipher fails { bs_core.StreamError } {
+    let (write_key, read_key) = derive_hap_control_keys(shared_secret)?
+    HapCipher.new(write_key, read_key)
+}
+
+/// Encrypts `plain` into one or more `<= 1024`-byte HAP frames, incrementing
+/// `c.write_nonce` once per frame.
+pub fn HapCipher.encrypt(mut c: HapCipher, plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + ((plain.len() / HAP_FRAME_MAX_LEN) + 1) * 18)
+    let offset: u64 = 0
+    while offset < plain.len() {
+        let rem = plain.len() - offset
+        let chunk_len = if rem > HAP_FRAME_MAX_LEN { HAP_FRAME_MAX_LEN } else { rem }
+        let aad: [u8; 2] = [
+            (chunk_len & 0xFFu64).to_u8(),
+            ((chunk_len >> 8) & 0xFFu64).to_u8(),
+        ]
+        let nonce = hap_counter_nonce(c.write_nonce)
+        c.write_nonce += 1
+        out.push_byte(aad[0])
+        out.push_byte(aad[1])
+        std.crypto.chacha20_poly1305_seal(
+            c.write_key,
+            nonce,
+            aad,
+            plain[offset..offset + chunk_len],
+            mut out,
+        ) catch {
+            // `chunk_len <= 1024` is always far below RFC 8439's 256 GiB cap.
+            std.crypto.AeadSealError.InputTooLong => break
+        }
+        offset += chunk_len
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decrypts every complete HAP frame at the front of `wire_buf` into `plain_out`,
+/// consumes the decrypted frame bytes from `wire_buf`, increments `c.read_nonce`
+/// per frame, and returns the total number of plaintext bytes appended.
+pub fn HapCipher.decrypt_into(
+    mut c: HapCipher,
+    mut wire_buf: std.bytes.Bytes,
+    mut plain_out: std.bytes.Bytes,
+) -> u64 fails { bs_core.StreamError } {
+    let total_plain: u64 = 0
+    while wire_buf.len() >= 2 {
+        let lo = wire_buf.byte(0)
+        let hi = wire_buf.byte(1)
+        let block_len = lo.to_u64() | (hi.to_u64() << 8)
+        let frame_len = 2 + block_len + HAP_TAG_LEN
+        if wire_buf.len() < frame_len {
+            break
+        }
+        let aad: [u8; 2] = [lo, hi]
+        let nonce = hap_counter_nonce(c.read_nonce)
+        std.crypto.chacha20_poly1305_open(
+            c.read_key,
+            nonce,
+            aad,
+            wire_buf.view_of()[2..frame_len],
+            mut plain_out,
+        ) catch {
+            _ => fail .Auth("HAP frame decryption failed (invalid authentication tag)")
+        }
+        c.read_nonce += 1
+        wire_buf.consume(frame_len)
+        total_plain += block_len
+    }
+    total_plain
+}
+
+// ---------------------------------------------------------------------------
+// Pair-Setup M1-M6 cryptographic state machine (transient + PIN)
+// ---------------------------------------------------------------------------
+
+/// Checks a decoded TLV8 response for `TAG_ERROR` and fails with `StreamError.Auth`.
+priv fn check_tlv_error(items: Vec<TlvItem>, step: str) fails { bs_core.StreamError } {
+    if tlv8_get_u8(items, TAG_ERROR) is .Some(code) {
+        fail .Auth("HAP $step failed with ${tlv8_error_name(code)} ($code)")
+    }
+}
+
+/// Decoded Pair-Setup M2 challenge from the receiver.
+pub struct PairSetupM2 {
+    pub salt: Vec<u8>
+    pub server_public_key: Vec<u8>
+}
+
+/// Client state held across Pair-Setup M3 -> M6.
+pub struct PairSetupClientState {
+    pub srp: SrpClient
+    pub client_ed25519_seed: [u8; 32]
+    pub client_ed25519_public: [u8; 32]
+}
+
+/// Builds Pair-Setup M1 TLV8 bytes.
+/// Set `transient = true` to include `TAG_FLAGS = 0x10` (AirPlay 2 transient pairing).
+pub fn pair_setup_build_m1(transient: bool) -> Vec<u8> {
+    let items: Vec<TlvItem> = [
+        tlv8_item_u8(TAG_METHOD, METHOD_PAIR_SETUP),
+        tlv8_item_u8(TAG_STATE, 0x01u8),
+    ]
+    if transient {
+        items.push(tlv8_item_u8(TAG_FLAGS, FLAG_TRANSIENT))
+    }
+    tlv8_encode(items)
+}
+
+/// Parses Pair-Setup M2 TLV8 bytes, extracting the 16-byte SRP salt and server public key `B`.
+pub fn pair_setup_parse_m2(m2_bytes: [u8]) -> PairSetupM2 fails { bs_core.StreamError } {
+    let items = tlv8_decode(m2_bytes)?
+    check_tlv_error(items, "pair-setup M2")?
+    let .Some(salt) = tlv8_get(items, TAG_SALT) else {
+        fail .Auth("HAP pair-setup M2 missing salt")
+    }
+    let .Some(server_public_key) = tlv8_get(items, TAG_PUBLIC_KEY) else {
+        fail .Auth("HAP pair-setup M2 missing server public key")
+    }
+    PairSetupM2 { salt, server_public_key }
+}
+
+/// Runs Pair-Setup M2 -> M3 with explicit client SRP private key and Ed25519 seed.
+pub fn pair_setup_step_m3_with_keys(
+    m2: PairSetupM2,
+    pin: str,
+    srp_private_a: [u8],
+    ed25519_seed: [u8; 32],
+) -> (PairSetupClientState, Vec<u8>) fails { bs_core.StreamError } {
+    let (srp, client_pub_a) = SrpClient.start_with_private(srp_private_a)?
+    let proof_m1 = srp.compute_proof(m2.server_public_key, m2.salt, pin)?
+    let client_ed25519_public = std.crypto.ed25519_public(ed25519_seed)
+    let m3_tlv = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x03u8),
+        tlv8_item(TAG_PUBLIC_KEY, client_pub_a),
+        tlv8_item(TAG_PROOF, bytes64_to_vec(proof_m1)),
+    ])
+    let state = PairSetupClientState {
+        srp,
+        client_ed25519_seed: ed25519_seed,
+        client_ed25519_public,
+    }
+    (state, m3_tlv)
+}
+
+/// Runs Pair-Setup M2 -> M3 using fresh OS randomness for SRP `a` and Ed25519 identity.
+pub fn pair_setup_step_m3(
+    m2: PairSetupM2,
+    pin: str,
+) -> (PairSetupClientState, Vec<u8>) needs { std.sys.Random } fails { bs_core.StreamError } {
+    let srp_private_a = std.sys.Random.bytes(32) catch {
+        e => fail .Auth("HAP pair-setup RNG failed: errno ${e.code}")
+    }
+    let ed25519_seed = std.crypto.ed25519_keygen() catch {
+        e => fail .Auth("HAP pair-setup Ed25519 keygen failed: errno ${e.code}")
+    }
+    pair_setup_step_m3_with_keys(m2, pin, srp_private_a, ed25519_seed)?
+}
+
+/// Verifies Pair-Setup M4 accessory SRP proof (`TAG_PROOF`) and returns the
+/// 64-byte SRP shared key `K`. Transient pairing stops here and keys [[HapCipher]] from `K`.
+pub fn pair_setup_verify_m4(
+    state: PairSetupClientState,
+    m4_bytes: [u8],
+) -> [u8; 64] fails { bs_core.StreamError } {
+    let items = tlv8_decode(m4_bytes)?
+    check_tlv_error(items, "pair-setup M4")?
+    let .Some(proof) = tlv8_get(items, TAG_PROOF) else {
+        fail .Auth("HAP pair-setup M4 missing accessory proof")
+    }
+    if !state.srp.verify_server_proof(proof) {
+        fail .Auth("HAP pair-setup M4 accessory proof verification failed")
+    }
+    state.srp.shared_key
+}
+
+/// Builds Pair-Setup M5 TLV8 carrying the client's encrypted Ed25519 identity and signature.
+pub fn pair_setup_build_m5(
+    state: PairSetupClientState,
+    client_id: str,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let sign_key = hkdf_sha512_32(
+        state.srp.shared_key,
+        "Pair-Setup-Controller-Sign-Salt",
+        "Pair-Setup-Controller-Sign-Info",
+    )?
+    let client_id_bytes = std.bytes.of_str(client_id)
+    let info_buf = std.bytes.Bytes.with_capacity(32 + client_id_bytes.len() + 32)
+    info_buf.push_bytes(sign_key)
+    info_buf.push_bytes(client_id_bytes)
+    info_buf.push_bytes(state.client_ed25519_public)
+
+    let sig = std.crypto.ed25519_sign_bytes(state.client_ed25519_seed, info_buf.view_of())
+    let sub_tlv = tlv8_encode([
+        tlv8_item(TAG_IDENTIFIER, client_id_bytes),
+        tlv8_item(TAG_PUBLIC_KEY, key32_to_vec(state.client_ed25519_public)),
+        tlv8_item(TAG_SIGNATURE, bytes64_to_vec(sig)),
+    ])
+    let enc_key = hkdf_sha512_32(
+        state.srp.shared_key,
+        "Pair-Setup-Encrypt-Salt",
+        "Pair-Setup-Encrypt-Info",
+    )?
+    let encrypted = hap_aead_seal(enc_key, hap_pad_nonce("PS-Msg05")?, sub_tlv)?
+    tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x05u8),
+        tlv8_item(TAG_ENCRYPTED_DATA, encrypted),
+    ])
+}
+
+/// Decrypts and verifies Pair-Setup M6, returning persistent [[HapCredentials]].
+pub fn pair_setup_finish_m6(
+    state: PairSetupClientState,
+    client_id: str,
+    m6_bytes: [u8],
+) -> HapCredentials fails { bs_core.StreamError } {
+    let items = tlv8_decode(m6_bytes)?
+    check_tlv_error(items, "pair-setup M6")?
+    let .Some(encrypted) = tlv8_get(items, TAG_ENCRYPTED_DATA) else {
+        fail .Auth("HAP pair-setup M6 missing encrypted data")
+    }
+    let dec_key = hkdf_sha512_32(
+        state.srp.shared_key,
+        "Pair-Setup-Encrypt-Salt",
+        "Pair-Setup-Encrypt-Info",
+    )?
+    let plain = hap_aead_open(dec_key, hap_pad_nonce("PS-Msg06")?, encrypted)?
+    let sub = tlv8_decode(plain)?
+    let .Some(server_id_bytes) = tlv8_get(sub, TAG_IDENTIFIER) else {
+        fail .Auth("HAP pair-setup M6 sub-TLV missing identifier")
+    }
+    let .Some(server_pub_bytes) = tlv8_get(sub, TAG_PUBLIC_KEY) else {
+        fail .Auth("HAP pair-setup M6 sub-TLV missing public key")
+    }
+    let .Some(server_sig) = tlv8_get(sub, TAG_SIGNATURE) else {
+        fail .Auth("HAP pair-setup M6 sub-TLV missing signature")
+    }
+    let server_public_key = slice_to_key32(server_pub_bytes, "server Ed25519 public key")?
+    let server_id = std.text.from_utf8(server_id_bytes) catch {
+        std.Malformed => fail .Auth("HAP pair-setup M6 server identifier is not valid UTF-8")
+    }
+
+    let acc_sign_key = hkdf_sha512_32(
+        state.srp.shared_key,
+        "Pair-Setup-Accessory-Sign-Salt",
+        "Pair-Setup-Accessory-Sign-Info",
+    )?
+    let acc_info = std.bytes.Bytes.with_capacity(32 + server_id_bytes.len() + 32)
+    acc_info.push_bytes(acc_sign_key)
+    acc_info.push_bytes(server_id_bytes)
+    acc_info.push_bytes(server_public_key)
+
+    let check = std.crypto.ed25519_verify_bytes(server_public_key, acc_info.view_of(), server_sig)
+    if check != .Valid {
+        fail .Auth("HAP pair-setup M6 accessory signature verification failed")
+    }
+
+    HapCredentials {
+        client_id: client_id.clone(),
+        client_private_key: state.client_ed25519_seed,
+        client_public_key: state.client_ed25519_public,
+        server_id,
+        server_public_key,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pair-Verify M1-M4 cryptographic state machine (client + server test helpers)
+// ---------------------------------------------------------------------------
+
+/// Client state held across Pair-Verify M1 -> M4.
+pub struct PairVerifyClientState {
+    pub ephemeral_secret: [u8; 32]
+    pub ephemeral_public: [u8; 32]
+    pub shared_secret: [u8; 32]
+    pub session_key: [u8; 32]
+}
+
+/// Starts Pair-Verify M1 with an explicit 32-byte X25519 ephemeral secret.
+pub fn pair_verify_start_with_secret(
+    ephemeral_secret: [u8; 32],
+) -> (PairVerifyClientState, Vec<u8>) {
+    let ephemeral_public = std.crypto.x25519_public(ephemeral_secret)
+    let m1 = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x01u8),
+        tlv8_item(TAG_PUBLIC_KEY, key32_to_vec(ephemeral_public)),
+    ])
+    let state = PairVerifyClientState {
+        ephemeral_secret,
+        ephemeral_public,
+        shared_secret: [0u8; 32],
+        session_key: [0u8; 32],
+    }
+    (state, m1)
+}
+
+/// Starts Pair-Verify M1 using fresh OS randomness for the ephemeral X25519 key.
+pub fn pair_verify_start() -> (PairVerifyClientState, Vec<u8>) needs { std.sys.Random } fails { bs_core.StreamError } {
+    let rand_bytes = std.sys.Random.bytes(32) catch {
+        e => fail .Auth("HAP pair-verify RNG failed: errno ${e.code}")
+    }
+    let secret = slice_to_key32(rand_bytes, "X25519 ephemeral secret")?
+    pair_verify_start_with_secret(secret)
+}
+
+/// Processes Pair-Verify M2 (X25519 ECDH, ChaCha20-Poly1305 decrypt, Ed25519
+/// server verification) and builds Pair-Verify M3 encrypted client proof.
+pub fn pair_verify_step_m2_to_m3(
+    mut state: PairVerifyClientState,
+    m2_bytes: [u8],
+    creds: HapCredentials,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    let items = tlv8_decode(m2_bytes)?
+    check_tlv_error(items, "pair-verify M2")?
+    let .Some(server_eph_bytes) = tlv8_get(items, TAG_PUBLIC_KEY) else {
+        fail .Auth("HAP pair-verify M2 missing server X25519 public key")
+    }
+    let .Some(encrypted_m2) = tlv8_get(items, TAG_ENCRYPTED_DATA) else {
+        fail .Auth("HAP pair-verify M2 missing encrypted challenge")
+    }
+    let server_eph_pub = slice_to_key32(server_eph_bytes, "server X25519 public key")?
+    let shared_secret = std.crypto.x25519_shared(state.ephemeral_secret, server_eph_pub) catch {
+        e => fail .Auth("HAP pair-verify X25519 ECDH failed: $e")
+    }
+    let session_key = hkdf_sha512_32(
+        shared_secret,
+        "Pair-Verify-Encrypt-Salt",
+        "Pair-Verify-Encrypt-Info",
+    )?
+    let plain = hap_aead_open(session_key, hap_pad_nonce("PV-Msg02")?, encrypted_m2)?
+    let sub = tlv8_decode(plain)?
+    let .Some(server_id_bytes) = tlv8_get(sub, TAG_IDENTIFIER) else {
+        fail .Auth("HAP pair-verify M2 sub-TLV missing server identifier")
+    }
+    let .Some(server_sig) = tlv8_get(sub, TAG_SIGNATURE) else {
+        fail .Auth("HAP pair-verify M2 sub-TLV missing server signature")
+    }
+
+    let server_info = std.bytes.Bytes.with_capacity(32 + server_id_bytes.len() + 32)
+    server_info.push_bytes(server_eph_pub)
+    server_info.push_bytes(server_id_bytes)
+    server_info.push_bytes(state.ephemeral_public)
+    if std.crypto.ed25519_verify_bytes(creds.server_public_key, server_info.view_of(), server_sig) != .Valid {
+        fail .Auth("HAP pair-verify M2 server Ed25519 signature verification failed")
+    }
+
+    let client_id_bytes = std.bytes.of_str(creds.client_id)
+    let client_info = std.bytes.Bytes.with_capacity(32 + client_id_bytes.len() + 32)
+    client_info.push_bytes(state.ephemeral_public)
+    client_info.push_bytes(client_id_bytes)
+    client_info.push_bytes(server_eph_pub)
+    let client_sig = std.crypto.ed25519_sign_bytes(creds.client_private_key, client_info.view_of())
+
+    let resp_sub_tlv = tlv8_encode([
+        tlv8_item(TAG_IDENTIFIER, client_id_bytes),
+        tlv8_item(TAG_SIGNATURE, bytes64_to_vec(client_sig)),
+    ])
+    let encrypted_m3 = hap_aead_seal(session_key, hap_pad_nonce("PV-Msg03")?, resp_sub_tlv)?
+    state.shared_secret = shared_secret
+    state.session_key = session_key
+
+    tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x03u8),
+        tlv8_item(TAG_ENCRYPTED_DATA, encrypted_m3),
+    ])
+}
+
+/// Completes Pair-Verify M4 and derives the encrypted control-channel [[HapCipher]].
+pub fn pair_verify_finish_m4(
+    state: PairVerifyClientState,
+    m4_bytes: [u8],
+) -> HapCipher fails { bs_core.StreamError } {
+    let items = tlv8_decode(m4_bytes)?
+    check_tlv_error(items, "pair-verify M4")?
+    HapCipher.from_shared_secret(state.shared_secret)?
+}
+
+/// Server-side Pair-Verify state for end-to-end cryptographic verification tests.
+pub struct PairVerifyServerState {
+    pub client_ephemeral_public: [u8; 32]
+    pub server_ephemeral_public: [u8; 32]
+    pub shared_secret: [u8; 32]
+    pub session_key: [u8; 32]
+}
+
+/// Processes client Pair-Verify M1 and returns `(server_state, M2_tlv)`.
+pub fn pair_verify_server_m1_to_m2(
+    m1_bytes: [u8],
+    server_ephemeral_secret: [u8; 32],
+    server_id: str,
+    server_ed25519_seed: [u8; 32],
+) -> (PairVerifyServerState, Vec<u8>) fails { bs_core.StreamError } {
+    let items = tlv8_decode(m1_bytes)?
+    let .Some(client_pub_bytes) = tlv8_get(items, TAG_PUBLIC_KEY) else {
+        fail .Auth("server pair-verify M1 missing client public key")
+    }
+    let client_eph_pub = slice_to_key32(client_pub_bytes, "client X25519 public key")?
+    let server_eph_pub = std.crypto.x25519_public(server_ephemeral_secret)
+    let shared_secret = std.crypto.x25519_shared(server_ephemeral_secret, client_eph_pub) catch {
+        e => fail .Auth("server pair-verify X25519 failed: $e")
+    }
+    let session_key = hkdf_sha512_32(
+        shared_secret,
+        "Pair-Verify-Encrypt-Salt",
+        "Pair-Verify-Encrypt-Info",
+    )?
+    let server_id_bytes = std.bytes.of_str(server_id)
+    let server_info = std.bytes.Bytes.with_capacity(32 + server_id_bytes.len() + 32)
+    server_info.push_bytes(server_eph_pub)
+    server_info.push_bytes(server_id_bytes)
+    server_info.push_bytes(client_eph_pub)
+    let sig = std.crypto.ed25519_sign_bytes(server_ed25519_seed, server_info.view_of())
+
+    let sub_tlv = tlv8_encode([
+        tlv8_item(TAG_IDENTIFIER, server_id_bytes),
+        tlv8_item(TAG_SIGNATURE, bytes64_to_vec(sig)),
+    ])
+    let encrypted = hap_aead_seal(session_key, hap_pad_nonce("PV-Msg02")?, sub_tlv)?
+    let m2 = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x02u8),
+        tlv8_item(TAG_PUBLIC_KEY, key32_to_vec(server_eph_pub)),
+        tlv8_item(TAG_ENCRYPTED_DATA, encrypted),
+    ])
+    let state = PairVerifyServerState {
+        client_ephemeral_public: client_eph_pub,
+        server_ephemeral_public: server_eph_pub,
+        shared_secret,
+        session_key,
+    }
+    (state, m2)
+}
+
+/// Verifies client Pair-Verify M3 against `expected_client_pub` and returns
+/// `(M4_tlv, server_cipher)` with swapped read/write keys matching the client.
+pub fn pair_verify_server_verify_m3(
+    state: PairVerifyServerState,
+    m3_bytes: [u8],
+    expected_client_id: str,
+    expected_client_pub: [u8; 32],
+) -> (Vec<u8>, HapCipher) fails { bs_core.StreamError } {
+    let items = tlv8_decode(m3_bytes)?
+    let .Some(encrypted) = tlv8_get(items, TAG_ENCRYPTED_DATA) else {
+        fail .Auth("server pair-verify M3 missing encrypted data")
+    }
+    let plain = hap_aead_open(state.session_key, hap_pad_nonce("PV-Msg03")?, encrypted)?
+    let sub = tlv8_decode(plain)?
+    let .Some(client_id_bytes) = tlv8_get(sub, TAG_IDENTIFIER) else {
+        fail .Auth("server pair-verify M3 sub-TLV missing client identifier")
+    }
+    let .Some(client_sig) = tlv8_get(sub, TAG_SIGNATURE) else {
+        fail .Auth("server pair-verify M3 sub-TLV missing client signature")
+    }
+    let client_id = std.text.from_utf8(client_id_bytes) catch {
+        std.Malformed => fail .Auth("server pair-verify M3 client ID not valid UTF-8")
+    }
+    if client_id != expected_client_id {
+        fail .Auth("server pair-verify M3 unexpected client ID '$client_id'")
+    }
+    let client_info = std.bytes.Bytes.with_capacity(32 + client_id_bytes.len() + 32)
+    client_info.push_bytes(state.client_ephemeral_public)
+    client_info.push_bytes(client_id_bytes)
+    client_info.push_bytes(state.server_ephemeral_public)
+    if std.crypto.ed25519_verify_bytes(expected_client_pub, client_info.view_of(), client_sig) != .Valid {
+        fail .Auth("server pair-verify M3 client signature invalid")
+    }
+    let (client_write, client_read) = derive_hap_control_keys(state.shared_secret)?
+    let server_cipher = HapCipher.new(client_read, client_write)
+    let m4 = tlv8_encode([tlv8_item_u8(TAG_STATE, 0x04u8)])
+    (m4, server_cipher)
+}
+
+/// Server-side Pair-Setup M5 -> M6 helper for full PIN pairing round-trip tests.
+pub fn pair_setup_server_m5_to_m6(
+    shared_key: [u8; 64],
+    m5_bytes: [u8],
+    server_id: str,
+    server_ed25519_seed: [u8; 32],
+) -> (str, [u8; 32], Vec<u8>) fails { bs_core.StreamError } {
+    let items = tlv8_decode(m5_bytes)?
+    let .Some(encrypted) = tlv8_get(items, TAG_ENCRYPTED_DATA) else {
+        fail .Auth("server pair-setup M5 missing encrypted data")
+    }
+    let enc_key = hkdf_sha512_32(
+        shared_key,
+        "Pair-Setup-Encrypt-Salt",
+        "Pair-Setup-Encrypt-Info",
+    )?
+    let plain = hap_aead_open(enc_key, hap_pad_nonce("PS-Msg05")?, encrypted)?
+    let sub = tlv8_decode(plain)?
+    let .Some(client_id_bytes) = tlv8_get(sub, TAG_IDENTIFIER) else {
+        fail .Auth("server pair-setup M5 sub-TLV missing identifier")
+    }
+    let .Some(client_pub_bytes) = tlv8_get(sub, TAG_PUBLIC_KEY) else {
+        fail .Auth("server pair-setup M5 sub-TLV missing public key")
+    }
+    let .Some(client_sig) = tlv8_get(sub, TAG_SIGNATURE) else {
+        fail .Auth("server pair-setup M5 sub-TLV missing signature")
+    }
+    let client_pub = slice_to_key32(client_pub_bytes, "client Ed25519 public key")?
+    let client_id = std.text.from_utf8(client_id_bytes) catch {
+        std.Malformed => fail .Auth("server pair-setup M5 client ID not UTF-8")
+    }
+    let ctrl_sign_key = hkdf_sha512_32(
+        shared_key,
+        "Pair-Setup-Controller-Sign-Salt",
+        "Pair-Setup-Controller-Sign-Info",
+    )?
+    let ctrl_info = std.bytes.Bytes.with_capacity(32 + client_id_bytes.len() + 32)
+    ctrl_info.push_bytes(ctrl_sign_key)
+    ctrl_info.push_bytes(client_id_bytes)
+    ctrl_info.push_bytes(client_pub)
+    if std.crypto.ed25519_verify_bytes(client_pub, ctrl_info.view_of(), client_sig) != .Valid {
+        fail .Auth("server pair-setup M5 controller signature invalid")
+    }
+
+    let server_pub = std.crypto.ed25519_public(server_ed25519_seed)
+    let acc_sign_key = hkdf_sha512_32(
+        shared_key,
+        "Pair-Setup-Accessory-Sign-Salt",
+        "Pair-Setup-Accessory-Sign-Info",
+    )?
+    let server_id_bytes = std.bytes.of_str(server_id)
+    let acc_info = std.bytes.Bytes.with_capacity(32 + server_id_bytes.len() + 32)
+    acc_info.push_bytes(acc_sign_key)
+    acc_info.push_bytes(server_id_bytes)
+    acc_info.push_bytes(server_pub)
+    let server_sig = std.crypto.ed25519_sign_bytes(server_ed25519_seed, acc_info.view_of())
+
+    let resp_sub = tlv8_encode([
+        tlv8_item(TAG_IDENTIFIER, server_id_bytes),
+        tlv8_item(TAG_PUBLIC_KEY, key32_to_vec(server_pub)),
+        tlv8_item(TAG_SIGNATURE, bytes64_to_vec(server_sig)),
+    ])
+    let m6_enc = hap_aead_seal(enc_key, hap_pad_nonce("PS-Msg06")?, resp_sub)?
+    let m6 = tlv8_encode([
+        tlv8_item_u8(TAG_STATE, 0x06u8),
+        tlv8_item(TAG_ENCRYPTED_DATA, m6_enc),
+    ])
+    (client_id, client_pub, m6)
+}

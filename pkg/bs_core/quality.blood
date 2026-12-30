@@ -1,0 +1,108 @@
+/// Release picture/audio quality and media file type detection (derived from torrential).
+namespace bs_core
+
+/// Determines resolution from pixel width (handles cropped cinema aspect ratios).
+pub fn resolution_of_width(width: u32) -> Resolution {
+    if width >= 3800 {
+        .P2160
+    } else if width >= 1900 {
+        .P1080
+    } else if width >= 1200 {
+        .P720
+    } else {
+        .Sd
+    }
+}
+
+priv fn resolution_of_dimensions(token: str) -> Option<Resolution> {
+    if token.len() < 7 { return .None }
+    let .Some(pair) = split_byte(token, 'x') else { return .None }
+    if pair.0.len() < 3 || pair.1.len() < 3 { return .None }
+    if !is_digits(pair.0) || !is_digits(pair.1) { return .None }
+    let w = parse_u32(pair.0)?
+    let h = parse_u32(pair.1)?
+    if w < 320 || h < 200 { return .None }
+    .Some(resolution_of_width(w))
+}
+
+/// Parses resolution, codec, HDR, remux, and CAM/TS flags from a release or file name.
+pub fn parse_quality(name: str) -> Quality {
+    let tags = tokenize_tags(name)
+    let q = Quality {}
+    let saw_dv = false
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let next = if i + 1 < tags.len() { tags[i + 1] } else { "" }
+        let res: Option<Resolution> = .None
+        let codec: Option<Codec> = .None
+        match tag {
+            "2160p" | "4k" | "uhd" => res = .Some(.P2160),
+            "1080p" | "1080i" | "fhd" => res = .Some(.P1080),
+            "720p" => res = .Some(.P720),
+            "576p" | "576i" | "480p" | "480i" | "360p" | "dvdrip" => res = .Some(.Sd),
+            "ultra" => if next == "hd" { res = .Some(.P2160) },
+            "full" => if next == "hd" { res = .Some(.P1080) },
+            "x265" | "h265" | "hevc" => codec = .Some(.Hevc),
+            "x264" | "h264" | "avc" => codec = .Some(.H264),
+            "av1" => codec = .Some(.Av1),
+            "h" => {
+                if next == "265" {
+                    codec = .Some(.Hevc)
+                } else if next == "264" {
+                    codec = .Some(.H264)
+                }
+            }
+            "hdr" | "hdr10" | "hdr10plus" | "dovi" => q.hdr = true,
+            "dolby" => if next == "vision" { q.hdr = true },
+            "dv" => saw_dv = true,
+            "remux" | "bdremux" => q.remux = true,
+            "cam" | "camrip" | "hdcam" | "telesync" | "hdts" | "telecine" | "hdtc" | "workprint" => q.cam = true,
+            _ => res = resolution_of_dimensions(tag),
+        }
+        if q.resolution.is_none() { q.resolution = res }
+        if q.codec.is_none() { q.codec = codec }
+    }
+    if saw_dv && (q.resolution == .Some(.P2160) || q.codec == .Some(.Hevc)) {
+        q.hdr = true
+    }
+    q
+}
+
+/// Formats `q` as e.g. `"2160p hevc hdr"`.
+pub fn format_quality(q: Quality) -> str {
+    let parts: Vec<str> = []
+    if q.resolution is .Some(r) { parts.push(r.label()) }
+    if q.codec is .Some(c) { parts.push(c.label()) }
+    if q.hdr { parts.push("hdr") }
+    if q.remux { parts.push("remux") }
+    if q.cam { parts.push("cam") }
+    std.text.join(parts, " ")
+}
+
+/// Classifies a file path by its extension (video or subtitle).
+pub fn file_type_of(path: str) -> Option<FileType> {
+    let ext = extension(path)
+    match ext {
+        "mkv" => .Some(FileType { ext, kind: .Video, container: .Some(.Mkv), mime: "video/x-matroska" }),
+        "mp4" | "m4v" => .Some(FileType { ext, kind: .Video, container: .Some(.Mp4), mime: "video/mp4" }),
+        "webm" => .Some(FileType { ext, kind: .Video, container: .Some(.WebM), mime: "video/webm" }),
+        "avi" | "divx" => .Some(FileType { ext, kind: .Video, container: .Some(.Avi), mime: "video/x-msvideo" }),
+        "ts" | "m2ts" | "mts" => .Some(FileType { ext, kind: .Video, container: .Some(.Ts), mime: "video/mp2t" }),
+        "mov" => .Some(FileType { ext, kind: .Video, container: .Some(.Mov), mime: "video/quicktime" }),
+        "mpg" | "mpeg" | "vob" => .Some(FileType { ext, kind: .Video, container: .Some(.Mpeg), mime: "video/mpeg" }),
+        "wmv" => .Some(FileType { ext, kind: .Video, container: .Some(.Wmv), mime: "video/x-ms-wmv" }),
+        "srt" => .Some(FileType { ext, kind: .Subtitle, container: .None, mime: "application/x-subrip" }),
+        "vtt" => .Some(FileType { ext, kind: .Subtitle, container: .None, mime: "text/vtt" }),
+        "ass" | "ssa" => .Some(FileType { ext, kind: .Subtitle, container: .None, mime: "text/x-ssa" }),
+        "sub" => .Some(FileType { ext, kind: .Subtitle, container: .None, mime: "text/plain" }),
+        _ => .None,
+    }
+}
+
+/// Returns the MIME type for a path, defaulting to `"video/mp4"` if unknown.
+pub fn mime_of_path(path: str) -> str {
+    match file_type_of(path) {
+        .Some(ft) => ft.mime,
+        .None => "video/mp4",
+    }
+}

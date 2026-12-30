@@ -1,0 +1,7 @@
+/// `bs_core`: pure-Blood (`caps: []`) media title, episode, season-pack, quality,
+/// release ranking, file/subtitle selection, and casting domain types for `bloodstream`.
+Package {
+    name: "bs_core"
+    version: "0.1.0"
+    caps: []
+}

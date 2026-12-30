@@ -1,0 +1,9 @@
+bloodstream incorporates design ideas and title/release/episode parsing,
+file selection, catalog search, and UPnP/DLNA casting logic derived from
+torrential (https://github.com/nexxeln/torrential), Copyright (c) 2026
+Shoubhit Dash, licensed under the MIT License.
+
+External Blood ecosystem dependencies:
+- neotales.darwin.plist (https://github.com/neotales/blood), MIT License
+- dns_wire (https://github.com/tedin7/blood-dns-wire), MIT License
+- tls12 (https://github.com/context-dot-dev/blood-browser), MIT License

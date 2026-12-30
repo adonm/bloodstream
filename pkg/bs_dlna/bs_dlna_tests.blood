@@ -1,0 +1,327 @@
+namespace bs_dlna
+
+priv fn sample_bravia_xml() -> str {
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    xml.push("<root xmlns=\"urn:schemas-upnp-org:device-1-0\">")
+    xml.push("<specVersion><major>1</major><minor>0</minor></specVersion>")
+    xml.push("<device>")
+    xml.push("<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>")
+    xml.push("<friendlyName>Living Room BRAVIA &amp; TV</friendlyName>")
+    xml.push("<manufacturer>Sony Corporation</manufacturer>")
+    xml.push("<modelName>BRAVIA 4K VH2</modelName>")
+    xml.push("<UDN>uuid:00000000-0000-1010-8000-aabbccddeeff</UDN>")
+    xml.push("<serviceList>")
+    xml.push("<service>")
+    xml.push("<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>")
+    xml.push("<serviceId>urn:upnp-org:serviceId:RenderingControl</serviceId>")
+    xml.push("<controlURL>/upnp/control/RenderingControl</controlURL>")
+    xml.push("</service>")
+    xml.push("<service>")
+    xml.push("<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>")
+    xml.push("<serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>")
+    xml.push("<controlURL>upnp/control/ConnectionManager</controlURL>")
+    xml.push("</service>")
+    xml.push("<service>")
+    xml.push("<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>")
+    xml.push("<serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>")
+    xml.push("<controlURL>http://192.168.8.113:60606/upnp/control/AVTransport</controlURL>")
+    xml.push("</service>")
+    xml.push("</serviceList>")
+    xml.push("</device></root>")
+    xml
+}
+
+priv fn sample_protocol_info_xml() -> str {
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+    xml.push("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>")
+    xml.push("<u:GetProtocolInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\">")
+    xml.push("<Source></Source>")
+    xml.push("<Sink>http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_PS_PAL,")
+    xml.push("http-get:*:video/x-mkv:*,")
+    xml.push("http-get:*:VIDEO/MP4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC,")
+    xml.push("http-get:*:video/mp4:*,")
+    xml.push("rtsp-rtp-udp:*:video/mp2t:*,")
+    xml.push("http-get:*:video/vnd.dlna.mpeg-tts:DLNA.ORG_PN=AVC_TS_HD_24_AC3_T</Sink>")
+    xml.push("</u:GetProtocolInfoResponse></s:Body></s:Envelope>")
+    xml
+}
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        .Empty => "",
+    }
+}
+
+test "parse_device_description resolves Sony Bravia services and URLBase" {
+    let loc = "http://192.168.8.113:60606/MediaRenderer.xml"
+    let r = parse_device_description(sample_bravia_xml(), loc)?
+
+    assert r.udn == "uuid:00000000-0000-1010-8000-aabbccddeeff"
+    assert r.device.id == "uuid:00000000-0000-1010-8000-aabbccddeeff"
+    assert r.device.name == "Living Room BRAVIA & TV"
+    assert r.device.manufacturer == "Sony Corporation"
+    assert r.device.model == "BRAVIA 4K VH2"
+    assert r.device.host == "192.168.8.113"
+    assert r.device.port == 60606u16
+    assert r.device.protocol == .Dlna
+    assert r.device.location_url == loc
+
+    assert r.av_transport == DlnaService {
+        kind: "urn:schemas-upnp-org:service:AVTransport:1",
+        control_url: "http://192.168.8.113:60606/upnp/control/AVTransport",
+    }
+    assert r.rendering_control == .Some(DlnaService {
+        kind: "urn:schemas-upnp-org:service:RenderingControl:1",
+        control_url: "http://192.168.8.113:60606/upnp/control/RenderingControl",
+    })
+    assert r.connection_manager == .Some(DlnaService {
+        kind: "urn:schemas-upnp-org:service:ConnectionManager:1",
+        control_url: "http://192.168.8.113:60606/upnp/control/ConnectionManager",
+    })
+
+    // URLBase overrides relative controlURL resolution
+    let with_base = "<root><URLBase>http://192.168.8.113:52323/dmr/</URLBase><device>"
+    with_base.push("<friendlyName>TV</friendlyName><UDN>uuid:test-1</UDN>")
+    with_base.push("<serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>")
+    with_base.push("<controlURL>avt/control</controlURL></service></serviceList></device></root>")
+    let r2 = parse_device_description(with_base, "http://192.168.8.113:60606/desc.xml")?
+    assert r2.av_transport.control_url == "http://192.168.8.113:52323/dmr/avt/control"
+
+    // Missing AVTransport fails with Protocol error
+    let no_avt = "<root><device><friendlyName>Bad</friendlyName><UDN>uuid:bad</UDN></device></root>"
+    let err: Result<DlnaRenderer, bs_core.StreamError> = try parse_device_description(no_avt, loc)
+    assert err.is_err()
+}
+
+test "parse_protocol_info_sink and choose_mime match renderer MIME spellings" {
+    let mimes = parse_protocol_info_sink(sample_protocol_info_xml())
+    assert mimes == ["video/mpeg", "video/x-mkv", "video/mp4", "video/vnd.dlna.mpeg-tts"]
+
+    let r = parse_device_description(sample_bravia_xml(), "http://192.168.8.113:60606/MediaRenderer.xml")?
+    r.sink_mimes = mimes
+
+    let mkv_item = bs_core.MediaItem {
+        url: "http://192.168.8.155:9000/stream/movie.mkv",
+        title: "Dune",
+        content_type: "video/x-matroska",
+    }
+    assert choose_mime(r, mkv_item) == "video/x-mkv"
+
+    let ts_item = bs_core.MediaItem {
+        url: "http://192.168.8.155:9000/stream/clip.ts",
+        title: "Clip",
+        content_type: "video/mp2t",
+    }
+    assert choose_mime(r, ts_item) == "video/vnd.dlna.mpeg-tts"
+
+    let webm_item = bs_core.MediaItem {
+        url: "http://192.168.8.155:9000/stream/clip.webm",
+        title: "WebM",
+        content_type: "video/webm",
+    }
+    assert choose_mime(r, webm_item) == "video/webm"
+}
+
+test "build_didl_lite includes DLNA flags, duration, subtitles, and XML escaping" {
+    let item = bs_core.MediaItem {
+        url: "http://192.168.8.155:9000/stream?id=42&token=abc",
+        title: "Tom & Jerry <HD>",
+        content_type: "video/x-matroska",
+        size_bytes: 4_500_000_000u64,
+        duration_secs: .Some(6135.0),
+        is_film: true,
+        subtitles: [bs_core.SubtitleTrack {
+            url: "http://192.168.8.155:9000/sub.srt?lang=en&x=1",
+            language: "en",
+            label: "English",
+            format: "srt",
+        }],
+    }
+    let didl = build_didl_lite(item, "video/x-mkv")
+    assert didl.contains("<dc:title>Tom &amp; Jerry &lt;HD&gt;</dc:title>")
+    assert didl.contains("<upnp:class>object.item.videoItem.movie</upnp:class>")
+    assert didl.contains("protocolInfo=\"http-get:*:video/x-mkv:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\"")
+    assert didl.contains("size=\"4500000000\"")
+    assert didl.contains("duration=\"1:42:15.000\"")
+    assert didl.contains(">http://192.168.8.155:9000/stream?id=42&amp;token=abc</res>")
+    assert didl.contains("<res protocolInfo=\"http-get:*:text/srt:*\">http://192.168.8.155:9000/sub.srt?lang=en&amp;x=1</res>")
+    assert didl.contains("<sec:CaptionInfoEx sec:type=\"srt\">http://192.168.8.155:9000/sub.srt?lang=en&amp;x=1</sec:CaptionInfoEx>")
+    assert didl.contains("<sec:CaptionInfo sec:type=\"srt\">http://192.168.8.155:9000/sub.srt?lang=en&amp;x=1</sec:CaptionInfo>")
+}
+
+test "UPnP clock formatting, parsing, and SOAP response parsers work cleanly" {
+    assert format_upnp_clock(0.0) == "0:00:00"
+    assert format_upnp_clock(-5.0) == "0:00:00"
+    assert format_upnp_clock(3661.4) == "1:01:01"
+    assert format_upnp_clock(6135.0) == "1:42:15"
+
+    assert parse_upnp_clock("1:42:15") == .Some(6135.0)
+    assert parse_upnp_clock("00:05:30.500") == .Some(330.5)
+    assert parse_upnp_clock("+0:01:02/1000") == .Some(62.0)
+    assert parse_upnp_clock("NOT_IMPLEMENTED") == .None
+    assert parse_upnp_clock("--:--:--") == .None
+    assert parse_upnp_clock("") == .None
+
+    assert parse_transport_state("<r><CurrentTransportState>PLAYING</CurrentTransportState></r>") == .Playing
+    assert parse_transport_state("<r><CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState></r>") == .Paused
+    assert parse_transport_state("<r><CurrentTransportState>TRANSITIONING</CurrentTransportState></r>") == .Buffering
+    assert parse_transport_state("<r><CurrentTransportState>STOPPED</CurrentTransportState></r>") == .Stopped
+    assert parse_transport_state("<r><CurrentTransportState>NO_MEDIA_PRESENT</CurrentTransportState></r>") == .Idle
+    assert parse_transport_state("<r></r>") == .Unknown
+
+    let pos_xml = "<u:GetPositionInfoResponse><TrackDuration>01:42:15</TrackDuration><RelTime>00:12:34</RelTime></u:GetPositionInfoResponse>"
+    let pos = parse_position_info(pos_xml)
+    assert pos.0 == 754.0
+    assert pos.1 == .Some(6135.0)
+
+    let pos_ni = "<u:GetPositionInfoResponse><TrackDuration>NOT_IMPLEMENTED</TrackDuration><RelTime>NOT_IMPLEMENTED</RelTime><AbsTime>0:00:45</AbsTime></u:GetPositionInfoResponse>"
+    let pos2 = parse_position_info(pos_ni)
+    assert pos2.0 == 45.0
+    assert pos2.1 == .None
+
+    assert parse_volume("<u:GetVolumeResponse><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse>") == .Some(42u32)
+    assert parse_mute("<u:GetMuteResponse><CurrentMute>1</CurrentMute></u:GetMuteResponse>") == .Some(true)
+    assert parse_mute("<u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse>") == .Some(false)
+    assert parse_mute("<u:GetMuteResponse><CurrentMute>false</CurrentMute></u:GetMuteResponse>") == .Some(false)
+}
+
+test "describe_renderer, play with seek, transport controls, status, and volume via http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/MediaRenderer.xml", 200u16, sample_bravia_xml())
+        http.ClientStubCtrl.on_post("/upnp/control/ConnectionManager", 200u16, sample_protocol_info_xml())
+        http.ClientStubCtrl.on_post("/upnp/control/AVTransport", 200u16, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:Ok/></s:Body></s:Envelope>")
+        http.ClientStubCtrl.on_post("/upnp/control/RenderingControl", 200u16, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:Ok/></s:Body></s:Envelope>")
+
+        let renderer = describe_renderer("http://192.168.8.113:60606/MediaRenderer.xml")?
+        assert renderer.device.name == "Living Room BRAVIA & TV"
+        assert renderer.sink_mimes == ["video/mpeg", "video/x-mkv", "video/mp4", "video/vnd.dlna.mpeg-tts"]
+
+        http.ClientStubCtrl.clear_requests()
+
+        let item = bs_core.MediaItem {
+            url: "http://192.168.8.155:9000/stream/movie.mkv",
+            title: "Blade Runner 2049",
+            content_type: "video/x-matroska",
+            size_bytes: 8_000_000_000u64,
+            duration_secs: .Some(9800.0),
+            start_position_secs: 125.0,
+            subtitles: [bs_core.SubtitleTrack {
+                url: "http://192.168.8.155:9000/stream/movie.srt",
+                format: "srt",
+            }],
+        }
+        play(renderer, item)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"")
+        let set_body = request_body_text(reqs[0])
+        assert set_body.contains("video/x-mkv")
+        assert set_body.contains("Blade Runner 2049")
+        assert set_body.contains("CaptionInfoEx")
+
+        assert reqs[1].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Play\"")
+        assert request_body_text(reqs[1]).contains("<Speed>1</Speed>")
+
+        assert reqs[2].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Seek\"")
+        let seek_body = request_body_text(reqs[2])
+        assert seek_body.contains("<Unit>REL_TIME</Unit>")
+        assert seek_body.contains("<Target>0:02:05</Target>")
+
+        http.ClientStubCtrl.clear_requests()
+        pause(renderer)?
+        resume(renderer)?
+        stop(renderer)?
+        set_volume(renderer, 140u32)?
+        set_mute(renderer, true)?
+
+        let ctrl_reqs = http.ClientStubCtrl.requests()
+        assert ctrl_reqs.len() == 5u64
+        assert ctrl_reqs[0].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Pause\"")
+        assert ctrl_reqs[1].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Play\"")
+        assert ctrl_reqs[2].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Stop\"")
+        assert ctrl_reqs[3].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:RenderingControl:1#SetVolume\"")
+        assert request_body_text(ctrl_reqs[3]).contains("<DesiredVolume>100</DesiredVolume>")
+        assert ctrl_reqs[4].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:RenderingControl:1#SetMute\"")
+        assert request_body_text(ctrl_reqs[4]).contains("<DesiredMute>1</DesiredMute>")
+    }
+}
+
+test "status queries AVTransport and RenderingControl and surfaces UPnP SOAP faults" {
+    provide { http.Client.Stub(.empty()) } {
+        let avt_resp = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+        avt_resp.push("<CurrentTransportState>PLAYING</CurrentTransportState>")
+        avt_resp.push("<TrackDuration>02:10:00</TrackDuration><RelTime>00:15:30</RelTime>")
+        avt_resp.push("<TrackMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Dune&lt;/dc:title&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</TrackMetaData>")
+        avt_resp.push("</s:Body></s:Envelope>")
+
+        let rc_resp = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+        rc_resp.push("<CurrentVolume>35</CurrentVolume><CurrentMute>0</CurrentMute>")
+        rc_resp.push("</s:Body></s:Envelope>")
+
+        http.ClientStubCtrl.on_post("/upnp/control/AVTransport", 200u16, avt_resp)
+        http.ClientStubCtrl.on_post("/upnp/control/RenderingControl", 200u16, rc_resp)
+
+        let renderer = parse_device_description(sample_bravia_xml(), "http://192.168.8.113:60606/MediaRenderer.xml")?
+        let st = status(renderer)?
+        assert st.state == .Playing
+        assert st.position_secs == 930.0
+        assert st.duration_secs == .Some(7800.0)
+        assert st.volume == .Some(35u32)
+        assert st.muted == .Some(false)
+        assert st.title == "Dune"
+
+        // SOAP fault HTTP 500 surfaces UPnP error code and description
+        http.ClientStubCtrl.clear_routes()
+        let fault = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail>"
+        fault.push("<UPnPError><errorCode>716</errorCode><errorDescription>Resource not found</errorDescription></UPnPError>")
+        fault.push("</detail></s:Fault></s:Body></s:Envelope>")
+        http.ClientStubCtrl.on_post("/upnp/control/AVTransport", 500u16, fault)
+
+        let res: Result<(), bs_core.StreamError> = try stop(renderer)
+        match res {
+            .Err(.Protocol(msg)) => {
+                assert msg.contains("716")
+                assert msg.contains("Resource not found")
+            }
+            _ => assert false,
+        }
+
+        // Unsupported error when rendering_control is None
+        let no_rc = renderer.clone()
+        no_rc.rendering_control = .None
+        let vol_res: Result<(), bs_core.StreamError> = try set_volume(no_rc, 50u32)
+        assert vol_res is .Err(.Unsupported(_))
+        let mute_res: Result<(), bs_core.StreamError> = try set_mute(no_rc, true)
+        assert mute_res is .Err(.Unsupported(_))
+    }
+}
+
+test "play skips Seek when start_position_secs <= 1.0 and describe_renderer tolerates GetProtocolInfo failure" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/MediaRenderer.xml", 200u16, sample_bravia_xml())
+        http.ClientStubCtrl.on_post("/upnp/control/ConnectionManager", 500u16, "<Fault/>")
+        http.ClientStubCtrl.on_post("/upnp/control/AVTransport", 200u16, "<Ok/>")
+
+        let renderer = describe_renderer("http://192.168.8.113:60606/MediaRenderer.xml")?
+        assert renderer.sink_mimes.is_empty()
+
+        http.ClientStubCtrl.clear_requests()
+        let item = bs_core.MediaItem {
+            url: "http://192.168.8.155:9000/stream/ep1.mp4",
+            title: "Episode 1",
+            content_type: "video/mp4",
+            is_film: false,
+            start_position_secs: 0.5,
+        }
+        play(renderer, item)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"")
+        assert request_body_text(reqs[0]).contains("object.item.videoItem&lt;/upnp:class&gt;")
+        assert reqs[1].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Play\"")
+    }
+}

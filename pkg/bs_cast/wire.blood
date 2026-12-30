@@ -1,0 +1,144 @@
+/// Pure CastV2 protobuf wire codec and 4-byte big-endian length-prefixed framing.
+namespace bs_cast
+
+pub const NS_CONNECTION: str = "urn:x-cast:com.google.cast.tp.connection"
+pub const NS_HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
+pub const NS_RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
+pub const NS_MEDIA: str = "urn:x-cast:com.google.cast.media"
+
+pub const DEFAULT_MEDIA_RECEIVER_APP_ID: str = "CC1AD845"
+pub const SENDER_ID: str = "sender-0"
+pub const RECEIVER_ID: str = "receiver-0"
+
+/// Maximum accepted CastV2 frame body length (1 MiB).
+pub const MAX_FRAME_BYTES: u64 = 1_048_576
+
+priv const PAYLOAD_TYPE_STRING: u32 = 0
+priv const PAYLOAD_TYPE_BINARY: u32 = 1
+
+/// Decoded `extensions.api.cast_channel.CastMessage`.
+@derive(Eq, Show)
+pub struct CastMessage {
+    pub protocol_version: u32 = 0
+    pub source_id: str
+    pub destination_id: str
+    pub ns: str
+    pub payload_utf8: Option<str> = .None
+    pub payload_binary: Option<Vec<u8>> = .None
+}
+
+/// Encodes `msg` as a CastV2 `CastMessage` protobuf (proto2 required fields always present).
+pub fn encode_cast_message(msg: CastMessage) -> Vec<u8> {
+    let w = proto.Writer.with_capacity(64)
+    w.present_uint32(1, msg.protocol_version)
+    w.present_string(2, msg.source_id)
+    w.present_string(3, msg.destination_id)
+    w.present_string(4, msg.ns)
+    match (msg.payload_utf8, msg.payload_binary) {
+        (.Some(text), _) => {
+            w.present_uint32(5, PAYLOAD_TYPE_STRING)
+            w.present_string(6, text)
+        }
+        (.None, .Some(bin)) => {
+            w.present_uint32(5, PAYLOAD_TYPE_BINARY)
+            w.present_bytes(7, bin.view_of())
+        }
+        (.None, .None) => {
+            w.present_uint32(5, PAYLOAD_TYPE_STRING)
+        }
+    }
+    w.finish()
+}
+
+/// Decodes a CastV2 `CastMessage` protobuf, skipping any unknown fields.
+pub fn decode_cast_message(bytes: [u8]) -> CastMessage fails { bs_core.StreamError } {
+    let opts = proto.Options { max_message_bytes: MAX_FRAME_BYTES }
+    let r = try { proto.Reader.new(bytes, opts)? } catch {
+        e => fail bs_core.StreamError.Protocol("invalid CastMessage header: ${std.text.show(e)}")
+    }
+    let protocol_version: u32 = 0
+    let source_id: str = ""
+    let destination_id: str = ""
+    let ns: str = ""
+    let payload_type: u32 = PAYLOAD_TYPE_STRING
+    let payload_utf8: Option<str> = .None
+    let payload_binary: Option<Vec<u8>> = .None
+    let has_source: bool = false
+    let has_dest: bool = false
+    let has_ns: bool = false
+
+    loop () {
+        let next_field = try { r.next(bytes)? } catch {
+            e => fail bs_core.StreamError.Protocol("invalid CastMessage protobuf: ${std.text.show(e)}")
+        }
+        let .Some(f) = next_field else { break }
+        try {
+            match f.number() {
+                1 => protocol_version = r.uint32(bytes, f)?,
+                2 => {
+                    source_id = r.string(bytes, f)?
+                    has_source = true
+                }
+                3 => {
+                    destination_id = r.string(bytes, f)?
+                    has_dest = true
+                }
+                4 => {
+                    ns = r.string(bytes, f)?
+                    has_ns = true
+                }
+                5 => payload_type = r.uint32(bytes, f)?,
+                6 => payload_utf8 = .Some(r.string(bytes, f)?),
+                7 => payload_binary = .Some(r.bytes(bytes, f)?),
+                _ => (),
+            }
+        } catch {
+            e => fail bs_core.StreamError.Protocol("invalid CastMessage field ${f.number()}: ${std.text.show(e)}")
+        }
+    }
+
+    if payload_type != PAYLOAD_TYPE_STRING && payload_type != PAYLOAD_TYPE_BINARY {
+        fail .Protocol("invalid CastMessage payload_type $payload_type")
+    }
+    if !has_source || !has_dest || !has_ns {
+        fail .Protocol("CastMessage missing required routing fields")
+    }
+
+    CastMessage {
+        protocol_version,
+        source_id,
+        destination_id,
+        ns,
+        payload_utf8,
+        payload_binary,
+    }
+}
+
+/// Encodes `msg` with the CastV2 4-byte big-endian length prefix.
+pub fn encode_frame(msg: CastMessage) -> Vec<u8> {
+    let body = encode_cast_message(msg)
+    let out = std.bytes.Bytes.with_capacity(4 + body.len())
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Attempts to decode one length-prefixed CastV2 frame from the front of `buf`.
+///
+/// Returns `.None` when `buf` does not yet hold a complete frame, `.Some((msg, bytes_consumed))`
+/// when a full frame was decoded, or fails with `StreamError.Protocol` if the announced length
+/// is zero, exceeds 1 MiB, or contains invalid protobuf.
+pub fn try_decode_frame(buf: [u8]) -> Option<(CastMessage, u64)> fails { bs_core.StreamError } {
+    if buf.len < 4 { return .None }
+    let body_len: u64 = std.bytes.load_u32_be(buf, 0).to_u64()
+    if body_len == 0 {
+        fail .Protocol("empty CastV2 frame")
+    }
+    if body_len > MAX_FRAME_BYTES {
+        fail .Protocol("CastV2 frame size $body_len exceeds 1 MiB limit")
+    }
+    let total: u64 = 4 + body_len
+    if buf.len < total { return .None }
+    let msg = decode_cast_message(buf[4..total])?
+    .Some((msg, total))
+}

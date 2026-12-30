@@ -1,0 +1,507 @@
+/// Offline unit tests for `bs_premiumize` using `http.Client.Stub`.
+namespace bs_premiumize
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+    }
+}
+
+priv fn test_config() -> Config {
+    Config {
+        api_key: "pm_test_key_123",
+        base_url: "https://www.premiumize.me/api",
+    }
+}
+
+test "account_info parses account quota and maps auth errors" {
+    let ok_json = """
+    {
+      "status": "success",
+      "customer_id": 987654,
+      "premium_until": 1893456000,
+      "space_used": 1073741824.5,
+      "limit_used": 0.25
+    }
+    """
+    let err_json = """
+        {"status":"error","message":"Not logged in. Invalid apikey."}
+        """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/account/info?apikey=pm_test_key_123" },
+            200u16,
+            ok_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/account/info?apikey=bad_key" },
+            200u16,
+            err_json,
+        ))
+
+    provide { http.Client.Stub(move stub) } {
+        let info = account_info(test_config())?
+        assert info.customer_id == "987654"
+        assert info.premium_until == 1_893_456_000u64
+        assert info.space_used == 1_073_741_824.5
+        assert info.limit_used == 0.25
+
+        let bad = try { account_info(Config { api_key: "bad_key" })? }
+        assert bad is .Err(.Auth(_))
+
+        let empty_key = try { account_info(Config { api_key: "" })? }
+        assert empty_key is .Err(.Auth(_))
+    }
+}
+
+test "check_cache handles partial batch and auto-batches 100 items in chunks of 50" {
+    let small_json = """
+    {
+      "status": "success",
+      "response": [true, false, true],
+      "filename": ["Movie.2024.mkv", null, "Show.S05"],
+      "filesize": ["4200000000", null, 18000000000]
+    }
+    """
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, small_json))
+
+    provide { http.Client.Stub(move stub1) } {
+        let none = check_cache(test_config(), [])?
+        assert none.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let entries = check_cache(test_config(), ["hash_a", "hash_b", "hash_c"])?
+        assert entries.len() == 3
+        assert entries[0].item == "hash_a"
+        assert entries[0].cached
+        assert entries[0].filename == .Some("Movie.2024.mkv")
+        assert entries[0].filesize == .Some(4_200_000_000u64)
+        assert !entries[1].cached
+        assert entries[1].filename.is_none()
+        assert entries[1].filesize.is_none()
+        assert entries[2].cached
+        assert entries[2].filesize == .Some(18_000_000_000u64)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let body = request_body_text(reqs[0])
+        assert body.contains("apikey=pm_test_key_123")
+        assert body.contains("items[]=hash_a")
+        assert body.contains("items[]=hash_c")
+    }
+
+    // Build a 50-element batch JSON response and query 100 items -> must issue 2 requests of 50.
+    let resp_flags: Vec<str> = []
+    let fnames: Vec<str> = []
+    let fsizes: Vec<str> = []
+    for i in 0u64..50u64 {
+        let is_even = (i % 2u64) == 0u64
+        resp_flags.push(if is_even { "true" } else { "false" })
+        fnames.push(if is_even { "\"file_$i.mkv\"" } else { "null" })
+        fsizes.push(if is_even { "1000" } else { "null" })
+    }
+    let batch_json = "{\"status\":\"success\",\"response\":[${std.text.join(resp_flags, ",")}],\"filename\":[${std.text.join(fnames, ",")}],\"filesize\":[${std.text.join(fsizes, ",")}]}"
+
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, batch_json))
+
+    let items: Vec<str> = []
+    for i in 0u64..100u64 {
+        items.push("item_$i")
+    }
+
+    provide { http.Client.Stub(move stub2) } {
+        let entries = check_cache(test_config(), items)?
+        assert entries.len() == 100
+        assert entries[0].item == "item_0"
+        assert entries[0].cached
+        assert entries[1].item == "item_1"
+        assert !entries[1].cached
+        assert entries[50].item == "item_50"
+        assert entries[50].cached
+        assert entries[99].item == "item_99"
+        assert !entries[99].cached
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let b0 = request_body_text(reqs[0])
+        let b1 = request_body_text(reqs[1])
+        assert b0.contains("items[]=item_0")
+        assert b0.contains("items[]=item_49")
+        assert !b0.contains("items[]=item_50")
+        assert b1.contains("items[]=item_50")
+        assert b1.contains("items[]=item_99")
+        assert !b1.contains("items[]=item_49")
+    }
+}
+
+test "directdl handles both single-file location and multi-file season pack content" {
+    let single_json = """
+    {
+      "status": "success",
+      "filename": "The.Matrix.1999.2160p.mkv",
+      "filesize": 19500000000,
+      "location": "https://cdn.pm.example/dl/matrix.mkv",
+      "stream_link": "https://cdn.pm.example/stream/matrix.mp4"
+    }
+    """
+    let pack_json = """
+    {
+      "status": "success",
+      "filename": "Breaking.Bad.S05.1080p",
+      "content": [
+        {
+          "path": "Breaking.Bad.S05/Breaking.Bad.S05E01.1080p.mkv",
+          "size": 2100000000,
+          "link": "https://cdn.pm.example/dl/s05e01.mkv",
+          "stream_link": "https://cdn.pm.example/stream/s05e01.mp4"
+        },
+        {
+          "path": "Breaking.Bad.S05/Breaking.Bad.S05E01.1080p.en.srt",
+          "size": 45000,
+          "link": "https://cdn.pm.example/dl/s05e01.en.srt",
+          "stream_link": null
+        }
+      ]
+    }
+    """
+
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, single_json))
+    provide { http.Client.Stub(move stub1) } {
+        let res = directdl(test_config(), "magnet:?xt=urn:btih:1111111111111111111111111111111111111111")?
+        assert res.filename == "The.Matrix.1999.2160p.mkv"
+        assert res.filesize == 19_500_000_000u64
+        assert res.files.len() == 1
+        assert res.files[0].index == 0u32
+        assert res.files[0].link == "https://cdn.pm.example/dl/matrix.mkv"
+        assert res.files[0].stream_link == "https://cdn.pm.example/stream/matrix.mp4"
+    }
+
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, pack_json))
+    provide { http.Client.Stub(move stub2) } {
+        let res = directdl(test_config(), "magnet:?xt=urn:btih:2222222222222222222222222222222222222222")?
+        assert res.filename == "Breaking.Bad.S05.1080p"
+        assert res.filesize == 2_100_045_000u64
+        assert res.files.len() == 2
+        assert res.files[0].index == 0u32
+        assert res.files[1].index == 1u32
+        assert res.files[1].stream_link == ""
+    }
+}
+
+test "create_transfer, list_transfers, and delete_transfer round-trip over http.Client.Stub" {
+    let create_json = """
+        {"status":"success","id":"tr_901","name":"Show.S05","type":"torrent"}
+        """
+    let list_json = """
+    {
+      "status": "success",
+      "transfers": [
+        {
+          "id": "tr_901",
+          "name": "Show.S05",
+          "status": "running",
+          "progress": 0.625,
+          "folder_id": "fld_12",
+          "file_id": null
+        }
+      ]
+    }
+    """
+    let del_json = """
+        {"status":"success"}
+        """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/create" }, 200u16, create_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/api/transfer/list" }, 200u16, list_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/delete" }, 200u16, del_json))
+
+    provide { http.Client.Stub(move stub) } {
+        let tid = create_transfer(test_config(), "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        assert tid == "tr_901"
+
+        let transfers = list_transfers(test_config())?
+        assert transfers.len() == 1
+        assert transfers[0].id == "tr_901"
+        assert transfers[0].status == "running"
+        assert transfers[0].progress == 0.625
+        assert transfers[0].folder_id == "fld_12"
+        assert transfers[0].file_id == ""
+
+        delete_transfer(test_config(), "tr_901")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert request_body_text(reqs[0]).contains("src=magnet")
+        assert reqs[1].url.contains("apikey=pm_test_key_123")
+        assert request_body_text(reqs[2]).contains("id=tr_901")
+    }
+}
+
+test "resolve_cached picks S05E03 and companion subtitles out of a large season pack and converts to MediaItem" {
+    let h_uncached = "1111111111111111111111111111111111111111"
+    let h_pack = "2222222222222222222222222222222222222222"
+
+    let releases: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Breaking.Bad.S05E03.2160p.UHD.BluRay.x265-TOP",
+            info_hash: h_uncached,
+            magnet: bs_core.build_magnet(h_uncached, "Breaking.Bad.S05E03.2160p"),
+            size_bytes: 8_000_000_000u64,
+            seeders: 500u32,
+            source: "knaben",
+            span: .Some(.Episode(bs_core.Episode { season: 5, episode: 3 })),
+            quality: bs_core.parse_quality("Breaking.Bad.S05E03.2160p.UHD.BluRay.x265-TOP"),
+        },
+        bs_core.Release {
+            name: "Breaking.Bad.S01-S05.Complete.1080p.BluRay.x264-PACK",
+            info_hash: h_pack.clone(),
+            magnet: bs_core.build_magnet(h_pack, "Breaking.Bad.S01-S05.Complete.1080p"),
+            size_bytes: 120_000_000_000u64,
+            seeders: 95u32,
+            source: "apibay",
+            span: .Some(.Seasons { first: 1, last: 5 }),
+            quality: bs_core.parse_quality("Breaking.Bad.S01-S05.Complete.1080p.BluRay.x264-PACK"),
+        },
+    ]
+
+    let cache_json = """
+    {
+      "status": "success",
+      "response": [false, true],
+      "filename": [null, "Breaking.Bad.S01-S05.Complete.1080p"],
+      "filesize": [null, 120000000000]
+    }
+    """
+
+    let pack_directdl_json = """
+    {
+      "status": "success",
+      "filename": "Breaking.Bad.S01-S05.Complete.1080p",
+      "content": [
+        {
+          "path": "Breaking.Bad.Complete/Season 4/Breaking.Bad.S04E03.1080p.mkv",
+          "size": 2000000000,
+          "link": "https://cdn.pm.example/s04e03.mkv",
+          "stream_link": "https://cdn.pm.example/s04e03.mp4"
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Sample/Breaking.Bad.S05E03.sample.mkv",
+          "size": 45000000,
+          "link": "https://cdn.pm.example/sample.mkv",
+          "stream_link": ""
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E02.1080p.mkv",
+          "size": 2100000000,
+          "link": "https://cdn.pm.example/s05e02.mkv",
+          "stream_link": "https://cdn.pm.example/s05e02.mp4"
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E02.1080p.en.srt",
+          "size": 41000,
+          "link": "https://cdn.pm.example/s05e02.en.srt",
+          "stream_link": null
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E03.1080p.mkv",
+          "size": 2250000000,
+          "link": "https://cdn.pm.example/s05e03.mkv",
+          "stream_link": "https://cdn.pm.example/s05e03.mp4"
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E03.1080p.en.srt",
+          "size": 43000,
+          "link": "https://cdn.pm.example/s05e03.en.srt",
+          "stream_link": null
+        },
+        {
+          "path": "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E03.1080p.es.srt",
+          "size": 42000,
+          "link": "https://cdn.pm.example/s05e03.es.srt",
+          "stream_link": null
+        }
+      ]
+    }
+    """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, pack_directdl_json))
+
+    let want = bs_core.Episode { season: 5, episode: 3 }
+    provide { http.Client.Stub(move stub) } {
+        let stream = resolve_cached(
+            test_config(),
+            releases,
+            .Some(want),
+            .None,
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+
+        assert stream.cached
+        assert stream.release.info_hash == h_pack
+        assert stream.video_file.path == "Breaking.Bad.Complete/Season 5/Breaking.Bad.S05E03.1080p.mkv"
+        assert stream.url == "https://cdn.pm.example/s05e03.mkv"
+        assert stream.stream_url == .Some("https://cdn.pm.example/s05e03.mp4")
+        assert stream.mime == "video/x-matroska"
+        assert stream.subtitles.len() == 2
+        assert stream.subtitles[0].link == "https://cdn.pm.example/s05e03.en.srt"
+        assert stream.subtitles[1].link == "https://cdn.pm.example/s05e03.es.srt"
+
+        // Convert to MediaItem preferring direct MKV link
+        let direct_item = to_media_item(stream, "Breaking Bad - Hazard Pay", false)
+        assert direct_item.url == "https://cdn.pm.example/s05e03.mkv"
+        assert direct_item.fallback_url == .Some("https://cdn.pm.example/s05e03.mp4")
+        assert direct_item.content_type == "video/x-matroska"
+        assert direct_item.size_bytes == 2_250_000_000u64
+        assert !direct_item.is_film
+        assert direct_item.subtitles.len() == 2
+        assert direct_item.subtitles[0].language == "en"
+        assert direct_item.subtitles[0].label == "English"
+        assert direct_item.subtitles[0].format == "srt"
+        assert direct_item.subtitles[1].language == "es"
+        assert direct_item.subtitles[1].label == "Spanish"
+
+        // Convert to MediaItem preferring transcoded MP4 stream_link (e.g. AirPlay)
+        let stream_item = to_media_item(stream, "Breaking Bad - Hazard Pay", true)
+        assert stream_item.url == "https://cdn.pm.example/s05e03.mp4"
+        assert stream_item.fallback_url == .Some("https://cdn.pm.example/s05e03.mkv")
+        assert stream_item.content_type == "video/mp4"
+    }
+}
+
+test "resolve_cached optionally queues transfer when no candidate is cached" {
+    let h = "3333333333333333333333333333333333333333"
+    let rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Rare.Film.2024.1080p.BluRay.x264-GRP",
+            info_hash: h,
+            magnet: bs_core.build_magnet(h, "Rare.Film.2024"),
+            seeders: 12u32,
+            span: .Some(.Film),
+        },
+    ]
+    let uncached_json = """
+        {"status":"success","response":[false],"filename":[null],"filesize":[null]}
+        """
+    let create_json = """
+        {"status":"success","id":"tr_queued_77"}
+        """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, uncached_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/create" }, 200u16, create_json))
+
+    provide { http.Client.Stub(move stub) } {
+        let r1 = try {
+            resolve_cached(test_config(), rels, .None, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert r1 is .Err(.NotCached(_))
+        assert http.ClientStubCtrl.request_count() == 1
+
+        let r2 = try {
+            resolve_cached(test_config(), rels, .None, .None, bs_core.DeviceProfile.dlna_4k(), true)?
+        }
+        match r2 {
+            .Err(.NotCached(msg)) => assert msg.contains("tr_queued_77"),
+            _ => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+test "resolve_cached handles single-file movie and anime absolute episode fallback" {
+    let h_movie = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let movie_rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "The.Matrix.1999.2160p.UHD.BluRay.x265.HDR-GRP",
+            info_hash: h_movie.clone(),
+            magnet: bs_core.build_magnet(h_movie, "The.Matrix.1999.2160p"),
+            seeders: 150u32,
+            span: .Some(.Film),
+            quality: bs_core.parse_quality("The.Matrix.1999.2160p.UHD.BluRay.x265.HDR-GRP"),
+        },
+    ]
+    let cache_ok = """
+    {"status":"success","response":[true],"filename":["The.Matrix.1999.2160p.mkv"],"filesize":[22000000000]}
+    """
+    let single_dl = """
+    {
+      "status": "success",
+      "filename": "The.Matrix.1999.2160p.mkv",
+      "filesize": 22000000000,
+      "location": "https://cdn.pm.example/matrix2160.mkv",
+      "stream_link": "https://cdn.pm.example/matrix2160.mp4"
+    }
+    """
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_ok))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, single_dl))
+
+    provide { http.Client.Stub(move stub1) } {
+        let stream = resolve_cached(test_config(), movie_rels, .None, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        assert stream.cached
+        assert stream.url == "https://cdn.pm.example/matrix2160.mkv"
+        let item = to_media_item(stream, "The Matrix", false)
+        assert item.is_film
+        assert item.content_type == "video/x-matroska"
+    }
+
+    let h_anime = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let anime_rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "[SubsPlease] Attack on Titan (01-59) [1080p] [Batch]",
+            info_hash: h_anime.clone(),
+            magnet: bs_core.build_magnet(h_anime, "Attack on Titan Batch"),
+            seeders: 80u32,
+            span: .Some(.Complete),
+        },
+    ]
+    let anime_dl = """
+    {
+      "status": "success",
+      "filename": "[SubsPlease] Attack on Titan (01-59) [1080p] [Batch]",
+      "content": [
+        {
+          "path": "Batch/[SubsPlease] Attack on Titan - 28 (1080p).mkv",
+          "size": 1400000000,
+          "link": "https://cdn.pm.example/aot28.mkv",
+          "stream_link": ""
+        },
+        {
+          "path": "Batch/[SubsPlease] Attack on Titan - 29 (1080p).mkv",
+          "size": 1450000000,
+          "link": "https://cdn.pm.example/aot29.mkv",
+          "stream_link": "https://cdn.pm.example/aot29.mp4"
+        }
+      ]
+    }
+    """
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_ok))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, anime_dl))
+
+    provide { http.Client.Stub(move stub2) } {
+        let stream = resolve_cached(
+            test_config(),
+            anime_rels,
+            .Some(bs_core.Episode { season: 2, episode: 4 }),
+            .Some(29u32),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert stream.video_file.path == "Batch/[SubsPlease] Attack on Titan - 29 (1080p).mkv"
+        assert stream.url == "https://cdn.pm.example/aot29.mkv"
+    }
+}

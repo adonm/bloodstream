@@ -1,0 +1,212 @@
+/// HTTP/SOAP client operations for DLNA MediaRenderers over `http.Client`.
+namespace bs_dlna
+
+priv const DESCRIBE_TIMEOUT_MS: u64 = 8_000
+priv const QUERY_TIMEOUT_MS: u64 = 5_000
+priv const ACTION_TIMEOUT_MS: u64 = 30_000
+priv const CONNECT_TIMEOUT_MS: u64 = 5_000
+
+priv fn map_http_error(err: http.ClientError, context: str) -> bs_core.StreamError {
+    match err {
+        .Request { url, kind, .. } => match kind {
+            .Timeout { .. } => .Timeout("$context timed out ($url)"),
+            .InvalidUrl { detail } => .InvalidInput("$context invalid URL '$url': $detail"),
+            .InvalidHeader { .. } => .InvalidInput("$context invalid HTTP header"),
+            .Connect { detail } => .Network("$context connect failed ($url): $detail"),
+            .Dns { host, detail } => .Network("$context DNS failed for '$host': $detail"),
+            .Transport { detail } => .Network("$context transport error ($url): $detail"),
+            .BodyRead { detail } => .Network("$context body read error ($url): $detail"),
+            .Cancelled => .Timeout("$context cancelled ($url)"),
+            _ => .Network("$context request failed ($url)"),
+        },
+        .Response { status, url, .. } => .Protocol("$context HTTP $status ($url)"),
+    }
+}
+
+priv fn soap_arg(name: str, value: str) -> str {
+    "<$name>${xml_escape_text(value)}</$name>"
+}
+
+priv fn soap_call(service: DlnaService, action: str, args_xml: str, timeout_ms: u64) -> str
+    needs { http.Client } fails { bs_core.StreamError }
+{
+    let body = build_soap_envelope(service.kind, action, args_xml)
+    let req = http.ClientRequest.post(service.control_url)
+        .with_header("Content-Type", "text/xml; charset=\"utf-8\"") catch {
+            _ => fail .InvalidInput("failed to set SOAP Content-Type header"),
+        }
+    let req = req.with_header("SOAPAction", "\"${service.kind}#$action\"") catch {
+        _ => fail .InvalidInput("failed to set SOAPAction header for '$action'"),
+    }
+    let req = req
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CONNECT_TIMEOUT_MS,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+
+    let resp = http.Client.execute(req) catch {
+        e => fail map_http_error(e, "DLNA $action"),
+    }
+    let text = std.text.from_utf8_lossy(resp.bytes())
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return text
+    }
+    let code = xml_first_text(text, "errorCode") ?? "${resp.status}"
+    let desc = xml_first_text(text, "errorDescription") ?? ""
+    if desc.is_empty() {
+        fail .Protocol("DLNA $action failed with HTTP ${resp.status} (UPnP error $code)")
+    }
+    fail .Protocol("DLNA $action failed with HTTP ${resp.status} (UPnP error $code: $desc)")
+}
+
+/// Fetches a renderer's UPnP device description XML at `location_url` and performs a
+/// best-effort `ConnectionManager#GetProtocolInfo` query to populate `sink_mimes`.
+pub fn describe_renderer(location_url: str) -> DlnaRenderer
+    needs { http.Client } fails { bs_core.StreamError }
+{
+    let req = http.ClientRequest.get(location_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CONNECT_TIMEOUT_MS,
+            headers_ms: DESCRIBE_TIMEOUT_MS,
+            total_ms: DESCRIBE_TIMEOUT_MS,
+            idle_ms: DESCRIBE_TIMEOUT_MS,
+        })
+    let resp = http.Client.execute(req) catch {
+        e => fail map_http_error(e, "DLNA describe"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .Protocol("DLNA describe '$location_url' returned HTTP ${resp.status}")
+    }
+    let body = std.text.from_utf8_lossy(resp.bytes())
+    let renderer = parse_device_description(body, location_url)?
+
+    if renderer.connection_manager is .Some(cm) {
+        let doc = soap_call(cm, "GetProtocolInfo", "", QUERY_TIMEOUT_MS) ?? ""
+        if !doc.is_empty() {
+            renderer.sink_mimes = parse_protocol_info_sink(doc)
+        }
+    }
+    renderer
+}
+
+/// Loads `item` via `AVTransport#SetAVTransportURI` (with DIDL-Lite metadata), starts
+/// playback via `AVTransport#Play`, and seeks when `item.start_position_secs > 1.0`.
+pub fn play(r: DlnaRenderer, item: bs_core.MediaItem)
+    needs { http.Client } fails { bs_core.StreamError }
+{
+    let mime = choose_mime(r, item)
+    let didl = build_didl_lite(item, mime)
+    let set_args = soap_arg("InstanceID", "0")
+    set_args.push(soap_arg("CurrentURI", item.url))
+    set_args.push(soap_arg("CurrentURIMetaData", didl))
+    let _ = soap_call(r.av_transport, "SetAVTransportURI", set_args, ACTION_TIMEOUT_MS)?
+
+    let play_args = soap_arg("InstanceID", "0")
+    play_args.push(soap_arg("Speed", "1"))
+    let _ = soap_call(r.av_transport, "Play", play_args, ACTION_TIMEOUT_MS)?
+
+    if item.start_position_secs > 1.0 {
+        seek(r, item.start_position_secs)?
+    }
+}
+
+/// Pauses playback via `AVTransport#Pause`.
+pub fn pause(r: DlnaRenderer) needs { http.Client } fails { bs_core.StreamError } {
+    let args = soap_arg("InstanceID", "0")
+    let _ = soap_call(r.av_transport, "Pause", args, ACTION_TIMEOUT_MS)?
+}
+
+/// Resumes playback via `AVTransport#Play` (`Speed=1`).
+pub fn resume(r: DlnaRenderer) needs { http.Client } fails { bs_core.StreamError } {
+    let args = soap_arg("InstanceID", "0")
+    args.push(soap_arg("Speed", "1"))
+    let _ = soap_call(r.av_transport, "Play", args, ACTION_TIMEOUT_MS)?
+}
+
+/// Stops playback via `AVTransport#Stop`.
+pub fn stop(r: DlnaRenderer) needs { http.Client } fails { bs_core.StreamError } {
+    let args = soap_arg("InstanceID", "0")
+    let _ = soap_call(r.av_transport, "Stop", args, ACTION_TIMEOUT_MS)?
+}
+
+/// Seeks to `secs` via `AVTransport#Seek` (`Unit=REL_TIME`).
+pub fn seek(r: DlnaRenderer, secs: f64) needs { http.Client } fails { bs_core.StreamError } {
+    let args = soap_arg("InstanceID", "0")
+    args.push(soap_arg("Unit", "REL_TIME"))
+    args.push(soap_arg("Target", format_upnp_clock(secs)))
+    let _ = soap_call(r.av_transport, "Seek", args, ACTION_TIMEOUT_MS)?
+}
+
+/// Queries current transport state, position/duration, and optional volume/mute.
+pub fn status(r: DlnaRenderer) -> bs_core.PlaybackStatus
+    needs { http.Client } fails { bs_core.StreamError }
+{
+    let inst_args = soap_arg("InstanceID", "0")
+    let transport_xml = soap_call(r.av_transport, "GetTransportInfo", inst_args, QUERY_TIMEOUT_MS)?
+    let state = parse_transport_state(transport_xml)
+
+    let px = soap_call(r.av_transport, "GetPositionInfo", inst_args, QUERY_TIMEOUT_MS) ?? ""
+    let position_secs = 0.0
+    let duration_secs: Option<f64> = .None
+    let title = ""
+    if !px.is_empty() {
+        let parsed = parse_position_info(px)
+        position_secs = parsed.0
+        duration_secs = parsed.1
+        if xml_first_text(px, "TrackMetaData") is .Some(meta) {
+            if !meta.is_empty() && meta != "NOT_IMPLEMENTED" {
+                title = xml_first_text(meta, "title") ?? ""
+            }
+        }
+    }
+
+    let volume: Option<u32> = .None
+    let muted: Option<bool> = .None
+    if r.rendering_control is .Some(rc) {
+        let ch_args = soap_arg("InstanceID", "0")
+        ch_args.push(soap_arg("Channel", "Master"))
+        let vx = soap_call(rc, "GetVolume", ch_args, QUERY_TIMEOUT_MS) ?? ""
+        if !vx.is_empty() {
+            volume = parse_volume(vx)
+        }
+        let mx = soap_call(rc, "GetMute", ch_args, QUERY_TIMEOUT_MS) ?? ""
+        if !mx.is_empty() {
+            muted = parse_mute(mx)
+        }
+    }
+
+    bs_core.PlaybackStatus {
+        state,
+        position_secs,
+        duration_secs,
+        volume,
+        muted,
+        title,
+    }
+}
+
+/// Sets the renderer's master volume (clamped to `0..=100`) via `RenderingControl#SetVolume`.
+pub fn set_volume(r: DlnaRenderer, volume: u32) needs { http.Client } fails { bs_core.StreamError } {
+    let .Some(rc) = r.rendering_control else {
+        fail .Unsupported("DLNA renderer '${r.device.name}' does not support RenderingControl")
+    }
+    let clamped = if volume > 100u32 { 100u32 } else { volume }
+    let args = soap_arg("InstanceID", "0")
+    args.push(soap_arg("Channel", "Master"))
+    args.push(soap_arg("DesiredVolume", "$clamped"))
+    let _ = soap_call(rc, "SetVolume", args, QUERY_TIMEOUT_MS)?
+}
+
+/// Sets the renderer's master mute state via `RenderingControl#SetMute`.
+pub fn set_mute(r: DlnaRenderer, muted: bool) needs { http.Client } fails { bs_core.StreamError } {
+    let .Some(rc) = r.rendering_control else {
+        fail .Unsupported("DLNA renderer '${r.device.name}' does not support RenderingControl")
+    }
+    let args = soap_arg("InstanceID", "0")
+    args.push(soap_arg("Channel", "Master"))
+    args.push(soap_arg("DesiredMute", if muted { "1" } else { "0" }))
+    let _ = soap_call(rc, "SetMute", args, QUERY_TIMEOUT_MS)?
+}

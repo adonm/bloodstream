@@ -1,0 +1,641 @@
+/// `bloodstream`: unified pure-Blood facade combining catalog & torrent search,
+/// Premiumize cached stream resolution, LAN discovery (SSDP + mDNS),
+/// DLNA, Google Cast (CastV2), AirPlay 1 & 2, and LAN HTTP media proxying.
+namespace bloodstream
+
+/// Result of parsing a natural-language watch query such as `"Breaking Bad s5ep3"`
+/// or `"Blade Runner 2049"`.
+@derive(Eq, Show)
+pub struct ParsedWatchQuery {
+    pub title: str
+    pub episode: Option<bs_core.Episode> = .None
+}
+
+/// Complete resolved playback bundle ready to cast or proxy to a TV.
+@derive(Eq, Show)
+pub struct ResolvedPlayback {
+    pub card: bs_core.TitleCard
+    pub details: bs_core.TitleDetails
+    pub episode: Option<bs_core.Episode> = .None
+    pub stream: bs_premiumize.ResolvedStream
+    pub item: bs_core.MediaItem
+}
+
+/// Parses a protocol name (`"dlna"`, `"upnp"`, `"cast"`, `"chromecast"`, `"airplay"`).
+pub fn parse_protocol(name: str) -> Option<bs_core.CastProtocol> {
+    let lower = bs_core.ascii_lower(bs_core.trim_ascii(name))
+    if lower == "dlna" || lower == "upnp" {
+        .Some(.Dlna)
+    } else if lower == "cast" || lower == "chromecast" || lower == "googlecast" {
+        .Some(.GoogleCast)
+    } else if lower == "airplay" || lower == "airplay2" || lower == "ap" {
+        .Some(.AirPlay)
+    } else {
+        .None
+    }
+}
+
+/// Returns the default `DeviceProfile` tuned for a discovered cast target.
+pub fn profile_for_device(device: bs_core.CastDevice) -> bs_core.DeviceProfile {
+    match device.protocol {
+        .Dlna => bs_core.DeviceProfile.dlna_4k(),
+        .GoogleCast => bs_core.DeviceProfile.chromecast(),
+        .AirPlay => bs_core.DeviceProfile.airplay(),
+    }
+}
+
+/// Parses a natural-language watch query into a clean title string and optional `Episode`.
+///
+/// Examples:
+/// - `"Breaking Bad s5ep3"` -> `title = "Breaking Bad", episode = Some(S05E03)`
+/// - `"Attack on Titan 3x17"` -> `title = "Attack on Titan", episode = Some(S03E17)`
+/// - `"The Bear season 2 episode 4"` -> `title = "The Bear", episode = Some(S02E04)`
+/// - `"Blade Runner 2049"` -> `title = "Blade Runner 2049", episode = None`
+pub fn parse_watch_query(raw: str) -> ParsedWatchQuery {
+    let trimmed = bs_core.trim_ascii(raw)
+    if trimmed.is_empty() {
+        return ParsedWatchQuery { title: "", episode: .None }
+    }
+    let ep_opt = bs_core.parse_episode_query(trimmed)
+    let .Some(ep) = ep_opt else {
+        return ParsedWatchQuery { title: trimmed, episode: .None }
+    }
+    let cleaned = strip_episode_tokens(trimmed)
+    let title = if cleaned.is_empty() { trimmed } else { cleaned }
+    ParsedWatchQuery { title, episode: .Some(ep) }
+}
+
+priv fn strip_episode_tokens(raw: str) -> str {
+    let tokens = bs_core.tokenize_spaced(raw)
+    if tokens.is_empty() {
+        return ""
+    }
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let lower = bs_core.ascii_lower(tok)
+        // `season 5 episode 3` / `s 5 e 3`
+        if (lower == "season" || lower == "s" || lower == "series")
+            && i + 1 < tokens.len()
+            && bs_core.is_digits(tokens[i + 1])
+        {
+            i += 2
+            if i + 1 < tokens.len() {
+                let next_l = bs_core.ascii_lower(tokens[i])
+                if (next_l == "episode" || next_l == "ep" || next_l == "e")
+                    && bs_core.is_digits(tokens[i + 1])
+                {
+                    i += 2
+                }
+            }
+            continue
+        }
+        // `s5ep3`, `S05E03`, `5x03`, `5:3`
+        if bs_core.parse_episode_query(tok).is_some() {
+            i += 1
+            continue
+        }
+        kept.push(tok.clone())
+        i += 1
+    }
+    std.text.join(kept, " ")
+}
+
+/// Discovers LAN DLNA (SSDP + UPnP description), Google Cast (mDNS), and AirPlay (mDNS) devices.
+pub fn discover_devices(
+    timeout_ms: u64 = 2000,
+) -> Vec<bs_core.CastDevice> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let devices: Vec<bs_core.CastDevice> = []
+    let ssdp_err: Option<bs_core.StreamError> = .None
+    let mdns_err: Option<bs_core.StreamError> = .None
+
+    let ssdp_hits: Vec<bs_discovery.SsdpHit> = try {
+        bs_discovery.discover_ssdp(timeout_ms)?
+    } catch {
+        e => {
+            ssdp_err = .Some(e)
+            []
+        }
+    }
+
+    for hit in ssdp_hits {
+        let dev = try {
+            let renderer = bs_dlna.describe_renderer(hit.location)?
+            renderer.device
+        } catch {
+            bs_core.StreamError.InvalidInput(_)
+            | bs_core.StreamError.Network(_)
+            | bs_core.StreamError.NotCached(_)
+            | bs_core.StreamError.Protocol(_)
+            | bs_core.StreamError.Auth(_)
+            | bs_core.StreamError.NotFound(_)
+            | bs_core.StreamError.Unsupported(_)
+            | bs_core.StreamError.Timeout(_) => bs_core.CastDevice {
+                id: if hit.usn.is_empty() { hit.location.clone() } else { hit.usn.clone() },
+                name: if hit.server.is_empty() { hit.source_ip.clone() } else { hit.server.clone() },
+                protocol: .Dlna,
+                host: hit.source_ip.clone(),
+                port: parse_url_port(hit.location, 80u16),
+                location_url: hit.location.clone(),
+            }
+        }
+        push_unique_device(mut devices, dev)
+    }
+
+    let mdns_devs: Vec<bs_core.CastDevice> = try {
+        bs_discovery.discover_mdns(timeout_ms)?
+    } catch {
+        e => {
+            mdns_err = .Some(e)
+            []
+        }
+    }
+    for dev in mdns_devs {
+        push_unique_device(mut devices, dev)
+    }
+
+    if devices.is_empty() {
+        if ssdp_err is .Some(se) && mdns_err is .Some(me) {
+            fail .Network("discovery failed (SSDP: ${se.message()}; mDNS: ${me.message()})")
+        }
+    }
+    devices
+}
+
+priv fn push_unique_device(mut out: Vec<bs_core.CastDevice>, dev: bs_core.CastDevice) {
+    for i in 0..out.len() {
+        let cur = out[i]
+        if cur.protocol == dev.protocol && cur.host == dev.host && cur.port == dev.port {
+            if cur.name.is_empty() && !dev.name.is_empty() {
+                out[i] = dev.clone()
+            }
+            return
+        }
+    }
+    out.push(dev.clone())
+}
+
+priv fn parse_url_port(url: str, fallback: u16) -> u16 {
+    let rest = if url.starts_with("http://") {
+        url[7..url.len()].clone()
+    } else if url.starts_with("https://") {
+        url[8..url.len()].clone()
+    } else {
+        url.clone()
+    }
+    let authority = match bs_core.split_byte(rest, '/') {
+        .Some(pair) => pair.0,
+        .None => rest,
+    }
+    match bs_core.rsplit_byte(authority, ':') {
+        .Some(pair) => match bs_core.parse_u32(pair.1) {
+            .Some(p) if p > 0 && p <= 65535 => p.to_u16(),
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+/// Selects the best matching device from `devices` by name, model, manufacturer, host, or ID.
+///
+/// When `query` is empty, prefers video-capable devices over audio-only AirPlay speakers.
+pub fn find_device(
+    devices: Vec<bs_core.CastDevice>,
+    query: str,
+    protocol_filter: Option<bs_core.CastProtocol> = .None,
+) -> Option<bs_core.CastDevice> {
+    let filtered: Vec<bs_core.CastDevice> = []
+    for d in devices {
+        if protocol_filter is .Some(want) && d.protocol != want {
+            continue
+        }
+        filtered.push(d.clone())
+    }
+    if filtered.is_empty() {
+        return .None
+    }
+    let q = bs_core.ascii_lower(bs_core.trim_ascii(query))
+    if q.is_empty() {
+        for d in filtered {
+            if is_video_capable(d) {
+                return .Some(d.clone())
+            }
+        }
+        return .Some(filtered[0].clone())
+    }
+    // 1. Exact host, ID, or case-insensitive name match.
+    for d in filtered {
+        if bs_core.ascii_lower(d.host) == q
+            || bs_core.ascii_lower(d.id) == q
+            || bs_core.ascii_lower(d.name) == q
+        {
+            return .Some(d.clone())
+        }
+    }
+    // 2. Substring match on name, model, manufacturer, or host (prefer video-capable).
+    let best: Option<bs_core.CastDevice> = .None
+    for d in filtered {
+        let matches = bs_core.ascii_lower(d.name).contains(q)
+            || bs_core.ascii_lower(d.model).contains(q)
+            || bs_core.ascii_lower(d.manufacturer).contains(q)
+            || bs_core.ascii_lower(d.host).contains(q)
+        if matches {
+            if is_video_capable(d) {
+                return .Some(d.clone())
+            }
+            if best.is_none() {
+                best = .Some(d.clone())
+            }
+        }
+    }
+    best
+}
+
+priv fn is_video_capable(d: bs_core.CastDevice) -> bool {
+    match d.protocol {
+        .Dlna | .GoogleCast => true,
+        .AirPlay => match d.airplay_features {
+            .Some(f) => f.video_v1 || f.video_v2 || f.unified_media_control,
+            .None => true,
+        },
+    }
+}
+
+/// Searches Cinemeta + torrent indexers for `query` (e.g. `"Breaking Bad s5ep3"` or `"Dune 2021"`),
+/// checks Premiumize cache, resolves a cached direct stream, and builds a ready-to-cast `MediaItem`.
+pub fn search_and_resolve(
+    query: str,
+    pm_config: bs_premiumize.Config,
+    indexer_config: bs_search.IndexerConfig,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+) -> ResolvedPlayback needs { http.Client } fails { bs_core.StreamError } {
+    let parsed = parse_watch_query(query)
+    if parsed.title.is_empty() {
+        fail .InvalidInput("watch query cannot be empty")
+    }
+    let cards = bs_search.search_titles(parsed.title, 10)?
+    let .Some(card) = select_best_card(cards, parsed.title, parsed.episode) else {
+        fail .NotFound("no catalog title found for '${parsed.title}'")
+    }
+    let details = bs_search.title_details(card.id, card.kind)?
+    let abs_ep: Option<u32> = match parsed.episode {
+        .Some(ep) => details.absolute_episode(ep),
+        .None => .None,
+    }
+    let releases = bs_search.search_for_title(details, parsed.episode, indexer_config, profile)?
+    if releases.is_empty() {
+        fail .NotFound("no matching releases found for '${details.card.name}'")
+    }
+    let stream = bs_premiumize.resolve_cached(
+        pm_config,
+        releases,
+        parsed.episode,
+        abs_ep,
+        profile,
+        queue_if_uncached,
+    )?
+    let display_title = match parsed.episode {
+        .Some(ep) => "${details.card.name} ${ep.code()}",
+        .None => details.card.name.clone(),
+    }
+    let prefer_stream_link = match bs_core.file_type_of(stream.video_file.path) {
+        .Some(ft) => match ft.container {
+            .Some(c) => !profile.supports_container(c),
+            .None => false,
+        },
+        .None => false,
+    }
+    let item = bs_premiumize.to_media_item(stream, display_title, prefer_stream_link)
+    ResolvedPlayback {
+        card,
+        details,
+        episode: parsed.episode,
+        stream,
+        item,
+    }
+}
+
+/// Picks the best matching catalog card for `query_title` (preferring exact normalized
+/// title matches and `.Series` when an episode was requested).
+pub fn select_best_card(
+    cards: Vec<bs_core.TitleCard>,
+    query_title: str,
+    want_episode: Option<bs_core.Episode>,
+) -> Option<bs_core.TitleCard> {
+    if cards.is_empty() {
+        return .None
+    }
+    let want_norm = bs_core.normalize_title(query_title)
+    let want_series = want_episode.is_some()
+    let best_idx: u64 = 0
+    let best_score: i64 = -100_000
+    for i in 0..cards.len() {
+        let c = cards[i]
+        let score: i64 = 0
+        if want_series {
+            if c.kind == .Series { score += 500 } else { score -= 300 }
+        }
+        let cn = bs_core.normalize_title(c.name)
+        if cn == want_norm {
+            score += 1000
+        } else if cn.starts_with(want_norm) || want_norm.starts_with(cn) {
+            score += 400
+        }
+        // Slight preference for earlier catalog relevance order.
+        score -= i.to_i64() * 5
+        if score > best_score {
+            best_score = score
+            best_idx = i
+        }
+    }
+    .Some(cards[best_idx].clone())
+}
+
+/// Unified linear handle over an active DLNA, Google Cast, or AirPlay playback session.
+priv linear enum CastHandleInner {
+    Closed,
+    Dlna { renderer: bs_dlna.DlnaRenderer },
+    Cast { session: bs_cast.CastSession },
+    AirPlay { session: bs_airplay.AirPlaySession },
+}
+
+pub linear struct CastHandle {
+    priv inner: CastHandleInner
+}
+
+/// Connects to a discovered `CastDevice` using its protocol (`Dlna`, `Cast`, or `AirPlay`).
+pub fn CastHandle.connect(
+    device: bs_core.CastDevice,
+    airplay_creds: Option<bs_airplay.HapCredentials> = .None,
+    timeout_ms: u64 = 10_000,
+) -> CastHandle needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { bs_core.StreamError } {
+    match device.protocol {
+        .Dlna => {
+            if device.location_url.is_empty() {
+                fail .InvalidInput("DLNA device '${device.name}' is missing location_url")
+            }
+            let loc = device.location_url
+            let renderer = bs_dlna.describe_renderer(loc)?
+            CastHandle { inner: .Dlna { renderer } }
+        }
+        .GoogleCast => {
+            let port = if device.port == 0 { 8009u16 } else { device.port }
+            let session = bs_cast.connect(device.host, port, timeout_ms)?
+            CastHandle { inner: .Cast { session } }
+        }
+        .AirPlay => {
+            let port = if device.port == 0 { 7000u16 } else { device.port }
+            let mode: bs_airplay.AirPlayMode = match device.airplay_features {
+                .Some(f) => {
+                    if f.unified_media_control && !f.video_v1 {
+                        .PlayQueue
+                    } else {
+                        .Auto
+                    }
+                }
+                .None => .Auto,
+            }
+            let session = match airplay_creds {
+                .Some(creds) => bs_airplay.AirPlaySession.connect_with_credentials(
+                    device.host,
+                    port,
+                    creds,
+                    mode,
+                    timeout_ms,
+                )?,
+                .None => bs_airplay.AirPlaySession.connect_transient(
+                    device.host,
+                    port,
+                    mode,
+                    timeout_ms,
+                )?,
+            }
+            CastHandle { inner: .AirPlay { session } }
+        }
+    }
+}
+
+/// Starts playing `item` on the connected TV/receiver.
+pub fn CastHandle.play(
+    mut handle: CastHandle,
+    item: bs_core.MediaItem,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.play(renderer, item)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { let _ = bs_cast.load(mut session, item)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.play(item)? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Pauses active playback.
+pub fn CastHandle.pause(
+    mut handle: CastHandle,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.pause(renderer)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.pause(mut session)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.pause()? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Resumes paused playback.
+pub fn CastHandle.resume(
+    mut handle: CastHandle,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.resume(renderer)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.play(mut session)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.resume()? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Stops playback.
+pub fn CastHandle.stop(
+    mut handle: CastHandle,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.stop(renderer)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.stop(mut session)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.stop()? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Seeks playback to `secs` seconds from the start.
+pub fn CastHandle.seek(
+    mut handle: CastHandle,
+    secs: f64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.seek(renderer, secs)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.seek(mut session, secs)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.seek(secs)? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Queries live playback state, position, duration, and volume.
+pub fn CastHandle.status(
+    mut handle: CastHandle,
+) -> bs_core.PlaybackStatus needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<bs_core.PlaybackStatus, bs_core.StreamError> = try { bs_dlna.status(renderer)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(st) => st, .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<bs_core.PlaybackStatus, bs_core.StreamError> = try { bs_cast.status(mut session)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(st) => st, .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<bs_core.PlaybackStatus, bs_core.StreamError> = try { session.status()? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(st) => st, .Err(e) => fail e }
+        }
+    }
+}
+
+/// Sets receiver volume (`0..=100`, supported on DLNA and Google Cast).
+pub fn CastHandle.set_volume(
+    mut handle: CastHandle,
+    volume_0_100: u32,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.set_volume(renderer, volume_0_100)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.set_volume(mut session, volume_0_100)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            restore_inner(mut handle, .AirPlay { session })
+            fail .Unsupported("volume control is not supported over AirPlay video sessions")
+        }
+    }
+}
+
+/// Mutes or unmutes the receiver (supported on DLNA and Google Cast).
+pub fn CastHandle.set_mute(
+    mut handle: CastHandle,
+    muted: bool,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .Dlna { renderer } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_dlna.set_mute(renderer, muted)? }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try { bs_cast.set_mute(mut session, muted)? }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            restore_inner(mut handle, .AirPlay { session })
+            fail .Unsupported("mute control is not supported over AirPlay video sessions")
+        }
+    }
+}
+
+/// Closes underlying network resources held by the cast session.
+pub fn CastHandle.close(move handle: CastHandle) needs { std.sys.Net } {
+    let CastHandle { inner } = move handle
+    match inner {
+        .Closed => (),
+        .Dlna { .. } => (),
+        .Cast { session } => bs_cast.close(move session),
+        .AirPlay { session } => session.close(),
+    }
+}
+
+priv fn restore_inner(mut handle: CastHandle, move next: CastHandleInner) needs { std.sys.Net } {
+    let old = std.mem.replace(mut handle.inner, move next)
+    match old {
+        .Closed => (),
+        .Dlna { .. } => (),
+        .Cast { session } => bs_cast.close(move session),
+        .AirPlay { session } => session.close(),
+    }
+}

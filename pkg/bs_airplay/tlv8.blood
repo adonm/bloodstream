@@ -1,0 +1,155 @@
+/// HAP TLV8 (Tag-Length-Value with 8-bit length) codec used by AirPlay 2
+/// HomeKit Accessory Protocol (HAP) Pair-Setup and Pair-Verify exchanges.
+namespace bs_airplay
+
+/// HAP TLV tag: pairing method (`0x00` = Pair-Setup, `0x02` = Pair-Verify).
+pub const TAG_METHOD: u8 = 0x00u8
+/// HAP TLV tag: UTF-8 pairing identifier.
+pub const TAG_IDENTIFIER: u8 = 0x01u8
+/// HAP TLV tag: 16-byte SRP salt.
+pub const TAG_SALT: u8 = 0x02u8
+/// HAP TLV tag: SRP (384-byte), X25519 (32-byte), or Ed25519 (32-byte) public key.
+pub const TAG_PUBLIC_KEY: u8 = 0x03u8
+/// HAP TLV tag: 64-byte SRP SHA-512 proof (`M1` or `M2`).
+pub const TAG_PROOF: u8 = 0x04u8
+/// HAP TLV tag: ChaCha20-Poly1305 ciphertext plus 16-byte authentication tag.
+pub const TAG_ENCRYPTED_DATA: u8 = 0x05u8
+/// HAP TLV tag: handshake sequence / state number (`M1`..`M6`).
+pub const TAG_STATE: u8 = 0x06u8
+/// HAP TLV tag: HAP error code (`1`..`7`).
+pub const TAG_ERROR: u8 = 0x07u8
+/// HAP TLV tag: retry delay in seconds.
+pub const TAG_RETRY_DELAY: u8 = 0x08u8
+/// HAP TLV tag: X.509 certificate payload.
+pub const TAG_CERTIFICATE: u8 = 0x09u8
+/// HAP TLV tag: 64-byte Ed25519 signature.
+pub const TAG_SIGNATURE: u8 = 0x0Au8
+/// HAP TLV tag: pairing permissions byte.
+pub const TAG_PERMISSIONS: u8 = 0x0Bu8
+/// HAP TLV tag: non-final fragment payload.
+pub const TAG_FRAGMENT_DATA: u8 = 0x0Cu8
+/// HAP TLV tag: final fragment payload.
+pub const TAG_FRAGMENT_LAST: u8 = 0x0Du8
+/// HAP TLV tag: pairing flags (`0x10` = transient pairing).
+pub const TAG_FLAGS: u8 = 0x13u8
+
+/// HAP pairing method: Pair-Setup (`0x00`).
+pub const METHOD_PAIR_SETUP: u8 = 0x00u8
+/// HAP pairing method: Pair-Verify (`0x02`).
+pub const METHOD_PAIR_VERIFY: u8 = 0x02u8
+/// HAP pairing flag: transient pairing (`0x10`, no persistent credentials).
+pub const FLAG_TRANSIENT: u8 = 0x10u8
+
+/// One logical TLV8 item (already reassembled across 255-byte wire fragments).
+@derive(Eq, Show)
+pub struct TlvItem {
+    pub tag: u8
+    pub value: Vec<u8>
+}
+
+/// Constructs a [[TlvItem]] from a tag and owned byte vector.
+pub fn tlv8_item(tag: u8, value: Vec<u8>) -> TlvItem {
+    TlvItem { tag, value: value.clone() }
+}
+
+/// Constructs a single-byte [[TlvItem]] (e.g. method, state, flags, error).
+pub fn tlv8_item_u8(tag: u8, value: u8) -> TlvItem {
+    TlvItem { tag, value: [value] }
+}
+
+/// Encodes ordered TLV8 items into wire bytes, automatically fragmenting any
+/// value longer than 255 bytes into consecutive chunks with the same tag and
+/// preserving 0-length items as `[tag, 0]`.
+pub fn tlv8_encode(items: Vec<TlvItem>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        let len = item.value.len()
+        if len == 0 {
+            out.push_byte(item.tag)
+            out.push_byte(0u8)
+            continue
+        }
+        let offset: u64 = 0
+        while offset < len {
+            let rem = len - offset
+            let chunk = if rem > 255 { 255 } else { rem }
+            out.push_byte(item.tag)
+            out.push_byte(chunk.to_u8())
+            out.push_bytes(item.value[offset..offset + chunk])
+            offset += chunk
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a TLV8 byte slice, reassembling consecutive fragments that share a
+/// tag into a single [[TlvItem]] and rejecting truncated headers or payloads.
+pub fn tlv8_decode(bytes: [u8]) -> Vec<TlvItem> fails { bs_core.StreamError } {
+    let items: Vec<TlvItem> = []
+    let offset: u64 = 0
+    let n = bytes.len()
+    let has_prev = false
+    let prev_tag: u8 = 0u8
+    while offset < n {
+        if offset + 2 > n {
+            fail .Protocol("TLV8 truncated header at offset $offset")
+        }
+        let tag = bytes[offset]
+        let length = bytes[offset + 1].to_u64()
+        offset += 2
+        if offset + length > n {
+            fail .Protocol("TLV8 value overflows input (tag=$tag, length=$length)")
+        }
+        if has_prev && tag == prev_tag {
+            let last_idx = items.len() - 1
+            for i in 0..length {
+                items[last_idx].value.push(bytes[offset + i])
+            }
+        } else {
+            let val: Vec<u8> = Vec.with_capacity(length)
+            for i in 0..length {
+                val.push(bytes[offset + i])
+            }
+            items.push(TlvItem { tag, value: val })
+            has_prev = true
+            prev_tag = tag
+        }
+        offset += length
+    }
+    items
+}
+
+/// Returns the cloned byte payload for the first item matching `tag`.
+pub fn tlv8_get(items: Vec<TlvItem>, tag: u8) -> Option<Vec<u8>> {
+    for item in items {
+        if item.tag == tag {
+            return .Some(item.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first byte of the first item matching `tag`, if non-empty.
+pub fn tlv8_get_u8(items: Vec<TlvItem>, tag: u8) -> Option<u8> {
+    for item in items {
+        if item.tag == tag {
+            if item.value.is_empty() { return .None }
+            return .Some(item.value[0])
+        }
+    }
+    .None
+}
+
+/// Human-readable HAP TLV error name for `TAG_ERROR` codes.
+pub fn tlv8_error_name(code: u8) -> str {
+    match code {
+        1u8 => "kTLVError_Unknown",
+        2u8 => "kTLVError_Authentication",
+        3u8 => "kTLVError_Backoff",
+        4u8 => "kTLVError_MaxPeers",
+        5u8 => "kTLVError_MaxTries",
+        6u8 => "kTLVError_Unavailable",
+        7u8 => "kTLVError_Busy",
+        _ => "kTLVError_Code($code)",
+    }
+}

@@ -1,0 +1,90 @@
+# Bandage static analysis configuration for bloodstream.
+
+public_packages = [
+    "bs_core",
+    "bs_search",
+    "bs_premiumize",
+    "bs_discovery",
+    "bs_dlna",
+    "bs_cast",
+    "bs_airplay",
+    "bs_proxy",
+    "bloodstream",
+]
+
+[rules]
+unused-variant = "error"
+unused-field = "error"
+duplicate-function = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"
+
+# bs_core is a pure, zero-dependency, zero-capability domain and parser core.
+[[boundary]]
+from = "bs_core"
+deny = [
+    "bs_search",
+    "bs_premiumize",
+    "bs_discovery",
+    "bs_dlna",
+    "bs_cast",
+    "bs_airplay",
+    "bs_proxy",
+    "bloodstream",
+    "bs_cli",
+    "http",
+    "tls",
+    "tls12",
+    "proto",
+    "xml",
+    "dns_wire",
+    "neotales.darwin.plist",
+]
+
+# Peer protocol/provider packages do not depend on each other or the facade/CLI.
+[[boundary]]
+from = "bs_search"
+deny = ["bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_premiumize"
+deny = ["bs_search", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_discovery"
+deny = ["bs_search", "bs_premiumize", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_dlna"
+deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_cast"
+deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_airplay"
+deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_proxy", "bloodstream", "bs_cli"]
+
+[[boundary]]
+from = "bs_proxy"
+deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bloodstream", "bs_cli"]
+
+# External protocol codecs stay encapsulated in their owning protocol package.
+[[boundary]]
+to = "dns_wire"
+only_from = ["bs_discovery"]
+
+[[boundary]]
+to = "tls12"
+only_from = ["bs_cast"]
+
+[[boundary]]
+to = "proto"
+only_from = ["bs_cast"]
+
+[[boundary]]
+to = "neotales.darwin.plist"
+only_from = ["bs_airplay"]

@@ -1,0 +1,214 @@
+/// RSS / Torznab XML parsing (backed by Blood's `pkg/xml` scanner) and human size parsing.
+namespace bs_search
+
+/// One `<item>` extracted from an RSS 2.0 / Nyaa / Torznab feed.
+priv struct RssItem {
+    pub fields: Vec<(str, str)> = []
+    pub attrs: Vec<(str, str)> = []
+    pub enclosure_url: Option<str> = .None
+    pub enclosure_length: Option<u64> = .None
+}
+
+/// Returns the first non-empty field value with local element name `name`.
+priv fn rss_field(item: RssItem, name: str) -> Option<str> {
+    for i in 0..item.fields.len() {
+        if item.fields[i].0 == name && !item.fields[i].1.is_empty() {
+            return .Some(item.fields[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first `<torznab:attr name="..." value="..."/>` value matching `name` (case-insensitive).
+priv fn rss_attr(item: RssItem, name: str) -> Option<str> {
+    for i in 0..item.attrs.len() {
+        if bs_core.eq_ascii_case(item.attrs[i].0, name) && !item.attrs[i].1.is_empty() {
+            return .Some(item.attrs[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Formats an `xml.Error` as a readable diagnostic message.
+priv fn xml_error_text(err: xml.Error) -> str {
+    match err {
+        .Malformed { at, .. } => "malformed XML at byte $at",
+        .Truncated { at } => "truncated XML at byte $at",
+        .TooLarge { at, cap } => "XML token exceeds $cap bytes at byte $at",
+        .TooManyAttributes { at, cap } => "XML tag exceeds $cap attributes at byte $at",
+        .WrongState { at } => "XML scanner wrong state at byte $at",
+    }
+}
+
+/// Parses an RSS 2.0 / Nyaa / Torznab XML document into `Vec<RssItem>` via `pkg/xml`.
+priv fn parse_rss_items(body: Vec<u8>, source: str) -> Vec<RssItem> fails { bs_core.StreamError } {
+    let non_ws = for b in body {
+        if !bs_core.is_ascii_space(b) { break true }
+    } else {
+        false
+    }
+    if !non_ws {
+        fail .Protocol("$source returned empty XML body")
+    }
+
+    let scanner = xml.Scanner.new()
+    scanner.push(body.view_of())
+    scanner.finish()
+
+    let items: Vec<RssItem> = []
+    let seen_root = false
+    let in_item = false
+    let item_depth: u64 = 0
+    let current = RssItem {}
+    let field_name: Option<str> = .None
+    let field_val: str = ""
+
+    loop {
+        let step = scanner.next() catch {
+            e => fail .Protocol("$source XML error: ${xml_error_text(e)}")
+        }
+        match step {
+            .NeedMore | .Eof => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let empty = token.kind is .EmptyTag
+                        let local = std.text.from_utf8_lossy(token.local(buf))
+                        if !seen_root {
+                            seen_root = true
+                            if local == "error" {
+                                let code = match token.attr(buf, "code") {
+                                    .Some(a) => a.value(buf),
+                                    .None => "",
+                                }
+                                let desc = match token.attr(buf, "description") {
+                                    .Some(a) => a.value(buf),
+                                    .None => "indexer returned XML error",
+                                }
+                                if code == "100" || code == "101" || code == "102" {
+                                    fail .Auth("$source error $code: $desc")
+                                }
+                                fail .Protocol("$source error $code: $desc")
+                            }
+                            if local != "rss" && local != "feed" {
+                                fail .Protocol("$source expected <rss> root element, got <$local>")
+                            }
+                        }
+
+                        if !in_item {
+                            if local == "item" && !empty {
+                                in_item = true
+                                item_depth = 0
+                                current = RssItem {}
+                                field_name = .None
+                                field_val = ""
+                            }
+                        } else {
+                            if local == "attr" {
+                                if token.attr(buf, "name") is .Some(k_attr) {
+                                    if token.attr(buf, "value") is .Some(v_attr) {
+                                        current.attrs.push((k_attr.value(buf), v_attr.value(buf)))
+                                    }
+                                }
+                            } else if local == "enclosure" {
+                                if token.attr(buf, "url") is .Some(u_attr) {
+                                    let u = bs_core.trim_ascii(u_attr.value(buf))
+                                    if !u.is_empty() { current.enclosure_url = .Some(u) }
+                                }
+                                if token.attr(buf, "length") is .Some(l_attr) {
+                                    let parsed = bs_core.parse_u64(bs_core.trim_ascii(l_attr.value(buf)))
+                                    if parsed.is_some() { current.enclosure_length = parsed }
+                                }
+                            } else if !empty && item_depth == 0 {
+                                field_name = .Some(local)
+                                field_val = ""
+                            }
+                            if !empty {
+                                item_depth += 1
+                            }
+                        }
+                    }
+                    .Text => {
+                        if in_item && field_name.is_some() {
+                            field_val.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_item && field_name.is_some() {
+                            field_val.push(std.text.from_utf8_lossy(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        if in_item {
+                            let local = std.text.from_utf8_lossy(token.local(buf))
+                            if item_depth == 0 && local == "item" {
+                                items.push(current)
+                                current = RssItem {}
+                                in_item = false
+                                field_name = .None
+                                field_val = ""
+                            } else if item_depth > 0 {
+                                item_depth -= 1
+                                if item_depth == 0 {
+                                    if field_name is .Some(fname) {
+                                        current.fields.push((fname.clone(), bs_core.trim_ascii(field_val)))
+                                        field_name = .None
+                                        field_val = ""
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Comment | .Pi | .Declaration => (),
+                }
+            }
+        }
+    }
+
+    if !seen_root {
+        fail .Protocol("$source XML document contained no root element")
+    }
+    items
+}
+
+/// Parses a human-readable size string such as `"1.4 GiB"`, `"850 MiB"`, `"700 MB"`, or `"123456"`.
+priv fn parse_size_str(input: str) -> Option<u64> {
+    let s = bs_core.trim_ascii(input)
+    if s.is_empty() { return .None }
+    if bs_core.parse_u64(s) is .Some(exact) { return .Some(exact) }
+
+    let split: u64 = 0
+    while split < s.len() {
+        let b = s.byte(split)
+        if bs_core.is_ascii_digit(b) || b == '.' {
+            split += 1
+        } else {
+            break
+        }
+    }
+    if split == 0 { return .None }
+    let num_str = s[0..split].clone()
+    let num = std.num.parse_f64(num_str) catch { std.Malformed => return .None }
+    if !std.f64.is_finite(num) || num < 0.0 { return .None }
+
+    let unit = bs_core.ascii_lower(bs_core.trim_ascii(s[split..s.len()].clone()))
+    let kib: f64 = 1024.0
+    let mult: f64 = match unit {
+        "" | "b" | "bytes" => 1.0,
+        "k" | "kb" => 1_000.0,
+        "m" | "mb" => 1_000_000.0,
+        "g" | "gb" => 1_000_000_000.0,
+        "t" | "tb" => 1_000_000_000_000.0,
+        "kib" => kib,
+        "mib" => kib * kib,
+        "gib" => kib * kib * kib,
+        "tib" => kib * kib * kib * kib,
+        _ => return .None,
+    }
+    let bytes = num * mult
+    if !std.f64.is_finite(bytes) || bytes < 0.0 || bytes > 18_446_744_073_709_551_615.0 {
+        return .None
+    }
+    .Some(std.f64.round(bytes).to_u64())
+}
