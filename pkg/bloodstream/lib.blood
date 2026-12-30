@@ -639,3 +639,22 @@ priv fn restore_inner(mut handle: CastHandle, move next: CastHandleInner) needs 
         .AirPlay { session } => session.close(),
     }
 }
+
+/// Rewrites `item` (and any companion subtitles) to plain LAN HTTP URLs registered in `reg`
+/// using the host IPv4 interface on the same subnet as `device.host`.
+///
+/// Automatically enables SRT -> WebVTT conversion for Google Cast and AirPlay while preserving
+/// native `.srt` subtitles for DLNA renderers.
+pub fn proxy_media_for_device(
+    reg: bs_proxy.ProxyRegistry,
+    item: bs_core.MediaItem,
+    device: bs_core.CastDevice,
+    local_port: u16,
+) -> bs_core.MediaItem needs { std.sys.Net } fails { bs_core.StreamError } {
+    let .Some(local_ip) = bs_discovery.local_ip_for_peer(device.host) else {
+        fail .Network("could not determine a local LAN IPv4 address for peer '${device.host}'")
+    }
+    let base_url = "http://$local_ip:$local_port"
+    let subs_as_vtt = device.protocol != .Dlna
+    reg.rewrite_media_item(item, base_url, subs_as_vtt)
+}
