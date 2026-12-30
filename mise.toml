@@ -11,7 +11,7 @@ run = "blood lint pkg"
 
 [tasks.audit]
 description = "Run bandage architecture and dead-code audit"
-run = "bandage audit"
+run = "bandage"
 
 [tasks.test-fast]
 description = "Run pure (caps: []) bs_core tests on the Blood VM lane"
@@ -24,3 +24,12 @@ run = "blood test --engine native pkg"
 [tasks.test]
 description = "Run full test suite"
 depends = ["test-fast", "test-io"]
+
+[tasks.build]
+description = "Build standalone release bloodstream CLI binary"
+run = "mkdir -p build && blood build --release pkg/bs_cli -o build/bloodstream"
+
+[tasks.install]
+description = "Build and install standalone bloodstream CLI to ~/.local/bin/bloodstream"
+depends = ["build"]
+run = "mkdir -p \"$HOME/.local/bin\" && install -m 755 build/bloodstream \"$HOME/.local/bin/bloodstream\""

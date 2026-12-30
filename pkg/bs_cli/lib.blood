@@ -15,10 +15,38 @@ pub enum ControlAction {
     Mute { muted: bool },
 }
 
+/// Standalone CLI version string.
+pub const VERSION: str = "0.1.0"
+
+/// Sub-action for `bloodstream config`.
+@derive(Eq, Show)
+pub enum ConfigAction {
+    Path,
+    Show,
+    AddSource {
+        provider: bs_debrid.DebridProvider,
+        api_key: str = "",
+        endpoint_url: str = "",
+        label: str = "",
+    },
+    RemoveSource {
+        id: str,
+    },
+    SetDevice {
+        device: str,
+        protocol: Option<bs_core.CastProtocol> = .None,
+    },
+    ClearDevice,
+}
+
 /// Parsed CLI command.
 @derive(Eq, Show)
 pub enum CliCommand {
     Help,
+    Version,
+    Config {
+        action: ConfigAction,
+    },
     Discover {
         timeout_ms: u64 = 2000,
         json: bool = false,
@@ -83,19 +111,22 @@ pub enum CliCommand {
 /// CLI usage text.
 pub fn help_text() -> str {
     std.text.join([
-        "bloodstream - pure-Blood streaming & TV casting CLI",
+        "bloodstream ${VERSION} - pure-Blood streaming & TV casting CLI",
         "",
         "USAGE:",
-        "  bs_cli discover [--timeout <ms>] [--json]",
-        "  bs_cli info <host> [--protocol airplay|dlna|cast] [--port <p>] [--location <url>] [--handshake] [--timeout <ms>]",
-        "  bs_cli account [--provider premiumize|torbox|realdebrid|alldebrid|stremio] [--api-key <key>] [--endpoint <url>]",
-        "  bs_cli search <query...> [--limit <n>] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
-        "  bs_cli resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>] [--json]",
-        "  bs_cli cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
-        "  bs_cli pair-airplay <host> [--port <p>] [--out <file>] [--timeout <ms>]",
-        "  bs_cli control <device> <status|pause|resume|stop|seek <secs>|volume <0-100>|mute|unmute> [--protocol dlna|cast|airplay] [--creds <file>]",
+        "  bloodstream discover [--timeout <ms>] [--json]",
+        "  bloodstream info <host> [--protocol airplay|dlna|cast] [--port <p>] [--location <url>] [--handshake] [--timeout <ms>]",
+        "  bloodstream account [--provider premiumize|torbox|realdebrid|alldebrid|stremio] [--api-key <key>] [--endpoint <url>]",
+        "  bloodstream search <query...> [--limit <n>] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
+        "  bloodstream resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>] [--json]",
+        "  bloodstream cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
+        "  bloodstream pair-airplay <host> [--port <p>] [--out <file|->] [--timeout <ms>]",
+        "  bloodstream control <device> <status|pause|resume|stop|seek <secs>|volume <0-100>|mute|unmute> [--protocol dlna|cast|airplay] [--creds <file>]",
+        "  bloodstream config <path|show|add-source|remove-source|set-device|clear-device> [...]",
+        "  bloodstream --version",
         "",
-        "ENVIRONMENT (auto-discovered in priority order when --provider is omitted):",
+        "CONFIG & ENVIRONMENT (precedence: CLI flags > environment > ~/.config/bloodstream/config.json):",
+        "  BLOODSTREAM_CONFIG   Override standalone config file path",
         "  PREMIUMIZE_API_KEY   Premiumize.me API key",
         "  TORBOX_API_KEY       TorBox Bearer API token",
         "  REALDEBRID_API_KEY   Real-Debrid Bearer API token",
@@ -113,6 +144,12 @@ pub fn parse_args(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     let cmd = args[0]
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         return .Help
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return .Version
+    }
+    if cmd == "config" {
+        return parse_config(args)?
     }
     if cmd == "discover" {
         return parse_discover(args)?
@@ -138,7 +175,81 @@ pub fn parse_args(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     if cmd == "control" {
         return parse_control(args)?
     }
-    fail .InvalidInput("unknown command '$cmd' (run `bs_cli help` for usage)")
+    fail .InvalidInput("unknown command '$cmd' (run `bloodstream help` for usage)")
+}
+
+priv fn parse_config(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    if args.len() < 2 {
+        return .Config { action: .Show }
+    }
+    let sub = bs_core.ascii_lower(args[1])
+    if sub == "path" {
+        if args.len() > 2 { fail .InvalidInput("unexpected argument '${args[2]}' for config path") }
+        return .Config { action: .Path }
+    }
+    if sub == "show" {
+        if args.len() > 2 { fail .InvalidInput("unexpected argument '${args[2]}' for config show") }
+        return .Config { action: .Show }
+    }
+    if sub == "clear-device" {
+        if args.len() > 2 { fail .InvalidInput("unexpected argument '${args[2]}' for config clear-device") }
+        return .Config { action: .ClearDevice }
+    }
+    if sub == "add-source" {
+        if args.len() < 3 {
+            fail .InvalidInput("config add-source requires <provider> [--api-key <key>] [--endpoint <url>] [--label <label>]")
+        }
+        let provider = parse_provider_flag(args[2], "config add-source")?
+        let api_key = ""
+        let endpoint_url = ""
+        let label = ""
+        let i: u64 = 3
+        while i < args.len() {
+            let a = args[i]
+            if a == "--api-key" || a == "-k" {
+                api_key = need_arg(args, i, a)?
+                i += 2
+            } else if a == "--endpoint" || a == "--addon-url" || a == "-e" {
+                endpoint_url = need_arg(args, i, a)?
+                i += 2
+            } else if a == "--label" || a == "-l" {
+                label = need_arg(args, i, a)?
+                i += 2
+            } else {
+                fail .InvalidInput("unknown flag '$a' for config add-source")
+            }
+        }
+        return .Config { action: .AddSource { provider, api_key, endpoint_url, label } }
+    }
+    if sub == "remove-source" || sub == "rm-source" {
+        if args.len() != 3 {
+            fail .InvalidInput("config remove-source requires <source-id>")
+        }
+        return .Config { action: .RemoveSource { id: args[2].clone() } }
+    }
+    if sub == "set-device" {
+        let device_parts: Vec<str> = []
+        let protocol: Option<bs_core.CastProtocol> = .None
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--protocol" || a == "-p" {
+                protocol = .Some(parse_proto_flag(need_arg(args, i, a)?, a)?)
+                i += 2
+            } else if a.starts_with("--") {
+                fail .InvalidInput("unknown flag '$a' for config set-device")
+            } else {
+                device_parts.push(a.clone())
+                i += 1
+            }
+        }
+        let device = bs_core.trim_ascii(std.text.join(device_parts, " "))
+        if device.is_empty() {
+            fail .InvalidInput("config set-device requires <device> [--protocol dlna|cast|airplay]")
+        }
+        return .Config { action: .SetDevice { device, protocol } }
+    }
+    fail .InvalidInput("unknown config subcommand '$sub' (use path, show, add-source, remove-source, set-device, or clear-device)")
 }
 
 priv fn need_arg(args: [str], i: u64, flag: str) -> str fails { bs_core.StreamError } {
@@ -536,38 +647,52 @@ priv fn provider_env_var(p: bs_debrid.DebridProvider) -> str {
     }
 }
 
-/// Resolves one explicit `DebridSource` (when `--provider`, `--api-key`, or `--endpoint` is passed)
-/// or auto-discovers all configured provider environment variables in deterministic priority order.
+/// Resolves debrid/Stremio sources using precedence: CLI flags > environment variables > `config.sources`.
 pub fn resolve_debrid_sources(
     provider: Option<bs_debrid.DebridProvider>,
     api_key: str,
     endpoint_url: str,
+    config: StandaloneConfig = StandaloneConfig {},
 ) -> Vec<bs_debrid.DebridSource> needs { std.sys.Env } fails { bs_core.StreamError } {
     let key_in = bs_core.trim_ascii(api_key)
     let ep_in = bs_core.trim_ascii(endpoint_url)
 
     if provider is .Some(p) {
         if p == .StremioAddon {
-            let ep = if !ep_in.is_empty() {
-                ep_in
-            } else {
-                match env_nonempty("STREMIO_ADDON_URL") {
-                    .Some(u) => u,
-                    .None => fail .InvalidInput("Stremio addon URL required: pass --endpoint or set STREMIO_ADDON_URL"),
+            if !ep_in.is_empty() {
+                return [bs_debrid.DebridSource { id: p.id(), provider: p, endpoint_url: ep_in }]
+            }
+            if env_nonempty("STREMIO_ADDON_URL") is .Some(u) {
+                return [bs_debrid.DebridSource { id: p.id(), provider: p, endpoint_url: u }]
+            }
+            for s in config.sources {
+                if s.enabled && s.provider == .StremioAddon && !bs_core.trim_ascii(s.endpoint_url).is_empty() {
+                    return [s.clone()]
                 }
             }
-            return [bs_debrid.DebridSource { id: p.id(), provider: p, endpoint_url: ep }]
+            fail .InvalidInput("Stremio addon URL required: pass --endpoint, set STREMIO_ADDON_URL, or run `bloodstream config add-source stremio --endpoint <url>`")
         }
-        let key = if !key_in.is_empty() {
-            key_in
-        } else {
-            let env_name = provider_env_var(p)
-            match env_nonempty(env_name) {
-                .Some(k) => k,
-                .None => fail .Auth("${p.label()} API key required: pass --api-key or set $env_name"),
+        if !key_in.is_empty() {
+            return [bs_debrid.DebridSource { id: p.id(), provider: p, api_key: key_in, endpoint_url: ep_in }]
+        }
+        let env_name = provider_env_var(p)
+        if env_nonempty(env_name) is .Some(k) {
+            return [bs_debrid.DebridSource { id: p.id(), provider: p, api_key: k, endpoint_url: ep_in }]
+        }
+        for s in config.sources {
+            if s.enabled && s.provider == p && !bs_core.trim_ascii(s.api_key).is_empty() {
+                let ep = if !ep_in.is_empty() { ep_in } else { s.endpoint_url.clone() }
+                return [bs_debrid.DebridSource {
+                    id: s.effective_id(),
+                    provider: p,
+                    label: s.label.clone(),
+                    api_key: s.api_key.clone(),
+                    endpoint_url: ep,
+                    enabled: true,
+                }]
             }
         }
-        return [bs_debrid.DebridSource { id: p.id(), provider: p, api_key: key, endpoint_url: ep_in }]
+        fail .Auth("${p.label()} API key required: pass --api-key, set $env_name, or run `bloodstream config add-source ${p.id()} --api-key <key>`")
     }
 
     if !key_in.is_empty() {
@@ -593,8 +718,17 @@ pub fn resolve_debrid_sources(
     if env_nonempty("STREMIO_ADDON_URL") is .Some(u) {
         sources.push(bs_debrid.DebridSource { id: "stremio", provider: .StremioAddon, endpoint_url: u })
     }
+    if !sources.is_empty() {
+        return sources
+    }
+
+    for s in config.sources {
+        if s.enabled {
+            sources.push(s.clone())
+        }
+    }
     if sources.is_empty() {
-        fail .Auth("no debrid provider configured: pass --provider/--api-key/--endpoint or set PREMIUMIZE_API_KEY, TORBOX_API_KEY, REALDEBRID_API_KEY, ALLDEBRID_API_KEY, or STREMIO_ADDON_URL")
+        fail .Auth("no debrid provider configured: run `bloodstream config add-source ...`, pass --provider/--api-key/--endpoint, or set PREMIUMIZE_API_KEY, TORBOX_API_KEY, REALDEBRID_API_KEY, ALLDEBRID_API_KEY, or STREMIO_ADDON_URL")
     }
     sources
 }
@@ -610,6 +744,26 @@ priv fn load_airplay_creds(path: str) -> Option<bs_airplay.HapCredentials> needs
         std.Malformed => fail .InvalidInput("AirPlay credentials file '$path' is not valid UTF-8")
     }
     .Some(bs_airplay.HapCredentials.from_json_str(text)?)
+}
+
+priv fn load_airplay_creds_for_device(
+    creds_path: str,
+    device: bs_core.CastDevice,
+) -> Option<bs_airplay.HapCredentials> needs { std.sys.Env, std.sys.Fs } fails { bs_core.StreamError } {
+    if !creds_path.is_empty() {
+        return load_airplay_creds(creds_path)?
+    }
+    if device.protocol != .AirPlay {
+        return .None
+    }
+    let auto_path = default_airplay_creds_path(device.host)
+    let exists = std.sys.Fs.exists(auto_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    load_airplay_creds(auto_path)?
 }
 
 priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { bs_core.StreamError } {
@@ -735,12 +889,78 @@ priv fn run_info(
     }
 }
 
+priv fn run_config(action: ConfigAction) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bs_core.StreamError } {
+    match action {
+        .Path => {
+            write_stdout("${config_file_path()}\n")?
+        }
+        .Show => {
+            let path = config_file_path()
+            let config = load_standalone_config()?
+            write_stdout("Config file: $path\n")?
+            if !config.default_device.is_empty() {
+                let proto = if config.default_protocol.is_empty() { "" } else { " [${config.default_protocol}]" }
+                write_stdout("Default TV:  ${config.default_device}$proto\n")?
+            } else {
+                write_stdout("Default TV:  (none)\n")?
+            }
+            if config.sources.is_empty() {
+                write_stdout("Sources:     (none saved; using environment variables if set)\n")?
+            } else {
+                write_stdout("Sources (${config.sources.len()}):\n")?
+                for i in 0u64..config.sources.len() {
+                    let s = config.sources[i]
+                    let status = if s.enabled { "enabled" } else { "paused" }
+                    let detail = if s.provider == .StremioAddon {
+                        s.endpoint_url.clone()
+                    } else {
+                        redact_secret(s.api_key)
+                    }
+                    write_stdout("  ${i + 1}. ${s.effective_id()} (${s.effective_label()}, $status) $detail\n")?
+                }
+            }
+        }
+        .AddSource { provider, api_key, endpoint_url, label } => {
+            let config = load_standalone_config()?
+            let id = upsert_config_source(mut config, provider, api_key, endpoint_url, label)?
+            let path = save_standalone_config(config)?
+            write_stdout("Saved source '$id' (${provider.label()}) to $path\n")?
+        }
+        .RemoveSource { id } => {
+            let config = load_standalone_config()?
+            if !remove_config_source(mut config, id) {
+                fail .NotFound("no saved source with id '$id'")
+            }
+            let path = save_standalone_config(config)?
+            write_stdout("Removed source '$id' from $path\n")?
+        }
+        .SetDevice { device, protocol } => {
+            let config = load_standalone_config()?
+            config.default_device = device.clone()
+            config.default_protocol = match protocol {
+                .Some(p) => p.label(),
+                .None => "",
+            }
+            let path = save_standalone_config(config)?
+            write_stdout("Saved default device '$device' to $path\n")?
+        }
+        .ClearDevice => {
+            let config = load_standalone_config()?
+            config.default_device = ""
+            config.default_protocol = ""
+            let path = save_standalone_config(config)?
+            write_stdout("Cleared default device in $path\n")?
+        }
+    }
+}
+
 priv fn run_account(
     provider: Option<bs_debrid.DebridProvider>,
     api_key: str,
     endpoint_url: str,
-) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let sources = resolve_debrid_sources(provider, api_key, endpoint_url)?
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let config = load_standalone_config()?
+    let sources = resolve_debrid_sources(provider, api_key, endpoint_url, config)?
     for src in sources {
         let info = bs_debrid.verify_account(src)?
         write_stdout("${info.label} [${info.provider.id()}]\n")?
@@ -769,7 +989,8 @@ priv fn run_search(
     provider: Option<bs_debrid.DebridProvider>,
     api_key: str,
     endpoint_url: str,
-) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let config = load_standalone_config()?
     let parsed = bloodstream.parse_watch_query(query)
     let cards = bs_search.search_titles(parsed.title, limit)?
     write_stdout("Catalog matches for '${parsed.title}':\n")?
@@ -791,7 +1012,7 @@ priv fn run_search(
         bs_search.IndexerConfig {},
         bs_core.DeviceProfile.dlna_4k(),
     )?
-    let cache_source: Option<bs_debrid.DebridSource> = match (try { resolve_debrid_sources(provider, api_key, endpoint_url)? }) {
+    let cache_source: Option<bs_debrid.DebridSource> = match (try { resolve_debrid_sources(provider, api_key, endpoint_url, config)? }) {
         .Ok(srcs) => for s in srcs {
             if s.enabled && s.provider.capabilities().batch_cache_check { break .Some(s.clone()) }
         } else {
@@ -841,8 +1062,9 @@ priv fn run_resolve(
     api_key: str,
     endpoint_url: str,
     json: bool,
-) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let sources = resolve_debrid_sources(provider, api_key, endpoint_url)?
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let config = load_standalone_config()?
+    let sources = resolve_debrid_sources(provider, api_key, endpoint_url, config)?
     let profile = match protocol {
         .Dlna => bs_core.DeviceProfile.dlna_4k(),
         .GoogleCast => bs_core.DeviceProfile.chromecast(),
@@ -903,8 +1125,14 @@ priv struct CastArgs {
 priv fn run_cast(
     ca: CastArgs,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let device = pick_device_live(ca.device_query, ca.protocol, ca.timeout_ms)?
-    let creds = load_airplay_creds(ca.creds_path)?
+    let config = load_standalone_config()?
+    let device_query = if !ca.device_query.is_empty() { ca.device_query.clone() } else { config.default_device.clone() }
+    let protocol: Option<bs_core.CastProtocol> = match ca.protocol {
+        .Some(p) => .Some(p),
+        .None => if config.default_protocol.is_empty() { .None } else { bloodstream.parse_protocol(config.default_protocol) },
+    }
+    let device = pick_device_live(device_query, protocol, ca.timeout_ms)?
+    let creds = load_airplay_creds_for_device(ca.creds_path, device)?
     let item = if ca.target.starts_with("http://") || ca.target.starts_with("https://") {
         let subs: Vec<bs_core.SubtitleTrack> = if ca.subtitle_url.is_empty() {
             []
@@ -919,7 +1147,7 @@ priv fn run_cast(
             subtitles: subs,
         }
     } else {
-        let sources = resolve_debrid_sources(ca.provider, ca.api_key, ca.endpoint_url)?
+        let sources = resolve_debrid_sources(ca.provider, ca.api_key, ca.endpoint_url, config)?
         let profile = bloodstream.profile_for_device(device)
         let pb = bloodstream.search_and_resolve(
             ca.target,
@@ -941,7 +1169,7 @@ priv fn run_pair_airplay(
     port: u16,
     out_path: str,
     timeout_ms: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { bs_core.StreamError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { bs_core.StreamError } {
     write_stdout("Starting AirPlay PIN pairing with ${host}:${port}...\n")?
     let pairing = bs_airplay.pair_pin_start(host, port, timeout_ms)?
     let pin = try {
@@ -955,13 +1183,15 @@ priv fn run_pair_airplay(
     }
     let creds = bs_airplay.pair_pin_finish(move pairing, pin)?
     let json = creds.to_json_str()
-    if !out_path.is_empty() {
-        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(json).view_of()) catch {
-            err => fail .Protocol("failed to write credentials to '$out_path': $err")
-        }
-        write_stdout("Paired successfully! Saved AirPlay credentials to $out_path\n")?
-    } else {
+    if out_path == "-" {
         write_stdout("$json\n")?
+    } else {
+        let dest = if !out_path.is_empty() { out_path } else { default_airplay_creds_path(host) }
+        ensure_parent_dir(dest)?
+        std.sys.Fs.write_atomic(dest, std.bytes.of_str(json).view_of()) catch {
+            err => fail .Protocol("failed to write credentials to '$dest': $err")
+        }
+        write_stdout("Paired successfully! Saved AirPlay credentials to $dest\n")?
     }
 }
 
@@ -971,9 +1201,14 @@ priv fn run_control(
     protocol: Option<bs_core.CastProtocol>,
     creds_path: str,
     timeout_ms: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let device = pick_device_live(device_query, protocol, timeout_ms)?
-    let creds = load_airplay_creds(creds_path)?
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let config = load_standalone_config()?
+    let eff_proto: Option<bs_core.CastProtocol> = match protocol {
+        .Some(p) => .Some(p),
+        .None => if config.default_protocol.is_empty() { .None } else { bloodstream.parse_protocol(config.default_protocol) },
+    }
+    let device = pick_device_live(device_query, eff_proto, timeout_ms)?
+    let creds = load_airplay_creds_for_device(creds_path, device)?
     let handle = bloodstream.CastHandle.connect(device, creds, timeout_ms)?
     defer handle.close()
     match action {
@@ -994,19 +1229,25 @@ priv fn run_control(
     }
 }
 
-/// CLI entry point for `bs_cli`.
+/// CLI entry point for standalone `bloodstream`.
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     let args = std.os.args()
     let cmd = try {
         parse_args(args.view_of())?
     } catch {
         err => {
-            std.sys.Stdio.eprintln("bs_cli: ${err.message()}")
+            std.sys.Stdio.eprintln("bloodstream: ${err.message()}")
             return 1u8
         }
     }
     if cmd is .Help {
         if (try std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of())) is .Err(_) {
+            return 1u8
+        }
+        return 0u8
+    }
+    if cmd is .Version {
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("bloodstream ${VERSION}\n").view_of())) is .Err(_) {
             return 1u8
         }
         return 0u8
@@ -1022,6 +1263,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         try {
             match cmd {
                 .Help => (),
+                .Version => (),
+                .Config { action } => run_config(action)?,
                 .Discover { timeout_ms, json } => run_discover(timeout_ms, json)?,
                 .Info { host, port, protocol, location_url, timeout_ms, handshake } => {
                     run_info(host, port, protocol, location_url, timeout_ms, handshake)?
@@ -1048,7 +1291,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
             0u8
         } catch {
             err => {
-                std.sys.Stdio.eprintln("bs_cli: ${err.message()}")
+                std.sys.Stdio.eprintln("bloodstream: ${err.message()}")
                 1u8
             }
         }

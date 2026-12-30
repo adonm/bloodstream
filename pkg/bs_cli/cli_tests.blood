@@ -127,3 +127,84 @@ test "resolve_debrid_sources honors explicit flags and all 5 provider environmen
         assert all5[4].provider == .StremioAddon
     }
 }
+
+test "parse_args handles version and config subcommands" {
+    assert parse_args(["--version"])? == .Version
+    assert parse_args(["-V"])? == .Version
+    assert parse_args(["version"])? == .Version
+    assert parse_args(["config"])? == .Config { action: .Show }
+    assert parse_args(["config", "path"])? == .Config { action: .Path }
+    assert parse_args(["config", "show"])? == .Config { action: .Show }
+    assert parse_args(["config", "clear-device"])? == .Config { action: .ClearDevice }
+    assert parse_args(["config", "add-source", "torbox", "--api-key", "tb-key", "--label", "Home TB"])? == .Config {
+        action: .AddSource {
+            provider: .TorBox,
+            api_key: "tb-key",
+            endpoint_url: "",
+            label: "Home TB",
+        },
+    }
+    assert parse_args(["config", "remove-source", "torbox"])? == .Config {
+        action: .RemoveSource { id: "torbox" },
+    }
+    assert parse_args(["config", "set-device", "Living", "Room", "TV", "--protocol", "dlna"])? == .Config {
+        action: .SetDevice {
+            device: "Living Room TV",
+            protocol: .Some(.Dlna),
+        },
+    }
+    assert help_text().contains("bloodstream discover")
+    assert !help_text().contains("bs_cli")
+}
+
+test "standalone config persists sources, redacts keys, and falls back after env vars" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/mem/xdg")
+        assert config_file_path() == "/mem/xdg/bloodstream/config.json"
+        assert default_airplay_creds_path("192.168.8.135") == "/mem/xdg/bloodstream/airplay/192.168.8.135.json"
+        assert sanitize_host_key("fe80::1/24") == "fe80__1_24"
+        assert redact_secret("abcdef123456") == "••••3456"
+        assert redact_secret("1234") == "••••"
+        assert redact_secret("") == ""
+
+        let cfg = load_standalone_config()?
+        assert cfg.sources.is_empty()
+
+        let id1 = upsert_config_source(mut cfg, .TorBox, "tb-saved-9999", "", "Main TB")?
+        let id2 = upsert_config_source(mut cfg, .StremioAddon, "", "https://addon.test/manifest.json", "Torrentio")?
+        assert id1 == "torbox"
+        assert id2 == "stremio"
+        cfg.default_device = "Living Room TV"
+        cfg.default_protocol = "dlna"
+        let saved_path = save_standalone_config(cfg)?
+        assert saved_path == "/mem/xdg/bloodstream/config.json"
+
+        let reloaded = load_standalone_config()?
+        assert reloaded.sources.len() == 2
+        assert reloaded.default_device == "Living Room TV"
+        assert reloaded.default_protocol == "dlna"
+
+        // Without env vars, resolve_debrid_sources_with_config uses saved config sources.
+        let from_cfg = resolve_debrid_sources(.None, "", "", reloaded)?
+        assert from_cfg.len() == 2
+        assert from_cfg[0].provider == .TorBox
+        assert from_cfg[0].api_key == "tb-saved-9999"
+        assert from_cfg[1].provider == .StremioAddon
+        assert from_cfg[1].endpoint_url == "https://addon.test"
+
+        // Explicit --provider without env var also resolves from saved config.
+        let only_stremio = resolve_debrid_sources(.Some(.StremioAddon), "", "", reloaded)?
+        assert only_stremio.len() == 1
+        assert only_stremio[0].endpoint_url == "https://addon.test"
+
+        // Env vars take precedence over saved config when present.
+        std.sys.Env.Test.set("PREMIUMIZE_API_KEY", "pm-env-1234")
+        let from_env = resolve_debrid_sources(.None, "", "", reloaded)?
+        assert from_env.len() == 1
+        assert from_env[0].provider == .Premiumize
+
+        assert remove_config_source(mut reloaded, "torbox")
+        assert !remove_config_source(mut reloaded, "missing")
+        assert reloaded.sources.len() == 1
+    }
+}

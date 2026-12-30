@@ -69,9 +69,32 @@ jobs:
           fi
           echo "${dest}" >> "$GITHUB_PATH"
 
-      - name: Check, lint, and test
+      - name: Install bandage v${{ env.BANDAGE_VERSION }}
+        if: matrix.os == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          dest="$HOME/.local/bin"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/bandage-linux-x86_64.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/bandage-linux-x86_64.tar.gz"
+          printf '%s  %s\n' \
+            '92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328' \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$dest" bandage
+          chmod +x "$dest/bandage"
+          echo "$dest" >> "$GITHUB_PATH"
+
+      - name: Check, lint, audit, test, and build standalone CLI
         run: |
           blood check --all-errors
           blood lint pkg
+          if command -v bandage >/dev/null 2>&1; then
+            bandage
+          fi
           BLOOD_TEST_VM=1 blood test pkg/bs_core
           blood test --engine native pkg
+          mkdir -p build
+          blood build --release pkg/bs_cli -o build/bloodstream
+          ./build/bloodstream --version
+          ./build/bloodstream --help >/dev/null

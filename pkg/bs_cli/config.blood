@@ -1,0 +1,230 @@
+/// Standalone CLI configuration persistence (`~/.config/bloodstream/config.json`)
+/// and per-device AirPlay credential storage (`~/.config/bloodstream/airplay/<host>.json`).
+namespace bs_cli
+
+/// Persistent standalone CLI configuration.
+@derive(Eq, Show, std.Json)
+pub struct StandaloneConfig {
+    pub sources: Vec<bs_debrid.DebridSource> = []
+    pub default_device: str = ""
+    pub default_protocol: str = ""
+}
+
+/// Returns the standalone configuration directory (`BLOODSTREAM_CONFIG_DIR`,
+/// `$XDG_CONFIG_HOME/bloodstream`, or `$HOME/.config/bloodstream`).
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if env_nonempty("BLOODSTREAM_CONFIG_DIR") is .Some(dir) {
+        return dir
+    }
+    if env_nonempty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "bloodstream")
+    }
+    if env_nonempty("HOME") is .Some(home) {
+        return std.path.join(std.path.join(home, ".config"), "bloodstream")
+    }
+    ".bloodstream"
+}
+
+/// Returns the standalone configuration JSON file path (`BLOODSTREAM_CONFIG` or `<config_dir>/config.json`).
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    if env_nonempty("BLOODSTREAM_CONFIG") is .Some(path) {
+        return path
+    }
+    std.path.join(config_dir(), "config.json")
+}
+
+/// Sanitizes a host/IP into a safe single filename stem for credential storage.
+pub fn sanitize_host_key(host: str) -> str {
+    let trimmed = bs_core.trim_ascii(host)
+    if trimmed.is_empty() {
+        return "device"
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 45u8
+            || b == 95u8
+        out.push(if ok { b } else { 95u8 })
+    }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed => "device",
+    }
+}
+
+/// Returns the default per-host AirPlay HAP credentials file path.
+pub fn default_airplay_creds_path(host: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(config_dir(), "airplay"), "${sanitize_host_key(host)}.json")
+}
+
+/// Masks a secret string for display, retaining at most the last 4 ASCII characters.
+pub fn redact_secret(raw: str) -> str {
+    let trimmed = bs_core.trim_ascii(raw)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    if bytes.len() <= 4u64 {
+        return "••••"
+    }
+    let tail_start = bytes.len() - 4u64
+    let tail: Vec<u8> = Vec.with_capacity(4u64)
+    for i in tail_start..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b >= 127u8 {
+            return "••••"
+        }
+        tail.push(b)
+    }
+    let suffix = std.text.from_utf8_slice(tail.view_of()) catch {
+        std.Malformed => return "••••",
+    }
+    "••••$suffix"
+}
+
+/// Ensures the parent directory of `path` exists.
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { bs_core.StreamError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail .Protocol("failed to create directory '$parent': $err")
+        }
+    }
+}
+
+/// Loads standalone CLI configuration, returning an empty default if the config file does not exist yet.
+pub fn load_standalone_config() -> StandaloneConfig needs { std.sys.Env, std.sys.Fs } fails { bs_core.StreamError } {
+    let path = config_file_path()
+    let exists = std.sys.Fs.exists(path) catch {
+        err => fail .Protocol("failed to check config '$path': $err")
+    }
+    if !exists {
+        return StandaloneConfig {}
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 262_144u64) catch {
+        err => fail .InvalidInput("failed to read config '$path': $err")
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed => fail .InvalidInput("config '$path' is not valid UTF-8")
+    }
+    std.json.decode<StandaloneConfig>(text) catch {
+        err => fail .InvalidInput("invalid JSON in config '$path': $err")
+    }
+}
+
+/// Atomically persists standalone CLI configuration and returns the written path.
+pub fn save_standalone_config(
+    config: StandaloneConfig,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { bs_core.StreamError } {
+    let path = config_file_path()
+    ensure_parent_dir(path)?
+    let encoded = "${std.json.encode(config)}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of()) catch {
+        err => fail .Protocol("failed to write config '$path': $err")
+    }
+    path
+}
+
+/// Inserts or updates a debrid/Stremio source in `config` and returns its effective ID.
+pub fn upsert_config_source(
+    mut config: StandaloneConfig,
+    provider: bs_debrid.DebridProvider,
+    api_key: str,
+    endpoint_url: str,
+    label: str,
+) -> str fails { bs_core.StreamError } {
+    let key = bs_core.trim_ascii(api_key)
+    let ep = if provider == .StremioAddon {
+        let raw_ep = bs_core.trim_ascii(endpoint_url)
+        if raw_ep.is_empty() {
+            fail .InvalidInput("Stremio addon requires --endpoint <url>")
+        }
+        bs_debrid.normalize_stremio_base(raw_ep)?
+    } else {
+        bs_core.trim_ascii(endpoint_url)
+    }
+    let lbl = bs_core.trim_ascii(label)
+    if provider != .StremioAddon && key.is_empty() {
+        fail .InvalidInput("${provider.label()} requires --api-key <key>")
+    }
+
+    for i in 0u64..config.sources.len() {
+        let cur = config.sources[i]
+        let cur_ep = if cur.provider == .StremioAddon {
+            try { bs_debrid.normalize_stremio_base(cur.endpoint_url)? } catch {
+                bs_core.StreamError.InvalidInput(_) => bs_core.trim_ascii(cur.endpoint_url),
+                _ => ?,
+            }
+        } else {
+            ""
+        }
+        let same = if provider == .StremioAddon {
+            cur.provider == .StremioAddon && cur_ep == ep
+        } else {
+            cur.provider == provider
+        }
+        if same {
+            let keep_id = cur.effective_id()
+            config.sources[i] = bs_debrid.DebridSource {
+                id: keep_id.clone(),
+                provider,
+                label: if lbl.is_empty() { cur.label.clone() } else { lbl },
+                api_key: key,
+                endpoint_url: ep,
+                enabled: true,
+            }
+            return keep_id
+        }
+    }
+
+    let base_id = provider.id()
+    let id = base_id.clone()
+    let n: u64 = 2u64
+    while true {
+        let taken = for s in config.sources {
+            if s.effective_id() == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken {
+            break
+        }
+        id = "$base_id-$n"
+        n += 1u64
+    }
+    config.sources.push(bs_debrid.DebridSource {
+        id: id.clone(),
+        provider,
+        label: lbl,
+        api_key: key,
+        endpoint_url: ep,
+        enabled: true,
+    })
+    id
+}
+
+/// Removes a configured source by ID (case-insensitive). Returns `true` if a source was removed.
+pub fn remove_config_source(mut config: StandaloneConfig, id_query: str) -> bool {
+    let want = bs_core.ascii_lower(bs_core.trim_ascii(id_query))
+    if want.is_empty() {
+        return false
+    }
+    let kept: Vec<bs_debrid.DebridSource> = []
+    let removed = false
+    for s in config.sources {
+        if !removed && bs_core.ascii_lower(s.effective_id()) == want {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    if removed {
+        config.sources = kept
+    }
+    removed
+}
