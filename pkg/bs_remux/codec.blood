@@ -172,13 +172,49 @@ priv fn read_nal_len(data: [u8], pos: u64, nal_len_size: u8) -> Option<u64> {
     .Some(acc)
 }
 
+/// Ensures VPS(32)/SPS(33)/PPS(34) arrays in an `hvcC` record have `array_completeness = 1`
+/// (bit 7 set) as required by ISO/IEC 14496-15 §8.4.1.1.1 for `hvc1` (common gap when
+/// converting `hev1` MP4s or MKV tracks whose `hvcC` stores `0x20`/`0x21`/`0x22`).
+pub fn hevc_ensure_hvcc_completeness(hvcc: [u8]) -> Vec<u8> {
+    let copy = std.bytes.Bytes.with_capacity(hvcc.len())
+    copy.push_bytes(hvcc)
+    let out = std.bytes.Bytes.into_vec(move copy)
+    if out.len() < 23u64 {
+        return out
+    }
+    let num_arrays = out[22u64].to_u64()
+    let pos: u64 = 23u64
+    for _ in 0u64..num_arrays {
+        if pos + 3u64 > out.len() {
+            return out
+        }
+        let hdr = out[pos]
+        let nt = hdr & 0x3Fu8
+        if nt == 32u8 || nt == 33u8 || nt == 34u8 {
+            out[pos] = 0x80u8 | nt
+        }
+        let n_nalus = ((out[pos + 1u64].to_u16() << 8u16) | out[pos + 2u64].to_u16()).to_u64()
+        pos += 3u64
+        for _ in 0u64..n_nalus {
+            if pos + 2u64 > out.len() {
+                return out
+            }
+            let nlen = ((out[pos].to_u16() << 8u16) | out[pos + 1u64].to_u16()).to_u64()
+            pos += 2u64
+            if pos + nlen > out.len() {
+                return out
+            }
+            pos += nlen
+        }
+    }
+    out
+}
+
 /// Populates an empty `hvcC` (`numOfArrays == 0`, common in `hev1` MP4s) by extracting
 /// VPS (32), SPS (33), and PPS (34) NAL units from the first keyframe sample.
 pub fn hevc_populate_hvcc_from_sample(hvcc: [u8], sample: [u8], nal_len_size: u8) -> Vec<u8> {
     if hvcc.len() < 23u64 || hvcc[22u64] > 0u8 {
-        let copy = std.bytes.Bytes.with_capacity(hvcc.len())
-        copy.push_bytes(hvcc)
-        return std.bytes.Bytes.into_vec(move copy)
+        return hevc_ensure_hvcc_completeness(hvcc)
     }
     let vps: Vec<Vec<u8>> = []
     let sps: Vec<Vec<u8>> = []

@@ -619,3 +619,19 @@ test "MKV ContentCompression header stripping restores AC-3 syncword and rejects
     assert sel2.had_unsupported_audio_only
     assert sel2.audio.is_none()
 }
+
+
+test "hevc_ensure_hvcc_completeness sets array_completeness=1 on VPS/SPS/PPS arrays only" {
+    let hvcc: Vec<u8> = []
+    for _ in 0u64..22u64 { hvcc.push(0u8) }
+    hvcc.push(4u8) // 4 arrays: VPS(0x20), SPS(0x21), PPS(0x22), SEI(0x27)
+    hvcc.push(0x20u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x40u8)
+    hvcc.push(0x21u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x42u8)
+    hvcc.push(0x22u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x44u8)
+    hvcc.push(0x27u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x4Eu8)
+    let out = hevc_ensure_hvcc_completeness(hvcc.view_of())
+    assert out[23u64] == 0xA0u8
+    assert out[29u64] == 0xA1u8
+    assert out[35u64] == 0xA2u8
+    assert out[41u64] == 0x27u8 // SEI stays unchanged
+}

@@ -230,7 +230,12 @@ priv fn write_video_trak(
     out.push_u16_be(0xFFFFu16) // pre_defined = -1
 
     let cfg_box = begin_box(mut out, cfg_tag)
-    out.push_bytes(v.codec_config.view_of())
+    if v.codec == .Hevc {
+        let norm_hvcc = hevc_ensure_hvcc_completeness(v.codec_config.view_of())
+        out.push_bytes(norm_hvcc.view_of())
+    } else {
+        out.push_bytes(v.codec_config.view_of())
+    }
     end_box(mut out, cfg_box)
 
     // Emit `pasp` when display aspect ratio differs from coded pixel aspect ratio.
