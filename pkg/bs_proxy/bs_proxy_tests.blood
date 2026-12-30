@@ -251,3 +251,23 @@ test "bs_proxy: register_hls_tuned serves shaped playlist over HTTP" {
         assert body.find("2160.m3u8")? < body.find("720.m3u8")?
     }
 }
+
+@tag("slow")
+test "bs_proxy: pbt shape_hls_master preserves requested height bounds and H.264 filter" {
+    verify.property(verify.TrialOptions { seed: 0x51a9u64, trials: 128u64 }) { mut t =>
+        let min_h = [0u64, 480u64, 720u64][t.uint_span(0u64, 2u64)]
+        let max_h = [720u64, 1080u64, 2160u64, 0u64][t.uint_span(0u64, 3u64)]
+        let h264_only = t.uint_span(0u64, 1u64) == 1u64
+        let heights = [240u64, 360u64, 720u64, 1080u64, 2160u64]
+        let master = "#EXTM3U\n#EXT-X-MEDIA:URI=\"https://cdn/audio.m3u8\",TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES\n"
+        for h in heights {
+            let vcodec = if h == 2160u64 { "vp09.00.51.08" } else { "avc1.64002A" }
+            master.push("#EXT-X-STREAM-INF:BANDWIDTH=${h * 1000u64},RESOLUTION=${h * 16u64}x${h},AUDIO=\"a\",CODECS=\"${vcodec},mp4a.40.2\"\nhttps://cdn/${h}.m3u8\n")
+        }
+        let out = shape_hls_master(master, HlsMasterOptions { h264_only, min_height: min_h, max_height: max_h, sort_highest_first: true })
+        let ok_h264 = !h264_only || !out.contains("2160.m3u8")
+        let ok_bounds = (min_h == 0u64 || !out.contains("240.m3u8")) && (max_h != 720u64 || !out.contains("1080.m3u8"))
+        let has_audio = out.contains("https://cdn/audio.m3u8")
+        ok_h264 && ok_bounds && has_audio
+    }
+}

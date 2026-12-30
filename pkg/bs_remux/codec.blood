@@ -91,6 +91,7 @@ pub fn avc_is_8bit_apple_compatible(avcc: [u8]) -> bool {
 }
 
 /// Returns the NAL unit length field size in bytes (`1`, `2`, or `4`) from an `avcC` record.
+@budget(max_heap_allocs: 0)
 pub fn avc_nal_length_size(avcc: [u8]) -> u8 {
     if avcc.len() < 5u64 {
         return 4u8
@@ -147,6 +148,7 @@ pub fn hevc_codec_string(hvcc: [u8]) -> str {
 }
 
 /// Returns the NAL unit length field size in bytes (`1`, `2`, or `4`) from an `hvcC` record.
+@budget(max_heap_allocs: 0)
 pub fn hevc_nal_length_size(hvcc: [u8]) -> u8 {
     if hvcc.len() < 22u64 {
         return 4u8
@@ -156,6 +158,7 @@ pub fn hevc_nal_length_size(hvcc: [u8]) -> u8 {
 }
 
 /// Returns `true` if `hvcc` carries at least one parameter set array (`numOfArrays > 0`).
+@budget(max_heap_allocs: 0)
 pub fn hevc_hvcc_has_param_sets(hvcc: [u8]) -> bool {
     hvcc.len() >= 23u64 && hvcc[22u64] > 0u8
 }

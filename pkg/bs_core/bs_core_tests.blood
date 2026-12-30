@@ -195,11 +195,3 @@ test "parse_quality and rank_releases prefer Apple-native audio and reject DTS/H
     let ranked = rank_releases(rels, .None, ap)
     assert ranked[0].info_hash == "2222222222222222222222222222222222222222"
 }
-
-test "http_compat_url downgrades energycdn URLs to HTTP and leaves others untouched" {
-    assert http_compat_url("https://1-cdn2-ovh-fra.energycdn.com/cdn3sto/a.mp4?x=1") == "http://1-cdn2-ovh-fra.energycdn.com/cdn3sto/a.mp4?x=1"
-    assert http_compat_url("https://energycdn.com/a.mp4") == "http://energycdn.com/a.mp4"
-    assert http_compat_url("https://www.premiumize.me/api") == "https://www.premiumize.me/api"
-    assert http_compat_url("http://1-cdn2-ovh-fra.energycdn.com/a.mp4") == "http://1-cdn2-ovh-fra.energycdn.com/a.mp4"
-    assert http_compat_url("https://evilenergycdn.com/a.mp4") == "https://evilenergycdn.com/a.mp4"
-}

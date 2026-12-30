@@ -85,6 +85,7 @@ pub struct EbmlElem {
 }
 
 /// Reads an EBML element ID (1..4 bytes, marker bit preserved). Returns `(id, bytes_read)`.
+@budget(max_heap_allocs: 0)
 pub fn read_ebml_id(data: [u8], pos: u64) -> Option<(u32, u64)> {
     if pos >= data.len() {
         return .None
@@ -115,6 +116,7 @@ pub fn read_ebml_id(data: [u8], pos: u64) -> Option<(u32, u64)> {
 }
 
 /// Reads an EBML VINT unsigned integer where all-ones is not treated specially (track numbers, lacing).
+@budget(max_heap_allocs: 0)
 pub fn read_ebml_vint_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
     if pos >= data.len() {
         return .None
@@ -141,6 +143,7 @@ pub fn read_ebml_vint_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
 
 /// Reads an EBML VINT unsigned integer (1..8 bytes, marker bit cleared).
 /// Returns `(Option<u64>, bytes_read)` where `.None` indicates an all-ones unknown size.
+@budget(max_heap_allocs: 0)
 pub fn read_ebml_vint_size(data: [u8], pos: u64) -> Option<(Option<u64>, u64)> {
     let (val, width) = read_ebml_vint_u64(data, pos)?
     let all_ones: u64 = (1u64 << (7u64 * width)) - 1u64
@@ -152,6 +155,7 @@ pub fn read_ebml_vint_size(data: [u8], pos: u64) -> Option<(Option<u64>, u64)> {
 }
 
 /// Reads an EBML signed VINT (used for EBML lacing frame-size deltas).
+@budget(max_heap_allocs: 0)
 pub fn read_ebml_vint_i64(data: [u8], pos: u64) -> Option<(i64, u64)> {
     let (raw, width) = read_ebml_vint_u64(data, pos)?
     let bias: u64 = (1u64 << (7u64 * width - 1u64)) - 1u64
@@ -159,6 +163,7 @@ pub fn read_ebml_vint_i64(data: [u8], pos: u64) -> Option<(i64, u64)> {
 }
 
 /// Reads an EBML element header (ID + size) starting at `pos`.
+@budget(max_heap_allocs: 0)
 pub fn read_ebml_elem(data: [u8], pos: u64) -> Option<EbmlElem> {
     let (id, id_len) = read_ebml_id(data, pos)?
     let (size_opt, sz_len) = read_ebml_vint_size(data, pos + id_len)?
@@ -727,6 +732,7 @@ priv fn classify_mkv_audio_codec(codec_id: str) -> Option<AudioCodec> {
 }
 
 /// Shared audio-track preference score used by both MKV and MP4 track selection.
+@budget(max_heap_allocs: 0)
 pub fn score_audio_candidate(codec: AudioCodec, language: str, is_default: bool, channels: u16) -> i64 {
     let sc: i64 = 0i64
     if language == "eng" {
@@ -924,10 +930,12 @@ pub fn build_mkv_segment_plans(
     segments
 }
 
+@budget(max_heap_allocs: 0)
 pub fn mkv_ticks_to_secs(ticks: u64, timestamp_scale_ns: u64) -> f64 {
     (ticks.to_f64() * timestamp_scale_ns.to_f64()) / 1_000_000_000.0
 }
 
+@budget(max_heap_allocs: 0)
 pub fn mkv_ticks_to_90k(ticks: u64, timestamp_scale_ns: u64) -> u64 {
     let ns = mul_div_u64(ticks, timestamp_scale_ns, 1u64)
     mul_div_u64(ns, 90_000u64, 1_000_000_000u64)

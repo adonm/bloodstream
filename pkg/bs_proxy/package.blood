@@ -9,4 +9,5 @@ Package {
         Dep { name: "bs_core", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
 }
