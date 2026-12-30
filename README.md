@@ -1,6 +1,6 @@
 # bloodstream
 
-Pure-Blood (`0.0.26`, zero FFI) streaming and TV casting toolkit: search movies, TV episodes, and anime, resolve cached streams across Premiumize.me, TorBox, Real-Debrid, AllDebrid, and Stremio addons (with prioritized multi-source failover), discover LAN receivers (DLNA/UPnP, Google Cast, AirPlay 1 & 2), and cast/control playback with optional LAN HTTP byte-range + subtitle proxying.
+Pure-Blood (`0.0.28`, zero FFI) streaming and TV casting toolkit: search movies, TV episodes, and anime, resolve cached streams across Premiumize.me, TorBox, Real-Debrid, AllDebrid, and Stremio addons (with prioritized multi-source failover), discover LAN receivers (DLNA/UPnP, Google Cast, AirPlay 1 & 2), and cast/control playback with optional LAN HTTP byte-range + subtitle proxying.
 
 `bloodstream` runs both as an embeddable pure-Blood library workspace and as a standalone zero-dependency CLI binary (`bloodstream`).
 
