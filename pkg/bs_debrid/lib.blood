@@ -1,0 +1,227 @@
+/// `bs_debrid`: unified dispatch and prioritized multi-source waterfall across
+/// Premiumize.me, TorBox, Real-Debrid, AllDebrid, and Stremio stream addons.
+namespace bs_debrid
+
+/// Verifies account health or Stremio addon availability for `source`.
+pub fn verify_account(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    match source.provider {
+        .Premiumize => premiumize_account_status(source)?,
+        .TorBox => torbox_account_status(source)?,
+        .RealDebrid => realdebrid_account_status(source)?,
+        .AllDebrid => alldebrid_account_status(source)?,
+        .StremioAddon => stremio_verify_addon(source)?,
+    }
+}
+
+/// Checks batch cache availability for `hashes` on providers that support batch cache checks
+/// (`Premiumize`, `TorBox`). Fails with `StreamError.Unsupported` for providers without a batch endpoint.
+pub fn check_cache(
+    source: DebridSource,
+    hashes: Vec<str>,
+) -> Vec<CacheEntry> needs { http.Client } fails { bs_core.StreamError } {
+    match source.provider {
+        .Premiumize => premiumize_check_cache(source, hashes)?,
+        .TorBox => torbox_check_cache(source, hashes)?,
+        .RealDebrid | .AllDebrid | .StremioAddon => {
+            fail .Unsupported("${source.provider.label()} does not support batch cache checks")
+        }
+    }
+}
+
+/// Resolves a playable direct stream from a single `DebridSource`.
+pub fn resolve_from_source(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    title_imdb_id: str,
+    title_kind: bs_core.TitleKind,
+    target_episode: Option<bs_core.Episode>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+    abs_episode: Option<u32> = .None,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    match source.provider {
+        .Premiumize => premiumize_resolve_cached(
+            source,
+            candidates,
+            target_episode,
+            abs_episode,
+            profile,
+            queue_if_uncached,
+        )?,
+        .TorBox => torbox_resolve(
+            source,
+            candidates,
+            target_episode,
+            abs_episode,
+            profile,
+            queue_if_uncached,
+        )?,
+        .RealDebrid => realdebrid_resolve(
+            source,
+            candidates,
+            target_episode,
+            abs_episode,
+            profile,
+            queue_if_uncached,
+        )?,
+        .AllDebrid => alldebrid_resolve(
+            source,
+            candidates,
+            target_episode,
+            abs_episode,
+            profile,
+            queue_if_uncached,
+        )?,
+        .StremioAddon => stremio_resolve(
+            source,
+            title_imdb_id,
+            title_kind,
+            target_episode,
+            profile,
+        )?,
+    }
+}
+
+/// Best-effort transfer deletion helper used to clean up uncached probe transfers.
+priv fn delete_transfer_best_effort(source: DebridSource, id: str) -> bool needs { http.Client } {
+    try {
+        match source.provider {
+            .Premiumize => premiumize_delete_transfer(source, id)?,
+            .TorBox => torbox_delete_torrent(source, id)?,
+            .RealDebrid => realdebrid_delete_torrent(source, id)?,
+            .AllDebrid => alldebrid_delete_magnet(source, id)?,
+            .StremioAddon => (),
+        }
+        true
+    } catch {
+        bs_core.StreamError.InvalidInput(_)
+        | bs_core.StreamError.NotFound(_)
+        | bs_core.StreamError.Network(_)
+        | bs_core.StreamError.Protocol(_)
+        | bs_core.StreamError.Auth(_)
+        | bs_core.StreamError.NotCached(_)
+        | bs_core.StreamError.Unsupported(_)
+        | bs_core.StreamError.Timeout(_) => false
+    }
+}
+
+/// Queues the top-ranked candidate release on a transfer-capable provider after all sources missed cache.
+priv fn queue_top_candidate(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    target_episode: Option<bs_core.Episode>,
+    profile: bs_core.DeviceProfile,
+) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let ranked = bs_core.rank_releases(candidates, target_episode, profile)
+    for rel in ranked {
+        let src = release_transfer_src(rel)
+        if src.is_empty() { continue }
+        match source.provider {
+            .Premiumize => {
+                let tid = premiumize_create_transfer(source, src)?
+                return "no cached release matched; queued ${source.provider.label()} transfer $tid for '${rel.name}'"
+            }
+            .TorBox => {
+                let tid = torbox_create_torrent(source, src)?
+                return "no cached release matched; queued ${source.provider.label()} transfer $tid for '${rel.name}'"
+            }
+            .RealDebrid => {
+                let tid = realdebrid_add_magnet(source, src)?
+                realdebrid_select_files(source, tid, [])?
+                return "no cached release matched; queued ${source.provider.label()} transfer $tid for '${rel.name}'"
+            }
+            .AllDebrid => {
+                let up = alldebrid_upload_magnet(source, src)?
+                return "no cached release matched; queued ${source.provider.label()} transfer ${up.id} for '${rel.name}'"
+            }
+            .StremioAddon => return "",
+        }
+    }
+    ""
+}
+
+/// Iterates enabled `sources` in exact priority order, falling through to the next source whenever
+/// one is uncached or fails. When `queue_if_uncached` is true and every enabled source misses,
+/// queues the top candidate on the highest-priority transfer-capable source.
+pub fn resolve_prioritized(
+    sources: [DebridSource],
+    candidates: Vec<bs_core.Release>,
+    title_imdb_id: str,
+    title_kind: bs_core.TitleKind,
+    target_episode: Option<bs_core.Episode>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+    abs_episode: Option<u32> = .None,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let enabled: Vec<DebridSource> = []
+    for src in sources {
+        if src.enabled {
+            enabled.push(src.clone())
+        }
+    }
+    if enabled.is_empty() {
+        fail .InvalidInput("no enabled debrid sources configured")
+    }
+
+    // Single enabled source: forward `queue_if_uncached` directly to avoid extra round-trips.
+    if enabled.len() == 1 {
+        return resolve_from_source(
+            enabled[0],
+            candidates,
+            title_imdb_id,
+            title_kind,
+            target_episode,
+            profile,
+            queue_if_uncached,
+            abs_episode,
+        )?
+    }
+
+    // Multi-source waterfall: probe every enabled source for an instant stream before queuing anywhere.
+    let last_err: Option<bs_core.StreamError> = .None
+    let saw_not_cached = false
+    for src in enabled {
+        let res = try {
+            resolve_from_source(
+                src,
+                candidates,
+                title_imdb_id,
+                title_kind,
+                target_episode,
+                profile,
+                false,
+                abs_episode,
+            )?
+        }
+        match res {
+            .Ok(stream) => return stream,
+            .Err(err) => {
+                if err is .NotCached(_) { saw_not_cached = true }
+                last_err = .Some(err)
+            }
+        }
+    }
+
+    if queue_if_uncached && !candidates.is_empty() {
+        for src in enabled {
+            if src.provider.capabilities().transfer_queue {
+                if (try { queue_top_candidate(src, candidates, target_episode, profile)? }) is .Ok(msg) {
+                    if !msg.is_empty() {
+                        fail .NotCached(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_not_cached {
+        if last_err is .Some(.NotCached(m)) {
+            fail .NotCached(m)
+        }
+        fail .NotCached("no enabled debrid source had a cached playable stream")
+    }
+    match last_err {
+        .Some(err) => fail err,
+        .None => fail .NotFound("no debrid source resolved a playable stream"),
+    }
+}

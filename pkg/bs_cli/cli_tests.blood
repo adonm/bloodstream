@@ -1,6 +1,6 @@
 namespace bs_cli
 
-test "parse_args handles discover, info, search, resolve, cast, pair-airplay, and control" {
+test "parse_args handles discover, info, account, search, resolve, cast, pair-airplay, and control" {
     assert parse_args([])? == .Help
     assert parse_args(["--help"])? == .Help
     assert parse_args(["discover", "--timeout", "1500", "--json"])? == .Discover { timeout_ms: 1500, json: true }
@@ -12,26 +12,42 @@ test "parse_args handles discover, info, search, resolve, cast, pair-airplay, an
         timeout_ms: 5000,
         handshake: true,
     }
-    assert parse_args(["search", "Breaking", "Bad", "s5ep3", "--limit", "5"])? == .Search {
+    assert parse_args(["account", "--provider", "torbox", "--api-key", "tb123"])? == .Account {
+        provider: .Some(.TorBox),
+        api_key: "tb123",
+        endpoint_url: "",
+    }
+    assert parse_args(["account", "--provider", "stremio", "--endpoint", "https://addon.test/manifest.json"])? == .Account {
+        provider: .Some(.StremioAddon),
+        api_key: "",
+        endpoint_url: "https://addon.test/manifest.json",
+    }
+    assert parse_args(["search", "Breaking", "Bad", "s5ep3", "--limit", "5", "--provider", "premiumize"])? == .Search {
         query: "Breaking Bad s5ep3",
         limit: 5,
+        provider: .Some(.Premiumize),
         api_key: "",
+        endpoint_url: "",
     }
-    assert parse_args(["resolve", "Dune", "2021", "--protocol", "airplay", "--queue"])? == .Resolve {
+    assert parse_args(["resolve", "Dune", "2021", "--protocol", "airplay", "--queue", "--provider", "realdebrid"])? == .Resolve {
         query: "Dune 2021",
         protocol: .AirPlay,
         queue_if_uncached: true,
+        provider: .Some(.RealDebrid),
         api_key: "",
+        endpoint_url: "",
         json: false,
     }
-    assert parse_args(["cast", "Breaking", "Bad", "s5ep3", "--to", "Bravia", "--protocol", "dlna"])? == .Cast {
+    assert parse_args(["cast", "Breaking", "Bad", "s5ep3", "--to", "Bravia", "--protocol", "dlna", "--provider", "alldebrid", "--endpoint", "https://ad.test"])? == .Cast {
         target: "Breaking Bad s5ep3",
         device_query: "Bravia",
         title: "",
         subtitle_url: "",
         protocol: .Some(.Dlna),
         creds_path: "",
+        provider: .Some(.AllDebrid),
         api_key: "",
+        endpoint_url: "https://ad.test",
         queue_if_uncached: false,
         timeout_ms: 10_000,
     }
@@ -57,11 +73,57 @@ test "parse_args handles discover, info, search, resolve, cast, pair-airplay, an
     }
 }
 
-test "parse_args rejects invalid commands and out-of-range volume" {
+test "parse_args rejects invalid commands, unknown providers, and out-of-range volume" {
     let r1 = try parse_args(["unknown"])
     assert r1 is .Err(_)
     let r2 = try parse_args(["control", "TV", "volume", "150"])
     assert r2 is .Err(_)
     let r3 = try parse_args(["info"])
     assert r3 is .Err(_)
+    let r4 = try parse_args(["resolve", "Dune", "--provider", "bogus"])
+    assert r4 is .Err(_)
+}
+
+test "resolve_debrid_sources honors explicit flags and all 5 provider environment variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TORBOX_API_KEY", "tb-env-key")
+        std.sys.Env.Test.set("ALLDEBRID_API_KEY", "ad-env-key")
+        std.sys.Env.Test.set("STREMIO_ADDON_URL", "https://addon.env/manifest.json")
+        // Auto-discovers configured env vars in deterministic priority order.
+        let auto = resolve_debrid_sources(.None, "", "")?
+        assert auto.len() == 3
+        assert auto[0].provider == .TorBox
+        assert auto[0].api_key == "tb-env-key"
+        assert auto[1].provider == .AllDebrid
+        assert auto[1].api_key == "ad-env-key"
+        assert auto[2].provider == .StremioAddon
+        assert auto[2].endpoint_url == "https://addon.env/manifest.json"
+
+        // Explicit --provider picks its corresponding env var.
+        let explicit_ad = resolve_debrid_sources(.Some(.AllDebrid), "", "")?
+        assert explicit_ad.len() == 1
+        assert explicit_ad[0].provider == .AllDebrid
+        assert explicit_ad[0].api_key == "ad-env-key"
+
+        // Explicit --provider with missing env var fails Auth.
+        let missing_rd = try { resolve_debrid_sources(.Some(.RealDebrid), "", "")? }
+        assert missing_rd is .Err(.Auth(_))
+
+        // Explicit --endpoint without --provider or --api-key resolves as StremioAddon.
+        let ep_only = resolve_debrid_sources(.None, "", "https://custom.addon/manifest.json")?
+        assert ep_only.len() == 1
+        assert ep_only[0].provider == .StremioAddon
+        assert ep_only[0].endpoint_url == "https://custom.addon/manifest.json"
+
+        // All 5 env vars follow deterministic priority order: PM -> TB -> RD -> AD -> Stremio.
+        std.sys.Env.Test.set("PREMIUMIZE_API_KEY", "pm-env-key")
+        std.sys.Env.Test.set("REALDEBRID_API_KEY", "rd-env-key")
+        let all5 = resolve_debrid_sources(.None, "", "")?
+        assert all5.len() == 5
+        assert all5[0].provider == .Premiumize
+        assert all5[1].provider == .TorBox
+        assert all5[2].provider == .RealDebrid
+        assert all5[3].provider == .AllDebrid
+        assert all5[4].provider == .StremioAddon
+    }
 }

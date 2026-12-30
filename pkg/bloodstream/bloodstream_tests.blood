@@ -143,20 +143,24 @@ test "search_and_resolve resolves cached episode and casts to DLNA end-to-end" {
             enable_nyaa: false,
             enable_archive_org: false,
         }
-        let pm = bs_premiumize.Config {
+        let pm = bs_debrid.DebridSource {
+            id: "pm-test",
+            provider: .Premiumize,
             api_key: "pm-test-key",
-            base_url: "https://api.pm.test/api",
+            endpoint_url: "https://api.pm.test/api",
         }
 
         // DLNA supports MKV directly.
-        let dlna_pb = search_and_resolve("Breaking Bad s5ep3", pm, idx, bs_core.DeviceProfile.dlna_4k())?
+        let dlna_pb = search_and_resolve("Breaking Bad s5ep3", [pm.clone()], idx, bs_core.DeviceProfile.dlna_4k())?
         assert dlna_pb.item.title == "Breaking Bad S05E03"
         assert dlna_pb.item.url == "https://cdn.pm.test/s05e03.mkv"
+        assert dlna_pb.stream.provider == .Premiumize
+        assert dlna_pb.stream.source_id == "pm-test"
         assert dlna_pb.item.subtitles.len() == 1
         assert dlna_pb.item.subtitles[0].url == "https://cdn.pm.test/s05e03.en.srt"
 
         // AirPlay prefers Premiumize's transcoded MP4 stream_link when torrent file is MKV.
-        let ap_pb = search_and_resolve("Breaking Bad s5ep3", pm, idx, bs_core.DeviceProfile.airplay())?
+        let ap_pb = search_and_resolve("Breaking Bad s5ep3", [pm], idx, bs_core.DeviceProfile.airplay())?
         assert ap_pb.item.url == "https://cdn.pm.test/s05e03.mp4"
 
         let tv = bs_core.CastDevice {
@@ -178,5 +182,44 @@ test "search_and_resolve resolves cached episode and casts to DLNA end-to-end" {
         handle.seek(120.0)?
         handle.set_volume(45u32)?
         handle.stop()?
+    }
+}
+test "search_and_resolve supports StremioAddon-only source without hitting torrent indexers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/catalog/movie/top/search=The%20Matrix.json" },
+            200u16,
+            r#"{"metas":[{"id":"tt0133093","type":"movie","name":"The Matrix","releaseInfo":"1999"}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/catalog/series/top/search=The%20Matrix.json" },
+            200u16,
+            r#"{"metas":[]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/meta/movie/tt0133093.json" },
+            200u16,
+            r#"{"meta":{"id":"tt0133093","type":"movie","name":"The Matrix","releaseInfo":"1999"}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/addon/stream/movie/tt0133093.json" },
+            200u16,
+            r#"{"streams":[{"name":"Addon 4K","url":"https://cdn.addon.test/matrix.mp4","behaviorHints":{"filename":"The.Matrix.1999.2160p.mp4","videoSize":14000000000}}]}"#,
+        )
+
+        let stremio = bs_debrid.DebridSource {
+            id: "addon-1",
+            provider: .StremioAddon,
+            endpoint_url: "https://addon.test/addon/manifest.json",
+        }
+        let pb = search_and_resolve("The Matrix", [stremio], bs_search.IndexerConfig {}, bs_core.DeviceProfile.dlna_4k())?
+        assert pb.stream.provider == .StremioAddon
+        assert pb.stream.source_id == "addon-1"
+        assert pb.item.title == "The Matrix"
+        assert pb.item.url == "https://cdn.addon.test/matrix.mp4"
     }
 }

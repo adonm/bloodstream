@@ -1,0 +1,380 @@
+/// AllDebrid v4/v4.1 cloud debrid adapter (`https://api.alldebrid.com`): Bearer auth +
+/// `agent=bloodstream`, `/v4/user`, `/v4/magnet/upload`, `/v4.1/magnet/status`,
+/// `/v4/link/unlock`, and `/v4/magnet/delete`.
+namespace bs_debrid
+
+priv const ALLDEBRID_AGENT: str = "bloodstream"
+
+priv struct AdUploadResult {
+    id: str
+    ready: Option<bool>
+}
+
+priv struct AdMagnetStatus {
+    filename: str
+    ready: bool
+    files: Vec<bs_core.TorrentFile>
+}
+
+/// Parses an AllDebrid JSON response envelope (`{"status": "success"|"error", "data"|"error": ...}`).
+priv fn parse_ad_response(move resp: http.ClientResponse) -> std.json.Value fails { bs_core.StreamError } {
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    let root = decode_json_object("AllDebrid", ok.body)?
+    let status = json_str_field(root, "status")
+    if status == "success" {
+        match root.get_view("data") {
+            .Some(d) => return d.to_owned(),
+            .None => return root,
+        }
+    }
+    let code = ""
+    let msg = "AllDebrid returned status '$status'"
+    if root.get_view("error") is .Some(err_obj) {
+        if err_obj.is_object() {
+            code = json_str_field(err_obj, "code")
+            let m = json_str_field(err_obj, "message")
+            if !m.is_empty() { msg = m }
+        }
+    }
+    let upper_code = bs_core.ascii_lower(code)
+    let lower_msg = bs_core.ascii_lower(msg)
+    if upper_code.starts_with("auth_")
+        || upper_code.contains("apikey")
+        || upper_code.contains("premium")
+        || lower_msg.contains("apikey")
+        || lower_msg.contains("auth") {
+        fail .Auth("AllDebrid: $msg")
+    }
+    if upper_code.contains("not_found") || upper_code.contains("invalid_id") {
+        fail .NotFound("AllDebrid: $msg")
+    }
+    fail .Protocol("AllDebrid: $msg")
+}
+
+/// Verifies an AllDebrid account via `GET /v4/user?agent=bloodstream`.
+pub fn alldebrid_account_status(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/v4/user?agent=$ALLDEBRID_AGENT"
+    let raw = http_get_raw(url, key)?
+    let data = parse_ad_response(move raw)?
+    let user: std.json.Value = match data.get_view("user") {
+        .Some(u) if u.is_object() => u.to_owned(),
+        _ => data,
+    }
+    let uname = json_str_field(user, "username")
+    let username = if !uname.is_empty() { uname } else { json_str_field(user, "email") }
+    let expires_at_unix = match user.get_view("premiumUntil") {
+        .Some(v) => parse_unix_timestamp(v),
+        .None => 0i64,
+    }
+    let is_premium = json_bool_field(user, "isPremium", expires_at_unix > 0i64)
+    let is_trial = json_bool_field(user, "isTrial", false)
+    let points = match user.get_view("fidelityPoints") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let tier = if is_premium { "premium" } else if is_trial { "trial" } else { "free" }
+    AccountStatus {
+        provider: .AllDebrid,
+        label: source.effective_label(),
+        active: is_premium || is_trial,
+        username,
+        expires_at_unix,
+        space_used_pct: 0.0,
+        fair_use_pct: 0.0,
+        detail: "tier=$tier, points=$points",
+    }
+}
+
+/// Uploads a magnet to AllDebrid via `POST /v4/magnet/upload?agent=bloodstream`.
+priv fn alldebrid_upload_magnet(source: DebridSource, magnet: str) -> AdUploadResult needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed = bs_core.trim_ascii(magnet)
+    if trimmed.is_empty() {
+        fail .InvalidInput("AllDebrid magnet is empty")
+    }
+    let url = "$base/v4/magnet/upload?agent=$ALLDEBRID_AGENT"
+    let form = "magnets[]=${bs_core.url_encode_component(trimmed)}"
+    let raw = http_post_form_raw(url, form, key)?
+    let data = parse_ad_response(move raw)?
+    let .Some(mags) = data.get_view("magnets") else {
+        fail .Protocol("AllDebrid /v4/magnet/upload missing 'magnets' array")
+    }
+    if !mags.is_array() || mags.len() == 0 {
+        fail .Protocol("AllDebrid /v4/magnet/upload returned empty 'magnets'")
+    }
+    let .Some(first) = mags.at_view(0) else {
+        fail .Protocol("AllDebrid /v4/magnet/upload missing magnet entry")
+    }
+    if first.get_view("error") is .Some(err_obj) {
+        if err_obj.is_object() {
+            let msg = json_str_field(err_obj, "message")
+            fail .Protocol("AllDebrid magnet upload error: $msg")
+        }
+    }
+    let id = json_loose_str_field(first, "id")
+    if id.is_empty() {
+        fail .Protocol("AllDebrid /v4/magnet/upload entry missing 'id'")
+    }
+    let ready: Option<bool> = match first.get_view("ready") {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+    AdUploadResult { id, ready }
+}
+
+/// Recursively flattens AllDebrid v4.1 `files` folder/file trees (`n`, `s`, `l`, `e`) into `TorrentFile` entries.
+priv fn flatten_ad_files(arr: std.json.Value, prefix: str, mut out: Vec<bs_core.TorrentFile>) {
+    if !arr.is_array() { return }
+    for i in 0..arr.len() {
+        let .Some(node) = arr.at_view(i) else { continue }
+        if !node.is_object() { continue }
+        let name = json_str_field(node, "n")
+        let full_path = if prefix.is_empty() {
+            strip_leading_slash(name)
+        } else if name.is_empty() {
+            prefix.clone()
+        } else {
+            "$prefix/$name"
+        }
+        if node.get_view("e") is .Some(children) {
+            if children.is_array() {
+                flatten_ad_files(children.to_owned(), full_path, mut out)
+                continue
+            }
+        }
+        let link = json_str_field(node, "l")
+        if full_path.is_empty() && link.is_empty() { continue }
+        let size = match node.get_view("s") {
+            .Some(v) => json_loose_u64(v) ?? 0u64,
+            .None => 0u64,
+        }
+        out.push(bs_core.TorrentFile {
+            index: out.len().to_u32(),
+            path: full_path,
+            size,
+            link,
+        })
+    }
+}
+
+/// Queries AllDebrid magnet status and files via `POST /v4.1/magnet/status?agent=bloodstream`.
+priv fn alldebrid_magnet_status(source: DebridSource, id: str) -> AdMagnetStatus needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/v4.1/magnet/status?agent=$ALLDEBRID_AGENT"
+    let form = "id=${bs_core.url_encode_component(id)}"
+    let raw = http_post_form_raw(url, form, key)?
+    let data = parse_ad_response(move raw)?
+    let .Some(mags) = data.get_view("magnets") else {
+        fail .NotFound("AllDebrid /v4.1/magnet/status missing 'magnets'")
+    }
+    let mag_obj: std.json.Value = if mags.is_object() {
+        mags.to_owned()
+    } else if mags.is_array() && mags.len() > 0 {
+        let chosen: Option<std.json.Value> = .None
+        for i in 0..mags.len() {
+            if mags.at_view(i) is .Some(m) {
+                if m.is_object() && (json_loose_str_field(m, "id") == id || mags.len() == 1) {
+                    chosen = .Some(m.to_owned())
+                    break
+                }
+            }
+        }
+        match chosen {
+            .Some(m) => m,
+            .None => fail .NotFound("AllDebrid magnet $id not found"),
+        }
+    } else {
+        fail .NotFound("AllDebrid magnet $id not found")
+    }
+
+    let filename = json_str_field(mag_obj, "filename")
+    let status_text = bs_core.ascii_lower(json_str_field(mag_obj, "status"))
+    let status_code = match mag_obj.get_view("statusCode") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let ready = status_code == 4u64 || status_text == "ready"
+
+    let files: Vec<bs_core.TorrentFile> = []
+    if mag_obj.get_view("files") is .Some(farr) {
+        if farr.is_array() {
+            flatten_ad_files(farr.to_owned(), "", mut files)
+        }
+    }
+    // Fallback for flat `links[]` shape when `files` is absent.
+    if files.is_empty() {
+        if mag_obj.get_view("links") is .Some(larr) {
+            if larr.is_array() {
+                for i in 0..larr.len() {
+                    let .Some(item) = larr.at_view(i) else { continue }
+                    if !item.is_object() { continue }
+                    let link = json_str_field(item, "link")
+                    let fname = json_str_field(item, "filename")
+                    let size = match item.get_view("size") {
+                        .Some(v) => json_loose_u64(v) ?? 0u64,
+                        .None => 0u64,
+                    }
+                    if fname.is_empty() && link.is_empty() { continue }
+                    files.push(bs_core.TorrentFile {
+                        index: files.len().to_u32(),
+                        path: strip_leading_slash(fname),
+                        size,
+                        link,
+                    })
+                }
+            }
+        }
+    }
+
+    AdMagnetStatus { filename, ready, files }
+}
+
+/// Unlocks an AllDebrid hoster link via `GET /v4/link/unlock?agent=bloodstream&link=...`.
+pub fn alldebrid_unlock_link(source: DebridSource, link: str) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/v4/link/unlock?agent=$ALLDEBRID_AGENT&link=${bs_core.url_encode_component(link)}"
+    let raw = http_get_raw(url, key)?
+    let data = parse_ad_response(move raw)?
+    let unlocked = json_str_field(data, "link")
+    if unlocked.is_empty() {
+        fail .Protocol("AllDebrid /v4/link/unlock response missing 'link'")
+    }
+    unlocked
+}
+
+/// Deletes an AllDebrid magnet transfer via `GET /v4/magnet/delete?agent=bloodstream&id=...`.
+pub fn alldebrid_delete_magnet(source: DebridSource, id: str) needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/v4/magnet/delete?agent=$ALLDEBRID_AGENT&id=${bs_core.url_encode_component(id)}"
+    let raw = http_get_raw(url, key)?
+    let _ = parse_ad_response(move raw)?
+}
+
+/// Resolves a cached stream on AllDebrid by probing top ranked candidates via
+/// `/v4/magnet/upload` -> `/v4.1/magnet/status` -> `bs_core.pick_for_video` -> `/v4/link/unlock`.
+/// Uncached probe transfers are deleted when `!queue_if_uncached`.
+pub fn alldebrid_resolve(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    target_episode: Option<bs_core.Episode>,
+    abs_episode: Option<u32>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let _ = validated_base_and_key(source)?
+    if candidates.is_empty() {
+        fail .NotFound("no candidate releases to resolve on AllDebrid")
+    }
+
+    let ranked = bs_core.rank_releases(candidates, target_episode, profile)
+    let attempts: u64 = 0
+    let last_err: Option<bs_core.StreamError> = .None
+    let queued_id = ""
+    let queued_name = ""
+
+    for rel in ranked {
+        if attempts >= MAX_RESOLVE_ATTEMPTS { break }
+        let magnet = release_transfer_src(rel)
+        if magnet.is_empty() { continue }
+        attempts += 1
+
+        let up = match (try { alldebrid_upload_magnet(source, magnet)? }) {
+            .Ok(u) => u,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        if up.ready == .Some(false) {
+            if queue_if_uncached && queued_id.is_empty() {
+                queued_id = up.id
+                queued_name = rel.name.clone()
+            } else {
+                let _ = delete_transfer_best_effort(source, up.id)
+            }
+            continue
+        }
+
+        let st = match (try { alldebrid_magnet_status(source, up.id)? }) {
+            .Ok(s) => s,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                let _ = delete_transfer_best_effort(source, up.id)
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        if !st.ready || st.files.is_empty() {
+            if queue_if_uncached && queued_id.is_empty() {
+                queued_id = up.id
+                queued_name = rel.name.clone()
+            } else {
+                let _ = delete_transfer_best_effort(source, up.id)
+            }
+            continue
+        }
+
+        let primary_name = if !st.filename.is_empty() { st.filename.clone() } else { rel.name.clone() }
+        let .Some(playable) = bs_core.pick_for_video(st.files, primary_name, target_episode, abs_episode, profile) else {
+            let _ = delete_transfer_best_effort(source, up.id)
+            continue
+        }
+        let .Some(picked_video) = find_torrent_file(st.files, playable.video) else {
+            let _ = delete_transfer_best_effort(source, up.id)
+            continue
+        }
+        if picked_video.link.is_empty() {
+            let _ = delete_transfer_best_effort(source, up.id)
+            continue
+        }
+
+        let direct_url = match (try { alldebrid_unlock_link(source, picked_video.link)? }) {
+            .Ok(u) => u,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let video_file = picked_video.clone()
+        video_file.link = direct_url
+
+        let subtitles: Vec<bs_core.TorrentFile> = []
+        for sub_idx in playable.subtitles {
+            if find_torrent_file(st.files, sub_idx) is .Some(sf) {
+                if !sf.link.is_empty() {
+                    if (try { alldebrid_unlock_link(source, sf.link)? }) is .Ok(sub_url) {
+                        if !sub_url.is_empty() {
+                            let sc = sf.clone()
+                            sc.link = sub_url
+                            subtitles.push(sc)
+                        }
+                    }
+                }
+            }
+        }
+
+        if !queued_id.is_empty() {
+            let _ = delete_transfer_best_effort(source, queued_id)
+        }
+
+        if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
+            return stream
+        }
+    }
+
+    if !queued_id.is_empty() {
+        fail .NotCached("no cached release matched; queued AllDebrid transfer $queued_id for '$queued_name'")
+    }
+    if last_err is .Some(err) {
+        fail err
+    }
+    fail .NotCached("none of $attempts probed candidate releases are cached on AllDebrid")
+}

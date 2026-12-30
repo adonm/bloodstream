@@ -3,7 +3,7 @@
 public_packages = [
     "bs_core",
     "bs_search",
-    "bs_premiumize",
+    "bs_debrid",
     "bs_discovery",
     "bs_dlna",
     "bs_cast",
@@ -26,7 +26,7 @@ untested-change = "warn"
 from = "bs_core"
 deny = [
     "bs_search",
-    "bs_premiumize",
+    "bs_debrid",
     "bs_discovery",
     "bs_dlna",
     "bs_cast",
@@ -46,31 +46,31 @@ deny = [
 # Peer protocol/provider packages do not depend on each other or the facade/CLI.
 [[boundary]]
 from = "bs_search"
-deny = ["bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+deny = ["bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
-from = "bs_premiumize"
+from = "bs_debrid"
 deny = ["bs_search", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
 from = "bs_discovery"
-deny = ["bs_search", "bs_premiumize", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_dlna", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
 from = "bs_dlna"
-deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_cast", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
 from = "bs_cast"
-deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_airplay", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
 from = "bs_airplay"
-deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_proxy", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_proxy", "bloodstream", "bs_cli"]
 
 [[boundary]]
 from = "bs_proxy"
-deny = ["bs_search", "bs_premiumize", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bloodstream", "bs_cli"]
+deny = ["bs_search", "bs_debrid", "bs_discovery", "bs_dlna", "bs_cast", "bs_airplay", "bloodstream", "bs_cli"]
 
 # External protocol codecs stay encapsulated in their owning protocol package.
 [[boundary]]

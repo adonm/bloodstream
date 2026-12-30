@@ -1,5 +1,5 @@
 /// `bloodstream`: unified pure-Blood facade combining catalog & torrent search,
-/// Premiumize cached stream resolution, LAN discovery (SSDP + mDNS),
+/// multi-provider debrid & Stremio stream resolution, LAN discovery (SSDP + mDNS),
 /// DLNA, Google Cast (CastV2), AirPlay 1 & 2, and LAN HTTP media proxying.
 namespace bloodstream
 
@@ -17,7 +17,7 @@ pub struct ResolvedPlayback {
     pub card: bs_core.TitleCard
     pub details: bs_core.TitleDetails
     pub episode: Option<bs_core.Episode> = .None
-    pub stream: bs_premiumize.ResolvedStream
+    pub stream: bs_debrid.ResolvedStream
     pub item: bs_core.MediaItem
 }
 
@@ -263,10 +263,11 @@ priv fn is_video_capable(d: bs_core.CastDevice) -> bool {
 }
 
 /// Searches Cinemeta + torrent indexers for `query` (e.g. `"Breaking Bad s5ep3"` or `"Dune 2021"`),
-/// checks Premiumize cache, resolves a cached direct stream, and builds a ready-to-cast `MediaItem`.
+/// resolves a playable direct stream across prioritized debrid / Stremio `sources`,
+/// and builds a ready-to-cast `MediaItem`.
 pub fn search_and_resolve(
     query: str,
-    pm_config: bs_premiumize.Config,
+    sources: [bs_debrid.DebridSource],
     indexer_config: bs_search.IndexerConfig,
     profile: bs_core.DeviceProfile,
     queue_if_uncached: bool = false,
@@ -275,6 +276,22 @@ pub fn search_and_resolve(
     if parsed.title.is_empty() {
         fail .InvalidInput("watch query cannot be empty")
     }
+    let has_enabled = false
+    let needs_torrents = false
+    let has_stremio = false
+    for src in sources {
+        if !src.enabled { continue }
+        has_enabled = true
+        if src.provider == .StremioAddon {
+            has_stremio = true
+        } else {
+            needs_torrents = true
+        }
+    }
+    if !has_enabled {
+        fail .InvalidInput("no enabled debrid sources configured")
+    }
+
     let cards = bs_search.search_titles(parsed.title, 10)?
     let .Some(card) = select_best_card(cards, parsed.title, parsed.episode) else {
         fail .NotFound("no catalog title found for '${parsed.title}'")
@@ -284,17 +301,41 @@ pub fn search_and_resolve(
         .Some(ep) => details.absolute_episode(ep),
         .None => .None,
     }
-    let releases = bs_search.search_for_title(details, parsed.episode, indexer_config, profile)?
-    if releases.is_empty() {
-        fail .NotFound("no matching releases found for '${details.card.name}'")
+
+    let releases: Vec<bs_core.Release> = if needs_torrents {
+        if has_stremio {
+            try {
+                bs_search.search_for_title(details, parsed.episode, indexer_config, profile)?
+            } catch {
+                bs_core.StreamError.InvalidInput(_)
+                | bs_core.StreamError.NotFound(_)
+                | bs_core.StreamError.Network(_)
+                | bs_core.StreamError.Protocol(_)
+                | bs_core.StreamError.Auth(_)
+                | bs_core.StreamError.NotCached(_)
+                | bs_core.StreamError.Unsupported(_)
+                | bs_core.StreamError.Timeout(_) => []
+            }
+        } else {
+            let found = bs_search.search_for_title(details, parsed.episode, indexer_config, profile)?
+            if found.is_empty() {
+                fail .NotFound("no matching releases found for '${details.card.name}'")
+            }
+            found
+        }
+    } else {
+        []
     }
-    let stream = bs_premiumize.resolve_cached(
-        pm_config,
+
+    let stream = bs_debrid.resolve_prioritized(
+        sources,
         releases,
+        details.card.id.id,
+        details.card.kind,
         parsed.episode,
-        abs_ep,
         profile,
         queue_if_uncached,
+        abs_ep,
     )?
     let display_title = match parsed.episode {
         .Some(ep) => "${details.card.name} ${ep.code()}",
@@ -307,7 +348,7 @@ pub fn search_and_resolve(
         },
         .None => false,
     }
-    let item = bs_premiumize.to_media_item(stream, display_title, prefer_stream_link)
+    let item = bs_debrid.to_media_item(stream, display_title, prefer_stream_link)
     ResolvedPlayback {
         card,
         details,

@@ -1,0 +1,416 @@
+/// Premiumize.me cloud debrid API adapter (`account/info`, chunk-of-50 `cache/check`,
+/// `transfer/directdl`, `transfer/create`, `transfer/list`, `transfer/delete`, `resolve_cached`).
+namespace bs_debrid
+
+priv const PM_CACHE_CHECK_BATCH_SIZE: u64 = 50
+priv const PM_CLOUD_CAPACITY_BYTES: f64 = 1_099_511_627_776.0
+
+/// Parses a Premiumize JSON response object and fails with a typed `StreamError` when `"status" != "success"`.
+priv fn parse_pm_envelope(body: Vec<u8>) -> std.json.Value fails { bs_core.StreamError } {
+    let root = decode_json_object("Premiumize", body)?
+    let status = json_str_field(root, "status")
+    if status == "success" {
+        return root
+    }
+    let msg = match root.get_view("message") {
+        .Some(v) => v.as_str() ?? "Premiumize returned status '$status'",
+        .None => "Premiumize returned status '$status'",
+    }
+    let lower = bs_core.ascii_lower(msg)
+    if lower.contains("auth")
+        || lower.contains("apikey")
+        || lower.contains("api key")
+        || lower.contains("customer")
+        || lower.contains("not logged")
+        || lower.contains("invalid token")
+        || lower.contains("premium required") {
+        fail .Auth(msg)
+    }
+    if lower.contains("not cached") || lower.contains("no cached") {
+        fail .NotCached(msg)
+    }
+    if lower.contains("not found") {
+        fail .NotFound(msg)
+    }
+    fail .Protocol(msg)
+}
+
+/// Executes a Premiumize GET request and validates the `"status"` envelope.
+priv fn pm_get_json(url: str) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let resp = http_get_raw(url)?
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    parse_pm_envelope(ok.body)?
+}
+
+/// Executes a Premiumize form-encoded POST request and validates the `"status"` envelope.
+priv fn pm_post_form_json(url: str, form_body: str) -> std.json.Value needs { http.Client } fails { bs_core.StreamError } {
+    let resp = http_post_form_raw(url, form_body)?
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    parse_pm_envelope(ok.body)?
+}
+
+/// Fetches Premiumize account quota and subscription status via `GET /account/info`.
+pub fn premiumize_account_status(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/account/info?apikey=${bs_core.url_encode_component(key)}"
+    let root = pm_get_json(url)?
+    let customer_id = json_loose_str_field(root, "customer_id")
+    let expires_at_unix = match root.get_view("premium_until") {
+        .Some(v) => parse_unix_timestamp(v),
+        .None => 0i64,
+    }
+    let space_used_bytes = match root.get_view("space_used") {
+        .Some(v) => json_loose_f64(v) ?? 0.0,
+        .None => 0.0,
+    }
+    let limit_used = match root.get_view("limit_used") {
+        .Some(v) => json_loose_f64(v) ?? 0.0,
+        .None => 0.0,
+    }
+    let fair_use_pct = if limit_used >= 0.0 && limit_used <= 1.0 {
+        limit_used * 100.0
+    } else if limit_used > 1.0 {
+        limit_used
+    } else {
+        0.0
+    }
+    let space_used_pct = if space_used_bytes > 0.0 {
+        (space_used_bytes / PM_CLOUD_CAPACITY_BYTES) * 100.0
+    } else {
+        0.0
+    }
+    let detail = if !customer_id.is_empty() {
+        "customer_id=$customer_id"
+    } else {
+        "ok"
+    }
+    AccountStatus {
+        provider: .Premiumize,
+        label: source.effective_label(),
+        active: expires_at_unix > 0i64,
+        username: customer_id,
+        expires_at_unix,
+        space_used_pct,
+        fair_use_pct,
+        detail,
+    }
+}
+
+/// Checks whether hashes/magnets in `items` are cached on Premiumize (`POST /cache/check`),
+/// automatically batching requests in chunks of 50.
+pub fn premiumize_check_cache(
+    source: DebridSource,
+    items: Vec<str>,
+) -> Vec<CacheEntry> needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    if items.is_empty() { return [] }
+    let url = "$base/cache/check"
+    let enc_key = bs_core.url_encode_component(key)
+
+    let out: Vec<CacheEntry> = []
+    let start: u64 = 0
+    while start < items.len() {
+        let end = start + PM_CACHE_CHECK_BATCH_SIZE
+        if end > items.len() { end = items.len() }
+
+        let form_parts: Vec<str> = ["apikey=$enc_key"]
+        for i in start..end {
+            form_parts.push("items[]=${bs_core.url_encode_component(items[i])}")
+        }
+        let form = std.text.join(form_parts, "&")
+        let root = pm_post_form_json(url, form)?
+
+        let .Some(resp_arr) = root.get_view("response") else {
+            fail .Protocol("Premiumize /cache/check response missing 'response' array")
+        }
+        if !resp_arr.is_array() {
+            fail .Protocol("Premiumize /cache/check 'response' field is not an array")
+        }
+        let batch_len = end - start
+        if resp_arr.len() != batch_len {
+            fail .Protocol("Premiumize /cache/check returned ${resp_arr.len()} entries for $batch_len items")
+        }
+
+        let filenames_opt = root.get_view("filename")
+        let filesizes_opt = root.get_view("filesize")
+
+        for j in 0..batch_len {
+            let cached = match resp_arr.at_view(j) {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            let filename: Option<str> = match filenames_opt {
+                .Some(arr) => match arr.at_view(j) {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let filesize: Option<u64> = match filesizes_opt {
+                .Some(arr) => match arr.at_view(j) {
+                    .Some(v) => json_loose_u64(v),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            out.push(CacheEntry {
+                item: items[start + j].clone(),
+                cached,
+                filename,
+                filesize,
+            })
+        }
+        start = end
+    }
+    out
+}
+
+/// Resolves direct CDN download/stream URLs for a cached magnet, info hash, or torrent URL
+/// via `POST /transfer/directdl`. Handles both multi-file `content[]` packs and single-file
+/// top-level `location`/`filename`/`filesize` responses.
+pub fn premiumize_directdl(source: DebridSource, src: str) -> DirectDlResult needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed_src = bs_core.trim_ascii(src)
+    if trimmed_src.is_empty() {
+        fail .InvalidInput("directdl src is empty")
+    }
+    let url = "$base/transfer/directdl"
+    let form = "apikey=${bs_core.url_encode_component(key)}&src=${bs_core.url_encode_component(trimmed_src)}"
+    let root = pm_post_form_json(url, form)?
+
+    let filename = json_str_field(root, "filename")
+    let filesize = match root.get_view("filesize") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+
+    let files: Vec<DirectFile> = []
+    if root.get_view("content") is .Some(content) {
+        if content.is_array() {
+            let total: u64 = 0
+            for i in 0..content.len() {
+                let .Some(item) = content.at_view(i) else { continue }
+                if !item.is_object() { continue }
+                let path = json_str_field(item, "path")
+                let size = match item.get_view("size") {
+                    .Some(v) => json_loose_u64(v) ?? 0u64,
+                    .None => 0u64,
+                }
+                let link = json_str_field(item, "link")
+                let stream_link = json_str_field(item, "stream_link")
+                if path.is_empty() && link.is_empty() { continue }
+                total += size
+                files.push(DirectFile {
+                    index: files.len().to_u32(),
+                    path,
+                    size,
+                    link,
+                    stream_link,
+                })
+            }
+            if filesize == 0u64 {
+                filesize = total
+            }
+        }
+    }
+
+    if files.is_empty() {
+        let location = match root.get_view("location") {
+            .Some(v) => v.as_str() ?? "",
+            .None => json_str_field(root, "link"),
+        }
+        let stream_link = json_str_field(root, "stream_link")
+        if location.is_empty() && stream_link.is_empty() {
+            fail .NotCached("Premiumize directdl returned neither content nor location")
+        }
+        let path = if !filename.is_empty() { filename.clone() } else { bs_core.basename(location) }
+        files.push(DirectFile {
+            index: 0u32,
+            path,
+            size: filesize,
+            link: location,
+            stream_link,
+        })
+    }
+
+    if filename.is_empty() && !files.is_empty() {
+        filename = bs_core.basename(files[0].path)
+    }
+
+    DirectDlResult { filename, filesize, files }
+}
+
+/// Queues a Premiumize cloud transfer via `POST /transfer/create` and returns its transfer ID.
+pub fn premiumize_create_transfer(source: DebridSource, src: str) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed_src = bs_core.trim_ascii(src)
+    if trimmed_src.is_empty() {
+        fail .InvalidInput("transfer src is empty")
+    }
+    let url = "$base/transfer/create"
+    let form = "apikey=${bs_core.url_encode_component(key)}&src=${bs_core.url_encode_component(trimmed_src)}"
+    let root = pm_post_form_json(url, form)?
+    let id = json_loose_str_field(root, "id")
+    if id.is_empty() {
+        fail .Protocol("Premiumize /transfer/create response missing 'id'")
+    }
+    id
+}
+
+/// Lists active and completed Premiumize cloud transfers via `GET /transfer/list`.
+pub fn premiumize_list_transfers(source: DebridSource) -> Vec<TransferInfo> needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/transfer/list?apikey=${bs_core.url_encode_component(key)}"
+    let root = pm_get_json(url)?
+    let .Some(arr) = root.get_view("transfers") else { return [] }
+    if arr.is_null() { return [] }
+    if !arr.is_array() {
+        fail .Protocol("Premiumize /transfer/list 'transfers' field is not an array")
+    }
+    let out: Vec<TransferInfo> = []
+    for i in 0..arr.len() {
+        let .Some(t) = arr.at_view(i) else { continue }
+        if !t.is_object() { continue }
+        let id = json_loose_str_field(t, "id")
+        let name = json_str_field(t, "name")
+        let status = json_str_field(t, "status")
+        let progress = match t.get_view("progress") {
+            .Some(v) => json_loose_f64(v) ?? 0.0,
+            .None => 0.0,
+        }
+        let folder_id = json_loose_str_field(t, "folder_id")
+        let file_id = json_loose_str_field(t, "file_id")
+        out.push(TransferInfo { id, name, status, progress, folder_id, file_id })
+    }
+    out
+}
+
+/// Deletes a Premiumize cloud transfer by ID via `POST /transfer/delete`.
+pub fn premiumize_delete_transfer(source: DebridSource, id: str) needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed_id = bs_core.trim_ascii(id)
+    if trimmed_id.is_empty() {
+        fail .InvalidInput("transfer id is empty")
+    }
+    let url = "$base/transfer/delete"
+    let form = "apikey=${bs_core.url_encode_component(key)}&id=${bs_core.url_encode_component(trimmed_id)}"
+    let _ = pm_post_form_json(url, form)?
+}
+
+/// Checks Premiumize cache status across `releases`, re-ranks cached hits first for `profile`,
+/// calls `directdl` on up to 6 top cached releases, runs `bs_core.pick_for_video`, and returns
+/// the resolved direct stream with companion subtitles.
+pub fn premiumize_resolve_cached(
+    source: DebridSource,
+    releases: Vec<bs_core.Release>,
+    episode: Option<bs_core.Episode>,
+    abs_episode: Option<u32>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let _ = validated_base_and_key(source)?
+    if releases.is_empty() {
+        fail .NotFound("no candidate releases to resolve")
+    }
+
+    let unique = bs_core.dedup_releases(releases)
+    let keys: Vec<str> = []
+    let key_indices: Vec<u64> = []
+    for i in 0..unique.len() {
+        let k = release_cache_key(unique[i])
+        if !k.is_empty() {
+            keys.push(k)
+            key_indices.push(i)
+        }
+    }
+
+    let annotated: Vec<bs_core.Release> = []
+    for rel in unique {
+        let copy = rel.clone()
+        copy.cached = .Some(false)
+        annotated.push(copy)
+    }
+
+    if !keys.is_empty() {
+        let entries = premiumize_check_cache(source, keys)?
+        for j in 0..entries.len() {
+            let idx = key_indices[j]
+            annotated[idx].cached = .Some(entries[j].cached)
+        }
+    }
+
+    let ranked = bs_core.rank_releases(annotated, episode, profile)
+
+    let attempts: u64 = 0
+    let last_err: Option<bs_core.StreamError> = .None
+    for rel in ranked {
+        if rel.cached != .Some(true) { continue }
+        if attempts >= MAX_RESOLVE_ATTEMPTS { break }
+        let src = release_transfer_src(rel)
+        if src.is_empty() { continue }
+        attempts += 1
+
+        let dl_res = try { premiumize_directdl(source, src)? }
+        let dl: DirectDlResult = match dl_res {
+            .Ok(r) => r,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let tfiles: Vec<bs_core.TorrentFile> = []
+        for f in dl.files {
+            tfiles.push(bs_core.TorrentFile {
+                index: f.index,
+                path: f.path.clone(),
+                size: f.size,
+                link: f.link.clone(),
+                stream_link: f.stream_link.clone(),
+            })
+        }
+
+        let primary_name = if !dl.filename.is_empty() { dl.filename.clone() } else { rel.name.clone() }
+        let .Some(playable) = bs_core.pick_for_video(tfiles, primary_name, episode, abs_episode, profile) else {
+            continue
+        }
+        let .Some(video_file) = find_torrent_file(tfiles, playable.video) else { continue }
+        let subtitles: Vec<bs_core.TorrentFile> = []
+        for sub_idx in playable.subtitles {
+            if find_torrent_file(tfiles, sub_idx) is .Some(sf) {
+                if !sf.link.is_empty() {
+                    subtitles.push(sf)
+                }
+            }
+        }
+        if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
+            return stream
+        }
+    }
+
+    if queue_if_uncached {
+        for rel in ranked {
+            let src = release_transfer_src(rel)
+            if !src.is_empty() {
+                let tid = premiumize_create_transfer(source, src)?
+                fail .NotCached("no cached release matched; queued transfer $tid for '${rel.name}'")
+            }
+        }
+    }
+
+    if attempts == 0 {
+        fail .NotCached("none of ${ranked.len()} candidate releases are cached on Premiumize")
+    }
+    if last_err is .Some(err) {
+        fail err
+    }
+    fail .NotFound("cached releases did not contain a playable video matching the request")
+}

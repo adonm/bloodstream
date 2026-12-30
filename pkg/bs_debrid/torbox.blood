@@ -1,0 +1,455 @@
+/// TorBox cloud debrid API adapter (`https://api.torbox.app/v1/api`): Bearer auth,
+/// `/user/me`, `/torrents/checkcached`, `/torrents/createtorrent`, `/torrents/mylist`,
+/// `/torrents/requestdl`, and `/torrents/controltorrent`.
+namespace bs_debrid
+
+priv const TORBOX_CHECK_BATCH_SIZE: u64 = 50
+
+/// Internal torrent descriptor returned by TorBox `/torrents/mylist`.
+priv struct TorBoxTorrent {
+    name: str
+    ready: bool
+    files: Vec<bs_core.TorrentFile>
+}
+
+/// Parses a TorBox JSON envelope (`{"success": bool, "error": ..., "detail": ..., "data": ...}`).
+priv fn parse_torbox_response(move resp: http.ClientResponse) -> std.json.Value fails { bs_core.StreamError } {
+    let status = resp.status
+    if status == 401u16 || status == 403u16 {
+        let detail = extract_torbox_err_msg(resp.body)
+        if !detail.is_empty() {
+            fail .Auth("TorBox auth error: $detail")
+        }
+        fail .Auth("TorBox HTTP $status")
+    }
+    if status < 200u16 || status >= 300u16 {
+        let detail = extract_torbox_err_msg(resp.body)
+        if !detail.is_empty() {
+            let lower = bs_core.ascii_lower(detail)
+            if lower.contains("auth") || lower.contains("token") || lower.contains("plan") {
+                fail .Auth("TorBox: $detail")
+            }
+            if status == 404u16 {
+                fail .NotFound("TorBox: $detail")
+            }
+            fail .Protocol("TorBox HTTP $status: $detail")
+        }
+        let _ = resp.filter_status_ok() catch { e => fail map_client_error(e) }
+        fail .Network("TorBox HTTP $status")
+    }
+    let root = decode_json_object("TorBox", resp.body)?
+    let success = json_bool_field(root, "success", true)
+    if success {
+        return root
+    }
+    let err_code = json_str_field(root, "error")
+    let detail = json_str_field(root, "detail")
+    let msg = if !detail.is_empty() {
+        detail
+    } else if !err_code.is_empty() {
+        err_code.clone()
+    } else {
+        "TorBox request failed"
+    }
+    let lower_code = bs_core.ascii_lower(err_code)
+    let lower_msg = bs_core.ascii_lower(msg)
+    if lower_code.contains("auth")
+        || lower_code.contains("token")
+        || lower_code.contains("plan")
+        || lower_msg.contains("auth")
+        || lower_msg.contains("invalid token")
+        || lower_msg.contains("unauthorized") {
+        fail .Auth("TorBox: $msg")
+    }
+    if lower_code.contains("not_found") || lower_msg.contains("not found") {
+        fail .NotFound("TorBox: $msg")
+    }
+    fail .Protocol("TorBox: $msg")
+}
+
+priv fn extract_torbox_err_msg(body: Vec<u8>) -> str {
+    let root = std.json.Value.parse_bytes(body.view_of()) catch { std.json.Bad { .. } => return "" }
+    if !root.is_object() { return "" }
+    let detail = json_str_field(root, "detail")
+    if !detail.is_empty() { return detail }
+    json_str_field(root, "error")
+}
+
+/// Verifies a TorBox account via `GET /user/me?settings=false`.
+pub fn torbox_account_status(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/user/me?settings=false"
+    let raw = http_get_raw(url, key)?
+    let root = parse_torbox_response(move raw)?
+    let .Some(data) = root.get_view("data") else {
+        fail .Protocol("TorBox /user/me missing 'data' object")
+    }
+    if !data.is_object() {
+        fail .Protocol("TorBox /user/me 'data' is not an object")
+    }
+    let email = json_str_field(data, "email")
+    let username = if !email.is_empty() { email } else { json_loose_str_field(data, "id") }
+    let plan = match data.get_view("plan") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let expires_at_unix = match data.get_view("premium_expires_at") {
+        .Some(v) => parse_unix_timestamp(v),
+        .None => 0i64,
+    }
+    let active = match data.get_view("is_subscribed") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => plan > 0u64 || expires_at_unix > 0i64,
+        },
+        .None => plan > 0u64 || expires_at_unix > 0i64,
+    }
+    let plan_name = match plan {
+        1u64 => "essential",
+        2u64 => "pro",
+        3u64 => "standard",
+        0u64 => "free",
+        _ => "plan-$plan",
+    }
+    AccountStatus {
+        provider: .TorBox,
+        label: source.effective_label(),
+        active,
+        username,
+        expires_at_unix,
+        space_used_pct: 0.0,
+        fair_use_pct: 0.0,
+        detail: "plan=$plan_name",
+    }
+}
+
+/// Checks cached hashes on TorBox via `GET /torrents/checkcached?hash=<csv>&format=list`.
+pub fn torbox_check_cache(
+    source: DebridSource,
+    hashes: Vec<str>,
+) -> Vec<CacheEntry> needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    if hashes.is_empty() { return [] }
+
+    let out: Vec<CacheEntry> = []
+    let start: u64 = 0
+    while start < hashes.len() {
+        let end = start + TORBOX_CHECK_BATCH_SIZE
+        if end > hashes.len() { end = hashes.len() }
+
+        let norm_batch: Vec<str> = []
+        for i in start..end {
+            let h = bs_core.extract_info_hash(hashes[i]) ?? bs_core.ascii_lower(bs_core.trim_ascii(hashes[i]))
+            norm_batch.push(h)
+        }
+        let csv = std.text.join(norm_batch, ",")
+        let url = "$base/torrents/checkcached?hash=${bs_core.url_encode_component(csv)}&format=list"
+        let raw = http_get_raw(url, key)?
+    let root = parse_torbox_response(move raw)?
+
+        let cached_map: Map<str, (Option<str>, Option<u64>)> = Map.new()
+        if root.get_view("data") is .Some(data) {
+            if data.is_array() {
+                for k in 0..data.len() {
+                    let .Some(item) = data.at_view(k) else { continue }
+                    if !item.is_object() { continue }
+                    let h = bs_core.ascii_lower(bs_core.trim_ascii(json_str_field(item, "hash")))
+                    if h.is_empty() { continue }
+                    let name = json_str_field(item, "name")
+                    let fname: Option<str> = if name.is_empty() { .None } else { .Some(name) }
+                    let fsize: Option<u64> = match item.get_view("size") {
+                        .Some(v) => json_loose_u64(v),
+                        .None => .None,
+                    }
+                    cached_map.insert(h, (fname, fsize))
+                }
+            }
+        }
+
+        for j in 0..(end - start) {
+            let orig = hashes[start + j]
+            let norm = norm_batch[j]
+            match cached_map.get_cloned(norm) {
+                .Some(meta) => out.push(CacheEntry {
+                    item: orig.clone(),
+                    cached: true,
+                    filename: meta.0,
+                    filesize: meta.1,
+                }),
+                .None => out.push(CacheEntry {
+                    item: orig.clone(),
+                    cached: false,
+                    filename: .None,
+                    filesize: .None,
+                }),
+            }
+        }
+        start = end
+    }
+    out
+}
+
+/// Adds a magnet to TorBox via `POST /torrents/createtorrent` and returns its torrent ID.
+pub fn torbox_create_torrent(source: DebridSource, magnet: str) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed = bs_core.trim_ascii(magnet)
+    if trimmed.is_empty() {
+        fail .InvalidInput("TorBox magnet is empty")
+    }
+    let url = "$base/torrents/createtorrent"
+    let form = "magnet=${bs_core.url_encode_component(trimmed)}"
+    let raw = http_post_form_raw(url, form, key)?
+    let root = parse_torbox_response(move raw)?
+    let .Some(data) = root.get_view("data") else {
+        fail .Protocol("TorBox /torrents/createtorrent missing 'data'")
+    }
+    let tid = json_loose_str_field(data, "torrent_id")
+    if !tid.is_empty() { return tid }
+    let fallback_id = json_loose_str_field(data, "id")
+    if !fallback_id.is_empty() { return fallback_id }
+    fail .Protocol("TorBox /torrents/createtorrent response missing 'torrent_id'")
+}
+
+/// Fetches a torrent's file listing via `GET /torrents/mylist?id=<torrent_id>`.
+priv fn torbox_torrent_info(source: DebridSource, torrent_id: str) -> TorBoxTorrent needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/torrents/mylist?id=${bs_core.url_encode_component(torrent_id)}"
+    let raw = http_get_raw(url, key)?
+    let root = parse_torbox_response(move raw)?
+    let .Some(data) = root.get_view("data") else {
+        fail .NotFound("TorBox /torrents/mylist returned no data for torrent $torrent_id")
+    }
+    if data.is_object() {
+        return parse_torbox_torrent_obj(data)
+    }
+    if data.is_array() {
+        for i in 0..data.len() {
+            let .Some(obj) = data.at_view(i) else { continue }
+            if !obj.is_object() { continue }
+            let obj_id = json_loose_str_field(obj, "id")
+            if obj_id == torrent_id || data.len() == 1 {
+                return parse_torbox_torrent_obj(obj)
+            }
+        }
+    }
+    fail .NotFound("TorBox torrent $torrent_id not found in /torrents/mylist")
+}
+
+priv fn parse_torbox_torrent_obj(obj: std.json.Value) -> TorBoxTorrent {
+    let name = json_str_field(obj, "name")
+    let state = bs_core.ascii_lower(json_str_field(obj, "download_state"))
+    let finished = json_bool_field(obj, "download_finished", false)
+    let is_cached = json_bool_field(obj, "cached", false)
+    let ready = finished || is_cached || state == "cached" || state == "completed" || state == "uploading" || state == "seeding"
+
+    let files: Vec<bs_core.TorrentFile> = []
+    if obj.get_view("files") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(f) = arr.at_view(i) else { continue }
+                if !f.is_object() { continue }
+                let fid = match f.get_view("id") {
+                    .Some(v) => (json_loose_u64(v) ?? i).to_u32(),
+                    .None => i.to_u32(),
+                }
+                let raw_path = json_str_field(f, "name")
+                let path = if !raw_path.is_empty() {
+                    strip_leading_slash(raw_path)
+                } else {
+                    strip_leading_slash(json_str_field(f, "short_name"))
+                }
+                if path.is_empty() { continue }
+                let size = match f.get_view("size") {
+                    .Some(v) => json_loose_u64(v) ?? 0u64,
+                    .None => 0u64,
+                }
+                files.push(bs_core.TorrentFile { index: fid, path, size })
+            }
+        }
+    }
+    TorBoxTorrent { name, ready, files }
+}
+
+/// Requests a direct CDN download URL via `GET /torrents/requestdl?token=...&torrent_id=...&file_id=...`.
+pub fn torbox_request_dl(
+    source: DebridSource,
+    torrent_id: str,
+    file_id: u32,
+) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let url = "$base/torrents/requestdl?token=${bs_core.url_encode_component(key)}&torrent_id=${bs_core.url_encode_component(torrent_id)}&file_id=$file_id"
+    let raw = http_get_raw(url, key)?
+    let root = parse_torbox_response(move raw)?
+    let .Some(data) = root.get_view("data") else {
+        fail .Protocol("TorBox /torrents/requestdl missing 'data' download link")
+    }
+    if data.as_str() is .Some(link) {
+        if !link.is_empty() { return link }
+    }
+    if data.is_object() {
+        let link = json_str_field(data, "link")
+        if !link.is_empty() { return link }
+        let dl_url = json_str_field(data, "url")
+        if !dl_url.is_empty() { return dl_url }
+    }
+    fail .Protocol("TorBox /torrents/requestdl returned empty download URL")
+}
+
+/// Deletes a torrent on TorBox via `POST /torrents/controltorrent`.
+pub fn torbox_delete_torrent(source: DebridSource, torrent_id: str) needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed = bs_core.trim_ascii(torrent_id)
+    if trimmed.is_empty() {
+        fail .InvalidInput("TorBox torrent_id is empty")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if bs_core.parse_u64(trimmed) is .Some(num_id) {
+        w.field_u64("torrent_id", num_id)
+    } else {
+        w.field_str("torrent_id", trimmed)
+    }
+    w.field_str("operation", "delete")
+    w.end_object()
+    let body = w.finish()
+    let url = "$base/torrents/controltorrent"
+    let raw = http_post_json_raw(url, body, key)?
+    let _ = parse_torbox_response(move raw)?
+}
+
+/// Resolves a cached stream from TorBox: batch-checks cache, ranks cached candidates first,
+/// creates torrent, inspects `/torrents/mylist`, selects video & subtitles via `bs_core.pick_for_video`,
+/// and requests direct download links via `/torrents/requestdl`.
+pub fn torbox_resolve(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    target_episode: Option<bs_core.Episode>,
+    abs_episode: Option<u32>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let _ = validated_base_and_key(source)?
+    if candidates.is_empty() {
+        fail .NotFound("no candidate releases to resolve on TorBox")
+    }
+
+    let unique = bs_core.dedup_releases(candidates)
+    let hashes: Vec<str> = []
+    let hash_indices: Vec<u64> = []
+    for i in 0..unique.len() {
+        let k = release_cache_key(unique[i])
+        if bs_core.extract_info_hash(k) is .Some(h) {
+            hashes.push(h)
+            hash_indices.push(i)
+        }
+    }
+
+    let annotated: Vec<bs_core.Release> = []
+    for rel in unique {
+        let copy = rel.clone()
+        copy.cached = .Some(false)
+        annotated.push(copy)
+    }
+
+    if !hashes.is_empty() {
+        let entries = torbox_check_cache(source, hashes)?
+        for j in 0..entries.len() {
+            let idx = hash_indices[j]
+            annotated[idx].cached = .Some(entries[j].cached)
+        }
+    }
+
+    let ranked = bs_core.rank_releases(annotated, target_episode, profile)
+
+    let attempts: u64 = 0
+    let last_err: Option<bs_core.StreamError> = .None
+    for rel in ranked {
+        if rel.cached != .Some(true) { continue }
+        if attempts >= MAX_RESOLVE_ATTEMPTS { break }
+        let magnet = release_transfer_src(rel)
+        if magnet.is_empty() { continue }
+        attempts += 1
+
+        let tid = match (try { torbox_create_torrent(source, magnet)? }) {
+            .Ok(id) => id,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let info = match (try { torbox_torrent_info(source, tid)? }) {
+            .Ok(t) => t,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                let _ = delete_transfer_best_effort(source, tid)
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        if !info.ready || info.files.is_empty() {
+            let _ = delete_transfer_best_effort(source, tid)
+            continue
+        }
+
+        let primary_name = if !info.name.is_empty() { info.name.clone() } else { rel.name.clone() }
+        let .Some(playable) = bs_core.pick_for_video(info.files, primary_name, target_episode, abs_episode, profile) else {
+            let _ = delete_transfer_best_effort(source, tid)
+            continue
+        }
+
+        let .Some(picked_video) = find_torrent_file(info.files, playable.video) else {
+            let _ = delete_transfer_best_effort(source, tid)
+            continue
+        }
+
+        let dl_url = match (try { torbox_request_dl(source, tid, picked_video.index)? }) {
+            .Ok(u) => u,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let video_file = picked_video.clone()
+        video_file.link = dl_url
+
+        let subtitles: Vec<bs_core.TorrentFile> = []
+        for sub_idx in playable.subtitles {
+            if find_torrent_file(info.files, sub_idx) is .Some(sf) {
+                if (try { torbox_request_dl(source, tid, sf.index)? }) is .Ok(sub_url) {
+                    if !sub_url.is_empty() {
+                        let sub_copy = sf.clone()
+                        sub_copy.link = sub_url
+                        subtitles.push(sub_copy)
+                    }
+                }
+            }
+        }
+
+        if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
+            return stream
+        }
+    }
+
+    if queue_if_uncached {
+        for rel in ranked {
+            let magnet = release_transfer_src(rel)
+            if !magnet.is_empty() {
+                let tid = torbox_create_torrent(source, magnet)?
+                fail .NotCached("no cached release matched; queued TorBox transfer $tid for '${rel.name}'")
+            }
+        }
+    }
+
+    if attempts == 0 {
+        fail .NotCached("none of ${ranked.len()} candidate releases are cached on TorBox")
+    }
+    if last_err is .Some(err) {
+        fail err
+    }
+    fail .NotFound("cached TorBox releases did not contain a playable video matching the request")
+}

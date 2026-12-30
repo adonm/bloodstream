@@ -1,0 +1,272 @@
+/// Stremio stream addon adapter (`GET <base>/manifest.json` and
+/// `GET <base>/stream/{movie|series}/{imdb_id[:season:episode]}.json`).
+namespace bs_debrid
+
+/// Normalizes a Stremio addon base URL by stripping trailing `/` and trailing `/manifest.json`.
+pub fn normalize_stremio_base(raw: str) -> str fails { bs_core.StreamError } {
+    let base = normalize_base_url(raw, "Stremio addon")?
+    let lower = bs_core.ascii_lower(base)
+    if lower.ends_with("/manifest.json") && base.len() > 14 {
+        base = base[0..base.len() - 14].clone()
+        while base.ends_with("/") && base.len() > 1 {
+            base = base[0..base.len() - 1].clone()
+        }
+    }
+    if base.is_empty() {
+        fail .InvalidInput("Stremio addon endpoint_url is empty")
+    }
+    base
+}
+
+/// Checks whether a Stremio manifest `resources` array includes the `"stream"` resource.
+priv fn manifest_has_stream_resource(root: std.json.Value) -> bool {
+    let .Some(resources) = root.get_view("resources") else { return false }
+    if !resources.is_array() { return false }
+    for i in 0..resources.len() {
+        let .Some(entry) = resources.at_view(i) else { continue }
+        if entry.as_str() is .Some(s) {
+            if bs_core.ascii_lower(bs_core.trim_ascii(s)) == "stream" {
+                return true
+            }
+        } else if entry.is_object() {
+            if bs_core.ascii_lower(bs_core.trim_ascii(json_str_field(entry, "name"))) == "stream" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Verifies a Stremio addon by fetching `GET <base>/manifest.json`, extracting addon name/version,
+/// and checking whether it advertises the `"stream"` resource.
+pub fn stremio_verify_addon(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    let base = normalize_stremio_base(source.endpoint_url)?
+    let resp = http_get_raw("$base/manifest.json")?
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    let root = decode_json_object("Stremio addon", ok.body)?
+    let addon_name = json_str_field(root, "name")
+    let addon_id = json_str_field(root, "id")
+    let version = json_str_field(root, "version")
+    let has_stream = manifest_has_stream_resource(root)
+
+    let username = if !addon_name.is_empty() { addon_name.clone() } else { addon_id }
+    let label = if !bs_core.trim_ascii(source.label).is_empty() {
+        bs_core.trim_ascii(source.label)
+    } else if !addon_name.is_empty() {
+        addon_name.clone()
+    } else {
+        source.provider.label()
+    }
+    let ver_part = if !version.is_empty() { " v$version" } else { "" }
+    let detail = if has_stream {
+        "${username}${ver_part} (stream resource ready)"
+    } else {
+        "${username}${ver_part} (missing 'stream' resource)"
+    }
+
+    AccountStatus {
+        provider: .StremioAddon,
+        label,
+        active: has_stream,
+        username,
+        expires_at_unix: 0i64,
+        space_used_pct: 0.0,
+        fair_use_pct: 0.0,
+        detail,
+    }
+}
+
+/// Returns true when `path` has a known video file extension.
+priv fn has_video_ext(path: str) -> bool {
+    match bs_core.file_type_of(path) {
+        .Some(ft) => ft.kind == .Video,
+        .None => false,
+    }
+}
+
+/// Extracts the first non-empty line of a Stremio `title` or `description` block.
+priv fn first_nonempty_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = bs_core.trim_ascii(line)
+        if !trimmed.is_empty() { return trimmed }
+    }
+    ""
+}
+
+/// Parses optional Stremio `subtitles[]` entries into `bs_core.TorrentFile` sidecars.
+priv fn parse_stremio_subtitles(stream_obj: std.json.Value) -> Vec<bs_core.TorrentFile> {
+    let out: Vec<bs_core.TorrentFile> = []
+    let .Some(arr) = stream_obj.get_view("subtitles") else { return out }
+    if !arr.is_array() { return out }
+    for i in 0..arr.len() {
+        let .Some(sub) = arr.at_view(i) else { continue }
+        if !sub.is_object() { continue }
+        let url = bs_core.trim_ascii(json_str_field(sub, "url"))
+        if url.is_empty() { continue }
+        let lang = bs_core.trim_ascii(json_str_field(sub, "lang"))
+        let url_ext = bs_core.extension(strip_url_query(url))
+        let ext = if url_ext == "vtt" || url_ext == "srt" || url_ext == "ass" || url_ext == "ssa" || url_ext == "sub" {
+            url_ext
+        } else {
+            "srt"
+        }
+        let path = if !lang.is_empty() { "sub.${lang}.${ext}" } else { "sub.en.${ext}" }
+        out.push(bs_core.TorrentFile {
+            index: out.len().to_u32(),
+            path,
+            size: 0u64,
+            link: url,
+        })
+    }
+    out
+}
+
+/// Queries `GET <base>/stream/{movie|series}/{imdb_id[:season:episode]}.json`, scores every
+/// direct-URL stream against `profile`, and returns the best playable `ResolvedStream`.
+pub fn stremio_resolve(
+    source: DebridSource,
+    title_imdb_id: str,
+    title_kind: bs_core.TitleKind,
+    target_episode: Option<bs_core.Episode>,
+    profile: bs_core.DeviceProfile,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let base = normalize_stremio_base(source.endpoint_url)?
+    let imdb = bs_core.trim_ascii(title_imdb_id)
+    if imdb.is_empty() {
+        fail .InvalidInput("Stremio addon resolution requires an IMDb title ID")
+    }
+    let kind_seg = match title_kind {
+        .Film => "movie",
+        .Series => "series",
+    }
+    let video_id = match target_episode {
+        .Some(ep) => "$imdb:${ep.season}:${ep.episode}",
+        .None => imdb.clone(),
+    }
+    let url = "$base/stream/$kind_seg/${video_id}.json"
+    let resp = http_get_raw(url)?
+    let ok = resp.filter_status_ok() catch {
+        e => fail map_client_error(e)
+    }
+    let root = decode_json_object("Stremio addon", ok.body)?
+    let .Some(streams) = root.get_view("streams") else {
+        fail .NotFound("Stremio addon response missing 'streams' array for $video_id")
+    }
+    if !streams.is_array() || streams.len() == 0 {
+        fail .NotFound("Stremio addon returned no streams for $video_id")
+    }
+
+    let best_stream: Option<ResolvedStream> = .None
+    let best_score: i64 = -1_000_000
+    let span: bs_core.Span = match target_episode {
+        .Some(ep) => .Episode(ep),
+        .None => .Film,
+    }
+
+    for i in 0..streams.len() {
+        let .Some(entry) = streams.at_view(i) else { continue }
+        if !entry.is_object() { continue }
+        let stream_url = bs_core.trim_ascii(json_str_field(entry, "url"))
+        if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
+            continue
+        }
+
+        let name = json_str_field(entry, "name")
+        let title = json_str_field(entry, "title")
+        let description = json_str_field(entry, "description")
+        let meta_desc = if !title.is_empty() { title } else { description }
+
+        let hint_filename = ""
+        let hint_size: u64 = 0u64
+        if entry.get_view("behaviorHints") is .Some(hints) {
+            if hints.is_object() {
+                hint_filename = json_str_field(hints, "filename")
+                hint_size = match hints.get_view("videoSize") {
+                    .Some(v) => json_loose_u64(v) ?? 0u64,
+                    .None => 0u64,
+                }
+            }
+        }
+
+        let first_line = first_nonempty_line(meta_desc)
+        let url_base = bs_core.basename(strip_url_query(stream_url))
+        let video_path = if !hint_filename.is_empty() {
+            strip_leading_slash(hint_filename)
+        } else if has_video_ext(first_line) {
+            strip_leading_slash(first_line)
+        } else if has_video_ext(url_base) {
+            url_base
+        } else if !first_line.is_empty() {
+            first_line.clone()
+        } else {
+            "stream.mp4"
+        }
+
+        let display_name = if !hint_filename.is_empty() {
+            hint_filename.clone()
+        } else if !first_line.is_empty() {
+            first_line.clone()
+        } else if !name.is_empty() {
+            first_nonempty_line(name)
+        } else {
+            video_path.clone()
+        }
+
+        let combined_meta = "${hint_filename} ${name} ${meta_desc}".replace("\n", " ")
+        let quality = bs_core.parse_quality(combined_meta)
+        let rel = bs_core.Release {
+            name: display_name,
+            info_hash: "",
+            magnet: "",
+            size_bytes: hint_size,
+            seeders: 0u32,
+            source: source.effective_label(),
+            span: .Some(span),
+            quality,
+            cached: .Some(true),
+        }
+
+        let score = bs_core.score_release(rel, target_episode, profile)
+        if bs_core.file_type_of(video_path) is .Some(ft) {
+            if ft.container is .Some(c) {
+                if !profile.supports_container(c) {
+                    score -= 3_000
+                } else if profile.prefer_mp4 && c == .Mp4 {
+                    score += 200
+                }
+            }
+        }
+        // Mild deterministic preference for earlier addon ordering when scores tie.
+        score -= i.to_i64()
+
+        if score > best_score {
+            best_score = score
+            let subtitles = parse_stremio_subtitles(entry)
+            let video_file = bs_core.TorrentFile {
+                index: 0u32,
+                path: video_path.clone(),
+                size: hint_size,
+                link: stream_url.clone(),
+            }
+            let mime = bs_core.mime_of_path(video_path)
+            best_stream = .Some(ResolvedStream {
+                source_id: source.effective_id(),
+                provider: .StremioAddon,
+                release: rel,
+                video_file,
+                subtitles,
+                url: stream_url,
+                stream_url: .None,
+                mime,
+                cached: true,
+            })
+        }
+    }
+
+    match best_stream {
+        .Some(s) => s,
+        .None => fail .NotFound("Stremio addon returned no directly playable HTTP streams for $video_id"),
+    }
+}

@@ -1,0 +1,394 @@
+/// Real-Debrid REST v1.0 adapter (`https://api.real-debrid.com/rest/1.0`): Bearer auth,
+/// `/user`, `/torrents/addMagnet`, `/torrents/info/{id}`, `/torrents/selectFiles/{id}`,
+/// `/unrestrict/link`, and `DELETE /torrents/delete/{id}`.
+namespace bs_debrid
+
+priv struct RdTorrentFile {
+    file: bs_core.TorrentFile
+    selected: bool
+}
+
+priv struct RdTorrentInfo {
+    filename: str
+    status: str
+    files: Vec<RdTorrentFile>
+    links: Vec<str>
+}
+
+priv struct RdUnrestricted {
+    download: str
+    filename: str
+    mime_type: str
+}
+
+/// Maps Real-Debrid HTTP error responses into typed `StreamError` values.
+priv fn check_rd_status(move resp: http.ClientResponse) -> http.ClientResponse fails { bs_core.StreamError } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return resp
+    }
+    let root_opt = std.json.Value.parse_bytes(resp.body.view_of()) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let err_msg = if root_opt.is_object() { json_str_field(root_opt, "error") } else { "" }
+    let err_code = if root_opt.is_object() {
+        match root_opt.get_view("error_code") {
+            .Some(v) => json_loose_u64(v) ?? 0u64,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    if resp.status == 401u16 || resp.status == 403u16 || err_code == 8u64 || err_code == 9u64 || err_code == 10u64 || err_code == 20u64 {
+        let msg = if !err_msg.is_empty() { err_msg } else { "HTTP ${resp.status}" }
+        fail .Auth("Real-Debrid auth error: $msg")
+    }
+    if resp.status == 404u16 || err_code == 7u64 {
+        let msg = if !err_msg.is_empty() { err_msg } else { "HTTP 404" }
+        fail .NotFound("Real-Debrid: $msg")
+    }
+    if !err_msg.is_empty() {
+        fail .Protocol("Real-Debrid HTTP ${resp.status}: $err_msg")
+    }
+    resp.filter_status_ok() catch { e => fail map_client_error(e) }
+}
+
+/// Verifies a Real-Debrid account via `GET /user`.
+pub fn realdebrid_account_status(source: DebridSource) -> AccountStatus needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let raw = http_get_raw("$base/user", key)?
+    let resp = check_rd_status(move raw)?
+    let root = decode_json_object("Real-Debrid", resp.body)?
+    let uname = json_str_field(root, "username")
+    let username = if !uname.is_empty() {
+        uname
+    } else {
+        let email = json_str_field(root, "email")
+        if !email.is_empty() { email } else { json_loose_str_field(root, "id") }
+    }
+    let user_type = bs_core.ascii_lower(json_str_field(root, "type"))
+    let premium_secs = match root.get_view("premium") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let expires_at_unix = match root.get_view("expiration") {
+        .Some(v) => parse_unix_timestamp(v),
+        .None => 0i64,
+    }
+    let points = match root.get_view("points") {
+        .Some(v) => json_loose_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+    let active = user_type == "premium" || premium_secs > 0u64
+    let detail = if user_type.is_empty() {
+        "points=$points"
+    } else {
+        "type=$user_type, points=$points"
+    }
+    AccountStatus {
+        provider: .RealDebrid,
+        label: source.effective_label(),
+        active,
+        username,
+        expires_at_unix,
+        space_used_pct: 0.0,
+        fair_use_pct: 0.0,
+        detail,
+    }
+}
+
+/// Adds a magnet to Real-Debrid via `POST /torrents/addMagnet` and returns its transfer ID.
+pub fn realdebrid_add_magnet(source: DebridSource, magnet: str) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let trimmed = bs_core.trim_ascii(magnet)
+    if trimmed.is_empty() {
+        fail .InvalidInput("Real-Debrid magnet is empty")
+    }
+    let form = "magnet=${bs_core.url_encode_component(trimmed)}"
+    let raw = http_post_form_raw("$base/torrents/addMagnet", form, key)?
+    let resp = check_rd_status(move raw)?
+    let root = decode_json_object("Real-Debrid", resp.body)?
+    let id = json_loose_str_field(root, "id")
+    if id.is_empty() {
+        fail .Protocol("Real-Debrid /torrents/addMagnet response missing 'id'")
+    }
+    id
+}
+
+/// Fetches torrent status, files, and hoster links via `GET /torrents/info/{id}`.
+priv fn realdebrid_torrent_info(source: DebridSource, id: str) -> RdTorrentInfo needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let enc_id = bs_core.url_encode_component(id)
+    let raw = http_get_raw("$base/torrents/info/$enc_id", key)?
+    let resp = check_rd_status(move raw)?
+    let root = decode_json_object("Real-Debrid", resp.body)?
+    let filename = json_str_field(root, "filename")
+    let status = bs_core.ascii_lower(json_str_field(root, "status"))
+
+    let files: Vec<RdTorrentFile> = []
+    if root.get_view("files") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(f) = arr.at_view(i) else { continue }
+                if !f.is_object() { continue }
+                let fid = match f.get_view("id") {
+                    .Some(v) => (json_loose_u64(v) ?? (i + 1)).to_u32(),
+                    .None => (i + 1).to_u32(),
+                }
+                let path = strip_leading_slash(json_str_field(f, "path"))
+                if path.is_empty() { continue }
+                let size = match f.get_view("bytes") {
+                    .Some(v) => json_loose_u64(v) ?? 0u64,
+                    .None => 0u64,
+                }
+                let selected = match f.get_view("selected") {
+                    .Some(v) => (json_loose_u64(v) ?? 0u64) == 1u64,
+                    .None => false,
+                }
+                files.push(RdTorrentFile {
+                    file: bs_core.TorrentFile { index: fid, path, size },
+                    selected,
+                })
+            }
+        }
+    }
+
+    let links: Vec<str> = []
+    if root.get_view("links") is .Some(larr) {
+        if larr.is_array() {
+            for i in 0..larr.len() {
+                if larr.at_view(i) is .Some(v) {
+                    if v.as_str() is .Some(s) {
+                        if !s.is_empty() { links.push(s) }
+                    }
+                }
+            }
+        }
+    }
+
+    RdTorrentInfo { filename, status, files, links }
+}
+
+/// Selects torrent file IDs via `POST /torrents/selectFiles/{id}` (HTTP 204).
+pub fn realdebrid_select_files(
+    source: DebridSource,
+    id: str,
+    file_ids: Vec<u32>,
+) needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let enc_id = bs_core.url_encode_component(id)
+    let files_arg = if file_ids.is_empty() {
+        "all"
+    } else {
+        let parts: Vec<str> = []
+        for fid in file_ids {
+            parts.push("$fid")
+        }
+        std.text.join(parts, ",")
+    }
+    let form = "files=${bs_core.url_encode_component(files_arg)}"
+    let raw = http_post_form_raw("$base/torrents/selectFiles/$enc_id", form, key)?
+    let _ = check_rd_status(move raw)?
+}
+
+/// Unrestricts a Real-Debrid hoster link via `POST /unrestrict/link`.
+priv fn realdebrid_unrestrict_link(source: DebridSource, link: str) -> RdUnrestricted needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let form = "link=${bs_core.url_encode_component(link)}"
+    let raw = http_post_form_raw("$base/unrestrict/link", form, key)?
+    let resp = check_rd_status(move raw)?
+    let root = decode_json_object("Real-Debrid", resp.body)?
+    let download = json_str_field(root, "download")
+    if download.is_empty() {
+        fail .Protocol("Real-Debrid /unrestrict/link response missing 'download' URL")
+    }
+    let filename = json_str_field(root, "filename")
+    let mime_type = json_str_field(root, "mimeType")
+    RdUnrestricted { download, filename, mime_type }
+}
+
+/// Deletes a Real-Debrid torrent transfer via `DELETE /torrents/delete/{id}` (HTTP 204).
+pub fn realdebrid_delete_torrent(source: DebridSource, id: str) needs { http.Client } fails { bs_core.StreamError } {
+    let (base, key) = validated_base_and_key(source)?
+    let enc_id = bs_core.url_encode_component(id)
+    let raw = http_delete_raw("$base/torrents/delete/$enc_id", key)?
+    let _ = check_rd_status(move raw)?
+}
+
+/// Resolves a cached stream on Real-Debrid by probing top ranked candidates via
+/// `addMagnet` -> `info` -> pick video & subtitle files -> `selectFiles` -> verify `status == "downloaded"`
+/// -> `unrestrict/link`. Uncached probe transfers are deleted when `!queue_if_uncached`.
+pub fn realdebrid_resolve(
+    source: DebridSource,
+    candidates: Vec<bs_core.Release>,
+    target_episode: Option<bs_core.Episode>,
+    abs_episode: Option<u32>,
+    profile: bs_core.DeviceProfile,
+    queue_if_uncached: bool = false,
+) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
+    let _ = validated_base_and_key(source)?
+    if candidates.is_empty() {
+        fail .NotFound("no candidate releases to resolve on Real-Debrid")
+    }
+
+    let ranked = bs_core.rank_releases(candidates, target_episode, profile)
+    let attempts: u64 = 0
+    let last_err: Option<bs_core.StreamError> = .None
+    let queued_id = ""
+    let queued_name = ""
+
+    for rel in ranked {
+        if attempts >= MAX_RESOLVE_ATTEMPTS { break }
+        let magnet = release_transfer_src(rel)
+        if magnet.is_empty() { continue }
+        attempts += 1
+
+        let tid = match (try { realdebrid_add_magnet(source, magnet)? }) {
+            .Ok(id) => id,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let info1 = match (try { realdebrid_torrent_info(source, tid)? }) {
+            .Ok(i) => i,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                let _ = delete_transfer_best_effort(source, tid)
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let tfiles: Vec<bs_core.TorrentFile> = []
+        for rf in info1.files {
+            tfiles.push(rf.file.clone())
+        }
+        let primary_name = if !info1.filename.is_empty() { info1.filename.clone() } else { rel.name.clone() }
+        let .Some(playable) = bs_core.pick_for_video(tfiles, primary_name, target_episode, abs_episode, profile) else {
+            let _ = delete_transfer_best_effort(source, tid)
+            continue
+        }
+
+        let select_ids: Vec<u32> = [playable.video]
+        for sub_id in playable.subtitles {
+            if sub_id != playable.video {
+                select_ids.push(sub_id)
+            }
+        }
+
+        let info2 = if info1.status == "downloaded" && !info1.links.is_empty() {
+            info1
+        } else {
+            match (try { realdebrid_select_files(source, tid, select_ids)? }) {
+                .Ok(()) => (),
+                .Err(.Auth(m)) => fail .Auth(m),
+                .Err(e) => {
+                    let _ = delete_transfer_best_effort(source, tid)
+                    last_err = .Some(e)
+                    continue
+                }
+            }
+            match (try { realdebrid_torrent_info(source, tid)? }) {
+                .Ok(i) => i,
+                .Err(.Auth(m)) => fail .Auth(m),
+                .Err(e) => {
+                    let _ = delete_transfer_best_effort(source, tid)
+                    last_err = .Some(e)
+                    continue
+                }
+            }
+        }
+
+        if info2.status != "downloaded" || info2.links.is_empty() {
+            if queue_if_uncached && queued_id.is_empty() {
+                queued_id = tid
+                queued_name = rel.name.clone()
+            } else {
+                let _ = delete_transfer_best_effort(source, tid)
+            }
+            continue
+        }
+
+        // Map links[] back to the selected files in order (or fall back to links[0] when single-link).
+        let selected_files: Vec<bs_core.TorrentFile> = []
+        for rf in info2.files {
+            if rf.selected {
+                selected_files.push(rf.file.clone())
+            }
+        }
+
+        let video_host_link = ""
+        let sub_pairs: Vec<(bs_core.TorrentFile, str)> = []
+        if selected_files.len() == info2.links.len() && !selected_files.is_empty() {
+            for k in 0..selected_files.len() {
+                let sf = selected_files[k]
+                let lnk = info2.links[k]
+                if sf.index == playable.video {
+                    video_host_link = lnk.clone()
+                } else if playable.subtitles.contains(sf.index) {
+                    sub_pairs.push((sf.clone(), lnk.clone()))
+                }
+            }
+        }
+        if video_host_link.is_empty() {
+            video_host_link = info2.links[0].clone()
+        }
+
+        let unr = match (try { realdebrid_unrestrict_link(source, video_host_link)? }) {
+            .Ok(u) => u,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+
+        let .Some(picked_video) = find_torrent_file(tfiles, playable.video) else { continue }
+        let video_file = picked_video.clone()
+        video_file.link = unr.download.clone()
+        if video_file.path.is_empty() && !unr.filename.is_empty() {
+            video_file.path = unr.filename.clone()
+        }
+
+        let subtitles: Vec<bs_core.TorrentFile> = []
+        for pair in sub_pairs {
+            if (try { realdebrid_unrestrict_link(source, pair.1)? }) is .Ok(sub_unr) {
+                if !sub_unr.download.is_empty() {
+                    let sf = pair.0.clone()
+                    sf.link = sub_unr.download
+                    subtitles.push(sf)
+                }
+            }
+        }
+
+        // If an earlier candidate was held for queuing, clean it up now that a later one is cached.
+        if !queued_id.is_empty() {
+            let _ = delete_transfer_best_effort(source, queued_id)
+        }
+
+        let mime = if !unr.mime_type.is_empty() {
+            unr.mime_type
+        } else {
+            bs_core.mime_of_path(video_file.path)
+        }
+        return ResolvedStream {
+            source_id: source.effective_id(),
+            provider: .RealDebrid,
+            release: rel.clone(),
+            video_file,
+            subtitles,
+            url: unr.download,
+            stream_url: .None,
+            mime,
+            cached: true,
+        }
+    }
+
+    if !queued_id.is_empty() {
+        fail .NotCached("no cached release matched; queued Real-Debrid transfer $queued_id for '$queued_name'")
+    }
+    if last_err is .Some(err) {
+        fail err
+    }
+    fail .NotCached("none of $attempts probed candidate releases are cached on Real-Debrid")
+}

@@ -1,0 +1,343 @@
+/// Shared HTTP, JSON, timestamp, and release helpers used across `bs_debrid` providers.
+namespace bs_debrid
+
+priv const MAX_RESOLVE_ATTEMPTS: u64 = 6
+priv const DEFAULT_USER_AGENT: str = "bloodstream/0.1.0"
+
+/// Maps an `http.ClientError` into a typed `bs_core.StreamError`.
+priv fn map_client_error(err: http.ClientError) -> bs_core.StreamError {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => .Timeout(err.describe()),
+        .Request { .. } => .Network(err.describe()),
+        .Response { status, kind, .. } => match kind {
+            .Decode { .. } | .Malformed { .. } | .BodyTooLarge { .. } => .Protocol(err.describe()),
+            .Status => {
+                if status == 401u16 || status == 403u16 {
+                    .Auth(err.describe())
+                } else if status == 404u16 {
+                    .NotFound(err.describe())
+                } else {
+                    .Network(err.describe())
+                }
+            }
+        },
+    }
+}
+
+/// Normalizes a base URL by trimming whitespace and trailing slashes.
+priv fn normalize_base_url(raw: str, label: str) -> str fails { bs_core.StreamError } {
+    let base = bs_core.trim_ascii(raw)
+    while base.ends_with("/") && base.len() > 1 {
+        base = base[0..base.len() - 1].clone()
+    }
+    if base.is_empty() {
+        fail .InvalidInput("$label endpoint_url is empty")
+    }
+    base
+}
+
+/// Validates and returns `(normalized_base_url, trimmed_api_key)` for a key-authenticated provider.
+priv fn validated_base_and_key(source: DebridSource) -> (str, str) fails { bs_core.StreamError } {
+    let label = source.provider.label()
+    let key = bs_core.trim_ascii(source.api_key)
+    if key.is_empty() {
+        fail .Auth("$label API key is required")
+    }
+    let base = normalize_base_url(source.effective_endpoint_url(), label)?
+    (base, key)
+}
+
+/// Builds request headers with Accept, User-Agent, optional Content-Type, and optional Bearer auth.
+priv fn build_headers(bearer_token: str, content_type: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("Accept", "application/json"),
+        ("User-Agent", DEFAULT_USER_AGENT),
+    ]
+    if !content_type.is_empty() {
+        headers.push(("Content-Type", content_type.clone()))
+    }
+    if !bearer_token.is_empty() {
+        headers.push(("Authorization", "Bearer $bearer_token"))
+    }
+    headers
+}
+
+/// Executes an HTTP GET and returns the raw `ClientResponse`.
+priv fn http_get_raw(url: str, bearer_token: str = "") -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let headers = build_headers(bearer_token, "")
+    http.Client.get(url, http.RequestOptions { headers }) catch {
+        e => fail map_client_error(e)
+    }
+}
+
+/// Executes an HTTP form-encoded POST and returns the raw `ClientResponse`.
+priv fn http_post_form_raw(
+    url: str,
+    form_body: str,
+    bearer_token: str = "",
+) -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let headers = build_headers(bearer_token, "application/x-www-form-urlencoded")
+    http.Client.post(
+        url,
+        http.ClientBody.Text { data: form_body.clone() },
+        http.RequestOptions { headers },
+    ) catch {
+        e => fail map_client_error(e)
+    }
+}
+
+/// Executes an HTTP JSON POST and returns the raw `ClientResponse`.
+priv fn http_post_json_raw(
+    url: str,
+    json_body: str,
+    bearer_token: str = "",
+) -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let headers = build_headers(bearer_token, "application/json")
+    http.Client.post(
+        url,
+        http.ClientBody.Json { data: json_body.clone() },
+        http.RequestOptions { headers },
+    ) catch {
+        e => fail map_client_error(e)
+    }
+}
+
+/// Executes an HTTP DELETE and returns the raw `ClientResponse`.
+priv fn http_delete_raw(url: str, bearer_token: str = "") -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let headers = build_headers(bearer_token, "")
+    http.Client.delete(url, http.RequestOptions { headers }) catch {
+        e => fail map_client_error(e)
+    }
+}
+
+/// Decodes a JSON response body, verifying the top-level value is an object.
+priv fn decode_json_object(provider_name: str, body: Vec<u8>) -> std.json.Value fails { bs_core.StreamError } {
+    let root = std.json.Value.parse_bytes(body.view_of()) catch {
+        b => fail .Protocol("$provider_name JSON decode failed: ${b.format()}")
+    }
+    if !root.is_object() {
+        fail .Protocol("$provider_name response is not a JSON object")
+    }
+    root
+}
+
+/// Reads a JSON value as text if it is a string or a number.
+priv fn json_loose_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+/// Reads a JSON value as `u64` from an integer, non-negative float, or numeric string.
+priv fn json_loose_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 && f <= 18_446_744_073_709_551_615.0 {
+            return .Some(std.f64.trunc(f).to_u64())
+        }
+        return .None
+    }
+    if v.as_str() is .Some(s) {
+        return bs_core.parse_u64(bs_core.trim_ascii(s))
+    }
+    .None
+}
+
+/// Reads a JSON value as `i64` from an integer, finite float, or numeric string.
+priv fn json_loose_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_u64() is .Some(u) {
+        if u <= 9_223_372_036_854_775_807u64 {
+            return .Some(u.to_i64())
+        }
+        return .None
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= -9_223_372_036_854_775_808.0 && f <= 9_223_372_036_854_775_807.0 {
+            return .Some(std.f64.trunc(f).to_i64())
+        }
+        return .None
+    }
+    if v.as_str() is .Some(s) {
+        let trimmed = bs_core.trim_ascii(s)
+        if trimmed.is_empty() { return .None }
+        if trimmed.starts_with("-") {
+            if bs_core.parse_u64(trimmed[1..trimmed.len()].clone()) is .Some(mag) {
+                if mag <= 9_223_372_036_854_775_807u64 {
+                    return .Some(-mag.to_i64())
+                }
+            }
+            return .None
+        }
+        if bs_core.parse_u64(trimmed) is .Some(u) {
+            if u <= 9_223_372_036_854_775_807u64 {
+                return .Some(u.to_i64())
+            }
+        }
+    }
+    .None
+}
+
+/// Reads a JSON value as `f64` from a number or numeric string.
+priv fn json_loose_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) { return .Some(f) }
+    if v.as_str() is .Some(s) {
+        let parsed = std.num.parse_f64(bs_core.trim_ascii(s)) catch { std.Malformed => return .None }
+        if std.f64.is_finite(parsed) { return .Some(parsed) }
+    }
+    .None
+}
+
+/// Reads a string field from a JSON object, defaulting to `""`.
+priv fn json_str_field(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Reads a string-or-number field from a JSON object, defaulting to `""`.
+priv fn json_loose_str_field(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => json_loose_str(v) ?? "",
+        .None => "",
+    }
+}
+
+/// Reads a boolean field from a JSON object, defaulting to `default_val`.
+priv fn json_bool_field(obj: std.json.Value, key: str, default_val: bool = false) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? default_val,
+        .None => default_val,
+    }
+}
+
+/// Parses an RFC 3339 / ISO 8601 timestamp string into Unix seconds.
+priv fn parse_rfc3339_unix(s: str) -> Option<i64> {
+    let trimmed = bs_core.trim_ascii(s)
+    if trimmed.is_empty() { return .None }
+    let normalized = trimmed.replace(" ", "T")
+    let has_tz = normalized.ends_with("Z") || normalized.ends_with("z")
+        || (normalized.len() >= 19 && (
+            normalized[19..normalized.len()].contains("+")
+            || normalized[19..normalized.len()].contains("-")
+        ))
+    let rfc = if has_tz { normalized } else { "${normalized}Z" }
+    let ts = std.time.parse_rfc3339(rfc) catch { std.Malformed => return .None }
+    let utc_str = std.time.format_datetime_utc(std.time.utc(ts))
+    let t_pos = utc_str.find("T") catch { std.NotFound => return .None }
+    if t_pos + 9 > utc_str.len() { return .None }
+    let date_part = utc_str[0..t_pos].clone()
+    let d = std.time.parse_date(date_part) catch { std.Malformed => return .None }
+    let days = std.time.days_from_civil(d)
+    let hh = bs_core.parse_u32(utc_str[t_pos + 1..t_pos + 3].clone())?.to_i64()
+    let mm = bs_core.parse_u32(utc_str[t_pos + 4..t_pos + 6].clone())?.to_i64()
+    let ss = bs_core.parse_u32(utc_str[t_pos + 7..t_pos + 9].clone())?.to_i64()
+    .Some(days * 86_400i64 + hh * 3_600i64 + mm * 60i64 + ss)
+}
+
+/// Parses either a numeric Unix epoch timestamp or an RFC 3339 / ISO 8601 string into Unix seconds.
+priv fn parse_unix_timestamp(v: std.json.Value) -> i64 {
+    if json_loose_i64(v) is .Some(n) {
+        return n
+    }
+    if v.as_str() is .Some(s) {
+        return parse_rfc3339_unix(s) ?? 0i64
+    }
+    0i64
+}
+
+/// Strips leading `'/'` characters from a torrent file path.
+priv fn strip_leading_slash(path: str) -> str {
+    let p = path.clone()
+    while p.starts_with("/") && p.len() > 1 {
+        p = p[1..p.len()].clone()
+    }
+    p
+}
+
+/// Strips query string and fragment (`?...`, `#...`) from a URL so extension detection works cleanly.
+priv fn strip_url_query(url: str) -> str {
+    let end = url.len()
+    if (try url.find("?")) is .Ok(q) {
+        if q < end { end = q }
+    }
+    if (try url.find("#")) is .Ok(h) {
+        if h < end { end = h }
+    }
+    url[0..end].clone()
+}
+
+/// Returns the compact cache-check key for `rel` (info hash, magnet, or torrent URL).
+priv fn release_cache_key(rel: bs_core.Release) -> str {
+    if bs_core.normalize_info_hash(rel.info_hash) is .Some(h) {
+        return h
+    }
+    if bs_core.extract_info_hash(rel.magnet) is .Some(h) {
+        return h
+    }
+    if !rel.magnet.is_empty() {
+        return rel.magnet.clone()
+    }
+    match rel.torrent_url {
+        .Some(u) => u.clone(),
+        .None => "",
+    }
+}
+
+/// Returns the transfer/directdl source URI for `rel` (magnet preferred, then torrent URL).
+priv fn release_transfer_src(rel: bs_core.Release) -> str {
+    if !rel.magnet.is_empty() {
+        return rel.magnet.clone()
+    }
+    if bs_core.normalize_info_hash(rel.info_hash) is .Some(h) {
+        return bs_core.build_magnet(h, rel.name)
+    }
+    match rel.torrent_url {
+        .Some(u) => u.clone(),
+        .None => "",
+    }
+}
+
+/// Finds a `TorrentFile` in `files` by its `index`.
+priv fn find_torrent_file(files: Vec<bs_core.TorrentFile>, idx: u32) -> Option<bs_core.TorrentFile> {
+    for f in files {
+        if f.index == idx { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Builds a `ResolvedStream` from a chosen `video_file` and companion subtitle files.
+priv fn make_resolved_stream(
+    source: DebridSource,
+    rel: bs_core.Release,
+    video_file: bs_core.TorrentFile,
+    subtitles: Vec<bs_core.TorrentFile>,
+    cached: bool,
+) -> Option<ResolvedStream> {
+    let url = if !video_file.link.is_empty() {
+        video_file.link.clone()
+    } else {
+        video_file.stream_link.clone()
+    }
+    if url.is_empty() { return .None }
+    let stream_url: Option<str> = if !video_file.stream_link.is_empty() {
+        .Some(video_file.stream_link.clone())
+    } else {
+        .None
+    }
+    let mime = bs_core.mime_of_path(video_file.path)
+    .Some(ResolvedStream {
+        source_id: source.effective_id(),
+        provider: source.provider,
+        release: rel.clone(),
+        video_file: video_file.clone(),
+        subtitles: subtitles.clone(),
+        url,
+        stream_url,
+        mime,
+        cached,
+    })
+}

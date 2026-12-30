@@ -1,5 +1,5 @@
 /// `bs_cli`: standalone pure-Blood CLI for discovering TVs (DLNA, Google Cast, AirPlay),
-/// searching titles and torrent releases, resolving cached Premiumize streams,
+/// searching titles and torrent releases, resolving cached multi-provider debrid & Stremio streams,
 /// pairing AirPlay receivers, and casting/controlling media playback.
 namespace bs_cli
 
@@ -32,18 +32,24 @@ pub enum CliCommand {
         handshake: bool = false,
     },
     Account {
+        provider: Option<bs_debrid.DebridProvider> = .None,
         api_key: str = "",
+        endpoint_url: str = "",
     },
     Search {
         query: str,
         limit: u64 = 10,
+        provider: Option<bs_debrid.DebridProvider> = .None,
         api_key: str = "",
+        endpoint_url: str = "",
     },
     Resolve {
         query: str,
         protocol: bs_core.CastProtocol = .Dlna,
         queue_if_uncached: bool = false,
+        provider: Option<bs_debrid.DebridProvider> = .None,
         api_key: str = "",
+        endpoint_url: str = "",
         json: bool = false,
     },
     Cast {
@@ -53,7 +59,9 @@ pub enum CliCommand {
         subtitle_url: str = "",
         protocol: Option<bs_core.CastProtocol> = .None,
         creds_path: str = "",
+        provider: Option<bs_debrid.DebridProvider> = .None,
         api_key: str = "",
+        endpoint_url: str = "",
         queue_if_uncached: bool = false,
         timeout_ms: u64 = 10_000,
     },
@@ -80,15 +88,19 @@ pub fn help_text() -> str {
         "USAGE:",
         "  bs_cli discover [--timeout <ms>] [--json]",
         "  bs_cli info <host> [--protocol airplay|dlna|cast] [--port <p>] [--location <url>] [--handshake] [--timeout <ms>]",
-        "  bs_cli account [--api-key <key>]",
-        "  bs_cli search <query...> [--limit <n>] [--api-key <key>]",
-        "  bs_cli resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--api-key <key>] [--json]",
-        "  bs_cli cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--api-key <key>]",
+        "  bs_cli account [--provider premiumize|torbox|realdebrid|alldebrid|stremio] [--api-key <key>] [--endpoint <url>]",
+        "  bs_cli search <query...> [--limit <n>] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
+        "  bs_cli resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>] [--json]",
+        "  bs_cli cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
         "  bs_cli pair-airplay <host> [--port <p>] [--out <file>] [--timeout <ms>]",
         "  bs_cli control <device> <status|pause|resume|stop|seek <secs>|volume <0-100>|mute|unmute> [--protocol dlna|cast|airplay] [--creds <file>]",
         "",
-        "ENVIRONMENT:",
-        "  PREMIUMIZE_API_KEY   Default Premiumize API key when --api-key is omitted",
+        "ENVIRONMENT (auto-discovered in priority order when --provider is omitted):",
+        "  PREMIUMIZE_API_KEY   Premiumize.me API key",
+        "  TORBOX_API_KEY       TorBox Bearer API token",
+        "  REALDEBRID_API_KEY   Real-Debrid Bearer API token",
+        "  ALLDEBRID_API_KEY    AllDebrid Bearer API key",
+        "  STREMIO_ADDON_URL    Stremio stream addon manifest or base URL",
         "",
     ], "\n")
 }
@@ -154,6 +166,13 @@ priv fn parse_proto_flag(val: str, flag: str) -> bs_core.CastProtocol fails { bs
     match bloodstream.parse_protocol(val) {
         .Some(p) => p,
         .None => fail .InvalidInput("unknown protocol '$val' for $flag (use dlna, cast, or airplay)"),
+    }
+}
+
+priv fn parse_provider_flag(val: str, flag: str) -> bs_debrid.DebridProvider fails { bs_core.StreamError } {
+    match bs_debrid.DebridProvider.from_str(val) {
+        .Some(p) => p,
+        .None => fail .InvalidInput("unknown provider '$val' for $flag (use premiumize, torbox, realdebrid, alldebrid, or stremio)"),
     }
 }
 
@@ -247,32 +266,48 @@ priv fn parse_info(args: [str]) -> CliCommand fails { bs_core.StreamError } {
 }
 
 priv fn parse_account(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let provider: Option<bs_debrid.DebridProvider> = .None
     let api_key = ""
+    let endpoint_url = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--api-key" {
+        if a == "--provider" {
+            provider = .Some(parse_provider_flag(need_arg(args, i, a)?, a)?)
+            i += 2
+        } else if a == "--api-key" {
             api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--endpoint" {
+            endpoint_url = need_arg(args, i, a)?
             i += 2
         } else {
             fail .InvalidInput("unexpected argument '$a' for account")
         }
     }
-    .Account { api_key }
+    .Account { provider, api_key, endpoint_url }
 }
 
 priv fn parse_search(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     let parts: Vec<str> = []
     let limit: u64 = 10
+    let provider: Option<bs_debrid.DebridProvider> = .None
     let api_key = ""
+    let endpoint_url = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
         if a == "--limit" {
             limit = parse_u64_flag(need_arg(args, i, a)?, a)?
             i += 2
+        } else if a == "--provider" {
+            provider = .Some(parse_provider_flag(need_arg(args, i, a)?, a)?)
+            i += 2
         } else if a == "--api-key" {
             api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--endpoint" {
+            endpoint_url = need_arg(args, i, a)?
             i += 2
         } else if a.starts_with("--") {
             fail .InvalidInput("unknown flag '$a' for search")
@@ -285,14 +320,16 @@ priv fn parse_search(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     if query.is_empty() {
         fail .InvalidInput("search requires a <query>")
     }
-    .Search { query, limit, api_key }
+    .Search { query, limit, provider, api_key, endpoint_url }
 }
 
 priv fn parse_resolve(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     let parts: Vec<str> = []
     let protocol: bs_core.CastProtocol = .Dlna
     let queue_if_uncached = false
+    let provider: Option<bs_debrid.DebridProvider> = .None
     let api_key = ""
+    let endpoint_url = ""
     let json = false
     let i: u64 = 1
     while i < args.len() {
@@ -303,8 +340,14 @@ priv fn parse_resolve(args: [str]) -> CliCommand fails { bs_core.StreamError } {
         } else if a == "--queue" {
             queue_if_uncached = true
             i += 1
+        } else if a == "--provider" {
+            provider = .Some(parse_provider_flag(need_arg(args, i, a)?, a)?)
+            i += 2
         } else if a == "--api-key" {
             api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--endpoint" {
+            endpoint_url = need_arg(args, i, a)?
             i += 2
         } else if a == "--json" {
             json = true
@@ -320,7 +363,7 @@ priv fn parse_resolve(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     if query.is_empty() {
         fail .InvalidInput("resolve requires a <query>")
     }
-    .Resolve { query, protocol, queue_if_uncached, api_key, json }
+    .Resolve { query, protocol, queue_if_uncached, provider, api_key, endpoint_url, json }
 }
 
 priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
@@ -330,7 +373,9 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     let subtitle_url = ""
     let protocol: Option<bs_core.CastProtocol> = .None
     let creds_path = ""
+    let provider: Option<bs_debrid.DebridProvider> = .None
     let api_key = ""
+    let endpoint_url = ""
     let queue_if_uncached = false
     let timeout_ms: u64 = 10_000
     let i: u64 = 1
@@ -351,8 +396,14 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
         } else if a == "--creds" {
             creds_path = need_arg(args, i, a)?
             i += 2
+        } else if a == "--provider" {
+            provider = .Some(parse_provider_flag(need_arg(args, i, a)?, a)?)
+            i += 2
         } else if a == "--api-key" {
             api_key = need_arg(args, i, a)?
+            i += 2
+        } else if a == "--endpoint" {
+            endpoint_url = need_arg(args, i, a)?
             i += 2
         } else if a == "--queue" {
             queue_if_uncached = true
@@ -371,7 +422,7 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     if target.is_empty() {
         fail .InvalidInput("cast requires a media URL or watch query")
     }
-    .Cast { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms }
+    .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms }
 }
 
 priv fn parse_pair_airplay(args: [str]) -> CliCommand fails { bs_core.StreamError } {
@@ -465,14 +516,87 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { bs_core.StreamEr
     }
 }
 
-priv fn resolve_api_key(explicit: str) -> str needs { std.sys.Env } fails { bs_core.StreamError } {
-    if !explicit.is_empty() {
-        return explicit.clone()
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let trimmed = bs_core.trim_ascii(v)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
     }
-    match std.sys.Env.var("PREMIUMIZE_API_KEY") {
-        .Some(k) if !bs_core.trim_ascii(k).is_empty() => bs_core.trim_ascii(k),
-        _ => fail .Auth("Premiumize API key required: pass --api-key or set PREMIUMIZE_API_KEY"),
+}
+
+priv fn provider_env_var(p: bs_debrid.DebridProvider) -> str {
+    match p {
+        .Premiumize => "PREMIUMIZE_API_KEY",
+        .TorBox => "TORBOX_API_KEY",
+        .RealDebrid => "REALDEBRID_API_KEY",
+        .AllDebrid => "ALLDEBRID_API_KEY",
+        .StremioAddon => "STREMIO_ADDON_URL",
     }
+}
+
+/// Resolves one explicit `DebridSource` (when `--provider`, `--api-key`, or `--endpoint` is passed)
+/// or auto-discovers all configured provider environment variables in deterministic priority order.
+pub fn resolve_debrid_sources(
+    provider: Option<bs_debrid.DebridProvider>,
+    api_key: str,
+    endpoint_url: str,
+) -> Vec<bs_debrid.DebridSource> needs { std.sys.Env } fails { bs_core.StreamError } {
+    let key_in = bs_core.trim_ascii(api_key)
+    let ep_in = bs_core.trim_ascii(endpoint_url)
+
+    if provider is .Some(p) {
+        if p == .StremioAddon {
+            let ep = if !ep_in.is_empty() {
+                ep_in
+            } else {
+                match env_nonempty("STREMIO_ADDON_URL") {
+                    .Some(u) => u,
+                    .None => fail .InvalidInput("Stremio addon URL required: pass --endpoint or set STREMIO_ADDON_URL"),
+                }
+            }
+            return [bs_debrid.DebridSource { id: p.id(), provider: p, endpoint_url: ep }]
+        }
+        let key = if !key_in.is_empty() {
+            key_in
+        } else {
+            let env_name = provider_env_var(p)
+            match env_nonempty(env_name) {
+                .Some(k) => k,
+                .None => fail .Auth("${p.label()} API key required: pass --api-key or set $env_name"),
+            }
+        }
+        return [bs_debrid.DebridSource { id: p.id(), provider: p, api_key: key, endpoint_url: ep_in }]
+    }
+
+    if !key_in.is_empty() {
+        return [bs_debrid.DebridSource { id: "premiumize", provider: .Premiumize, api_key: key_in, endpoint_url: ep_in }]
+    }
+    if !ep_in.is_empty() {
+        return [bs_debrid.DebridSource { id: "stremio", provider: .StremioAddon, endpoint_url: ep_in }]
+    }
+
+    let sources: Vec<bs_debrid.DebridSource> = []
+    if env_nonempty("PREMIUMIZE_API_KEY") is .Some(k) {
+        sources.push(bs_debrid.DebridSource { id: "premiumize", provider: .Premiumize, api_key: k })
+    }
+    if env_nonempty("TORBOX_API_KEY") is .Some(k) {
+        sources.push(bs_debrid.DebridSource { id: "torbox", provider: .TorBox, api_key: k })
+    }
+    if env_nonempty("REALDEBRID_API_KEY") is .Some(k) {
+        sources.push(bs_debrid.DebridSource { id: "realdebrid", provider: .RealDebrid, api_key: k })
+    }
+    if env_nonempty("ALLDEBRID_API_KEY") is .Some(k) {
+        sources.push(bs_debrid.DebridSource { id: "alldebrid", provider: .AllDebrid, api_key: k })
+    }
+    if env_nonempty("STREMIO_ADDON_URL") is .Some(u) {
+        sources.push(bs_debrid.DebridSource { id: "stremio", provider: .StremioAddon, endpoint_url: u })
+    }
+    if sources.is_empty() {
+        fail .Auth("no debrid provider configured: pass --provider/--api-key/--endpoint or set PREMIUMIZE_API_KEY, TORBOX_API_KEY, REALDEBRID_API_KEY, ALLDEBRID_API_KEY, or STREMIO_ADDON_URL")
+    }
+    sources
 }
 
 priv fn load_airplay_creds(path: str) -> Option<bs_airplay.HapCredentials> needs { std.sys.Fs } fails { bs_core.StreamError } {
@@ -611,17 +735,41 @@ priv fn run_info(
     }
 }
 
-priv fn run_account(api_key: str) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let key = resolve_api_key(api_key)?
-    let info = bs_premiumize.account_info(bs_premiumize.Config { api_key: key })?
-    write_stdout("Premiumize Account\n")?
-    write_stdout("  customer_id:   ${info.customer_id}\n")?
-    write_stdout("  premium_until: ${info.premium_until}\n")?
-    write_stdout("  limit_used:    ${info.limit_used}\n")?
-    write_stdout("  space_used:    ${info.space_used}\n")?
+priv fn run_account(
+    provider: Option<bs_debrid.DebridProvider>,
+    api_key: str,
+    endpoint_url: str,
+) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    let sources = resolve_debrid_sources(provider, api_key, endpoint_url)?
+    for src in sources {
+        let info = bs_debrid.verify_account(src)?
+        write_stdout("${info.label} [${info.provider.id()}]\n")?
+        write_stdout("  active:     ${info.active}\n")?
+        if !info.username.is_empty() {
+            write_stdout("  username:   ${info.username}\n")?
+        }
+        if info.expires_at_unix > 0i64 {
+            write_stdout("  expires_at: ${info.expires_at_unix}\n")?
+        }
+        if info.fair_use_pct > 0.0 {
+            write_stdout("  fair_use:   ${info.fair_use_pct}%\n")?
+        }
+        if info.space_used_pct > 0.0 {
+            write_stdout("  space_used: ${info.space_used_pct}%\n")?
+        }
+        if !info.detail.is_empty() {
+            write_stdout("  detail:     ${info.detail}\n")?
+        }
+    }
 }
 
-priv fn run_search(query: str, limit: u64, api_key: str) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+priv fn run_search(
+    query: str,
+    limit: u64,
+    provider: Option<bs_debrid.DebridProvider>,
+    api_key: str,
+    endpoint_url: str,
+) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
     let parsed = bloodstream.parse_watch_query(query)
     let cards = bs_search.search_titles(parsed.title, limit)?
     write_stdout("Catalog matches for '${parsed.title}':\n")?
@@ -643,17 +791,20 @@ priv fn run_search(query: str, limit: u64, api_key: str) needs { std.sys.Env, st
         bs_search.IndexerConfig {},
         bs_core.DeviceProfile.dlna_4k(),
     )?
-    let key_opt: Option<str> = if !api_key.is_empty() {
-        .Some(api_key.clone())
-    } else {
-        std.sys.Env.var("PREMIUMIZE_API_KEY")
+    let cache_source: Option<bs_debrid.DebridSource> = match (try { resolve_debrid_sources(provider, api_key, endpoint_url)? }) {
+        .Ok(srcs) => for s in srcs {
+            if s.enabled && s.provider.capabilities().batch_cache_check { break .Some(s.clone()) }
+        } else {
+            .None
+        },
+        .Err(_) => .None,
     }
-    let checked_releases = if key_opt is .Some(k) && !bs_core.trim_ascii(k).is_empty() && !releases.is_empty() {
+    let checked_releases = if cache_source is .Some(src) && !releases.is_empty() {
         let hashes: Vec<str> = []
         for r in releases {
             if !r.info_hash.is_empty() { hashes.push(r.info_hash.clone()) }
         }
-        let entries = bs_premiumize.check_cache(bs_premiumize.Config { api_key: bs_core.trim_ascii(k) }, hashes)?
+        let entries = bs_debrid.check_cache(src, hashes)?
         let out: Vec<bs_core.Release> = []
         let ei: u64 = 0
         for r in releases {
@@ -686,10 +837,12 @@ priv fn run_resolve(
     query: str,
     protocol: bs_core.CastProtocol,
     queue_if_uncached: bool,
+    provider: Option<bs_debrid.DebridProvider>,
     api_key: str,
+    endpoint_url: str,
     json: bool,
 ) needs { std.sys.Env, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
-    let key = resolve_api_key(api_key)?
+    let sources = resolve_debrid_sources(provider, api_key, endpoint_url)?
     let profile = match protocol {
         .Dlna => bs_core.DeviceProfile.dlna_4k(),
         .GoogleCast => bs_core.DeviceProfile.chromecast(),
@@ -697,7 +850,7 @@ priv fn run_resolve(
     }
     let pb = bloodstream.search_and_resolve(
         query,
-        bs_premiumize.Config { api_key: key },
+        sources,
         bs_search.IndexerConfig {},
         profile,
         queue_if_uncached,
@@ -706,8 +859,9 @@ priv fn run_resolve(
         write_stdout("${std.json.encode(pb.item)}\n")?
         return
     }
-    write_stdout("Title:   ${pb.item.title}\n")?
-    write_stdout("Release: ${pb.stream.release.name}\n")?
+    write_stdout("Title:    ${pb.item.title}\n")?
+    write_stdout("Provider: ${pb.stream.provider.label()} (${pb.stream.source_id})\n")?
+    write_stdout("Release:  ${pb.stream.release.name}\n")?
     write_stdout("File:    ${pb.stream.video_file.path}\n")?
     write_stdout("MIME:    ${pb.item.content_type}\n")?
     write_stdout("URL:     ${pb.item.url}\n")?
@@ -739,7 +893,9 @@ priv struct CastArgs {
     subtitle_url: str
     protocol: Option<bs_core.CastProtocol>
     creds_path: str
+    provider: Option<bs_debrid.DebridProvider>
     api_key: str
+    endpoint_url: str
     queue_if_uncached: bool
     timeout_ms: u64
 }
@@ -763,11 +919,11 @@ priv fn run_cast(
             subtitles: subs,
         }
     } else {
-        let key = resolve_api_key(ca.api_key)?
+        let sources = resolve_debrid_sources(ca.provider, ca.api_key, ca.endpoint_url)?
         let profile = bloodstream.profile_for_device(device)
         let pb = bloodstream.search_and_resolve(
             ca.target,
-            bs_premiumize.Config { api_key: key },
+            sources,
             bs_search.IndexerConfig {},
             profile,
             ca.queue_if_uncached,
@@ -870,13 +1026,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
                 .Info { host, port, protocol, location_url, timeout_ms, handshake } => {
                     run_info(host, port, protocol, location_url, timeout_ms, handshake)?
                 }
-                .Account { api_key } => run_account(api_key)?,
-                .Search { query, limit, api_key } => run_search(query, limit, api_key)?,
-                .Resolve { query, protocol, queue_if_uncached, api_key, json } => {
-                    run_resolve(query, protocol, queue_if_uncached, api_key, json)?
+                .Account { provider, api_key, endpoint_url } => {
+                    run_account(provider, api_key, endpoint_url)?
                 }
-                .Cast { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms } => {
-                    run_cast(CastArgs { target, device_query, title, subtitle_url, protocol, creds_path, api_key, queue_if_uncached, timeout_ms })?
+                .Search { query, limit, provider, api_key, endpoint_url } => {
+                    run_search(query, limit, provider, api_key, endpoint_url)?
+                }
+                .Resolve { query, protocol, queue_if_uncached, provider, api_key, endpoint_url, json } => {
+                    run_resolve(query, protocol, queue_if_uncached, provider, api_key, endpoint_url, json)?
+                }
+                .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms } => {
+                    run_cast(CastArgs { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms })?
                 }
                 .PairAirPlay { host, port, out_path, timeout_ms } => {
                     run_pair_airplay(host, port, out_path, timeout_ms)?

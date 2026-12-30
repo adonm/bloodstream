@@ -1,0 +1,305 @@
+/// Core domain types for multi-provider debrid & Stremio stream resolution.
+namespace bs_debrid
+
+/// Supported debrid and stream-addon providers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DebridProvider {
+    Premiumize,
+    TorBox,
+    RealDebrid,
+    AllDebrid,
+    StremioAddon,
+}
+
+/// Static feature matrix describing what a provider supports.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DebridCapabilities {
+    pub batch_cache_check: bool
+    pub direct_pack_dl: bool
+    pub stream_transcode: bool
+    pub transfer_queue: bool
+    pub needs_api_key: bool
+    pub needs_endpoint_url: bool
+}
+
+/// Canonical machine-readable identifier for `p`.
+pub fn DebridProvider.id(p: DebridProvider) -> str {
+    match p {
+        .Premiumize => "premiumize",
+        .TorBox => "torbox",
+        .RealDebrid => "realdebrid",
+        .AllDebrid => "alldebrid",
+        .StremioAddon => "stremio",
+    }
+}
+
+/// Human-readable display label for `p`.
+pub fn DebridProvider.label(p: DebridProvider) -> str {
+    match p {
+        .Premiumize => "Premiumize.me",
+        .TorBox => "TorBox",
+        .RealDebrid => "Real-Debrid",
+        .AllDebrid => "AllDebrid",
+        .StremioAddon => "Stremio Addon",
+    }
+}
+
+/// Parses a provider identifier or common alias (case-insensitive).
+pub fn DebridProvider.from_str(s: str) -> Option<DebridProvider> {
+    let norm = bs_core.ascii_lower(bs_core.trim_ascii(s))
+    match norm {
+        "premiumize" | "pm" | "premiumize.me" => .Some(.Premiumize),
+        "torbox" | "tb" => .Some(.TorBox),
+        "realdebrid" | "real-debrid" | "real_debrid" | "rd" => .Some(.RealDebrid),
+        "alldebrid" | "all-debrid" | "all_debrid" | "ad" => .Some(.AllDebrid),
+        "stremio" | "stremioaddon" | "stremio-addon" | "stremio_addon" | "addon" => .Some(.StremioAddon),
+        _ => .None,
+    }
+}
+
+/// Returns the capability matrix for `p`.
+pub fn DebridProvider.capabilities(p: DebridProvider) -> DebridCapabilities {
+    match p {
+        .Premiumize => DebridCapabilities {
+            batch_cache_check: true,
+            direct_pack_dl: true,
+            stream_transcode: true,
+            transfer_queue: true,
+            needs_api_key: true,
+            needs_endpoint_url: false,
+        },
+        .TorBox => DebridCapabilities {
+            batch_cache_check: true,
+            direct_pack_dl: false,
+            stream_transcode: false,
+            transfer_queue: true,
+            needs_api_key: true,
+            needs_endpoint_url: false,
+        },
+        .RealDebrid => DebridCapabilities {
+            batch_cache_check: false,
+            direct_pack_dl: false,
+            stream_transcode: false,
+            transfer_queue: true,
+            needs_api_key: true,
+            needs_endpoint_url: false,
+        },
+        .AllDebrid => DebridCapabilities {
+            batch_cache_check: false,
+            direct_pack_dl: false,
+            stream_transcode: false,
+            transfer_queue: true,
+            needs_api_key: true,
+            needs_endpoint_url: false,
+        },
+        .StremioAddon => DebridCapabilities {
+            batch_cache_check: false,
+            direct_pack_dl: false,
+            stream_transcode: false,
+            transfer_queue: false,
+            needs_api_key: false,
+            needs_endpoint_url: true,
+        },
+    }
+}
+
+/// Returns the default API base URL for `p` (empty for `StremioAddon`, which requires `endpoint_url`).
+pub fn DebridProvider.default_endpoint_url(p: DebridProvider) -> str {
+    match p {
+        .Premiumize => "https://www.premiumize.me/api",
+        .TorBox => "https://api.torbox.app/v1/api",
+        .RealDebrid => "https://api.real-debrid.com/rest/1.0",
+        .AllDebrid => "https://api.alldebrid.com",
+        .StremioAddon => "",
+    }
+}
+
+/// Configuration for one configured debrid account or Stremio stream addon.
+@derive(Eq, Show, std.Json)
+pub struct DebridSource {
+    pub id: str = ""
+    pub provider: DebridProvider = .Premiumize
+    pub label: str = ""
+    pub api_key: str = ""
+    pub endpoint_url: str = ""
+    pub enabled: bool = true
+}
+
+/// Returns `source.id` when non-empty, falling back to `source.provider.id()`.
+pub fn DebridSource.effective_id(source: DebridSource) -> str {
+    let trimmed = bs_core.trim_ascii(source.id)
+    if !trimmed.is_empty() { trimmed } else { source.provider.id() }
+}
+
+/// Returns `source.label` when non-empty, falling back to `source.provider.label()`.
+pub fn DebridSource.effective_label(source: DebridSource) -> str {
+    let trimmed = bs_core.trim_ascii(source.label)
+    if !trimmed.is_empty() { trimmed } else { source.provider.label() }
+}
+
+/// Returns `source.endpoint_url` when non-empty, falling back to `source.provider.default_endpoint_url()`.
+pub fn DebridSource.effective_endpoint_url(source: DebridSource) -> str {
+    let trimmed = bs_core.trim_ascii(source.endpoint_url)
+    if !trimmed.is_empty() { trimmed } else { source.provider.default_endpoint_url() }
+}
+
+/// Normalized account or addon health status returned by `verify_account`.
+@derive(Eq, Show, std.Json)
+pub struct AccountStatus {
+    pub provider: DebridProvider = .Premiumize
+    pub label: str = ""
+    pub active: bool = false
+    pub username: str = ""
+    pub expires_at_unix: i64 = 0
+    pub space_used_pct: f64 = 0.0
+    pub fair_use_pct: f64 = 0.0
+    pub detail: str = ""
+}
+
+/// One item's cache status returned by `check_cache`.
+@derive(Eq, Show, std.Json)
+pub struct CacheEntry {
+    pub item: str
+    pub cached: bool
+    pub filename: Option<str> = .None
+    pub filesize: Option<u64> = .None
+}
+
+/// One downloadable file returned by a direct pack listing (e.g. Premiumize `/transfer/directdl`).
+@derive(Eq, Show, std.Json)
+pub struct DirectFile {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub link: str
+    pub stream_link: str = ""
+}
+
+/// Parsed response from `/transfer/directdl` (normalized across single-file and multi-file shapes).
+@derive(Eq, Show, std.Json)
+pub struct DirectDlResult {
+    pub filename: str
+    pub filesize: u64
+    pub files: Vec<DirectFile> = []
+}
+
+/// One cloud transfer entry returned by a provider's transfer list endpoint.
+@derive(Eq, Show, std.Json)
+pub struct TransferInfo {
+    pub id: str
+    pub name: str
+    pub status: str
+    pub progress: f64
+    pub folder_id: str = ""
+    pub file_id: str = ""
+}
+
+/// Fully resolved direct stream for a film or episode, with companion subtitle files.
+@derive(Eq, Show, std.Json)
+pub struct ResolvedStream {
+    pub source_id: str = ""
+    pub provider: DebridProvider = .Premiumize
+    pub release: bs_core.Release
+    pub video_file: bs_core.TorrentFile
+    pub subtitles: Vec<bs_core.TorrentFile> = []
+    pub url: str
+    pub stream_url: Option<str> = .None
+    pub mime: str
+    pub cached: bool
+}
+
+/// Infers a `(language, label)` pair from a subtitle filename.
+priv fn subtitle_language_label(path: str) -> (str, str) {
+    let tags = bs_core.tokenize_tags(bs_core.strip_media_extension(bs_core.basename(path)))
+    let i = tags.len()
+    while i > 0 {
+        i -= 1
+        match tags[i] {
+            "en" | "eng" | "english" => return ("en", "English"),
+            "es" | "spa" | "spanish" => return ("es", "Spanish"),
+            "fr" | "fre" | "fra" | "french" => return ("fr", "French"),
+            "de" | "ger" | "deu" | "german" => return ("de", "German"),
+            "it" | "ita" | "italian" => return ("it", "Italian"),
+            "pt" | "por" | "portuguese" => return ("pt", "Portuguese"),
+            "ja" | "jpn" | "japanese" => return ("ja", "Japanese"),
+            "ko" | "kor" | "korean" => return ("ko", "Korean"),
+            "zh" | "chi" | "zho" | "chinese" => return ("zh", "Chinese"),
+            "nl" | "dut" | "nld" | "dutch" => return ("nl", "Dutch"),
+            "sv" | "swe" | "swedish" => return ("sv", "Swedish"),
+            "pl" | "pol" | "polish" => return ("pl", "Polish"),
+            _ => (),
+        }
+    }
+    ("en", "English")
+}
+
+/// Converts a `ResolvedStream` into a castable `bs_core.MediaItem` with sidecar subtitle tracks.
+pub fn to_media_item(stream: ResolvedStream, title: str, prefer_stream_link: bool = false) -> bs_core.MediaItem {
+    let use_stream = prefer_stream_link && match stream.stream_url {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+    let url = if use_stream {
+        match stream.stream_url {
+            .Some(s) => s.clone(),
+            .None => stream.url.clone(),
+        }
+    } else {
+        stream.url.clone()
+    }
+    let fallback_url: Option<str> = if use_stream {
+        if !stream.url.is_empty() && stream.url != url { .Some(stream.url.clone()) } else { .None }
+    } else {
+        match stream.stream_url {
+            .Some(s) => if !s.is_empty() && s != url { .Some(s.clone()) } else { .None },
+            .None => .None,
+        }
+    }
+    let content_type = if use_stream {
+        match bs_core.file_type_of(strip_url_query(url)) {
+            .Some(ft) => ft.mime,
+            .None => "video/mp4",
+        }
+    } else if !stream.mime.is_empty() {
+        stream.mime.clone()
+    } else {
+        bs_core.mime_of_path(stream.video_file.path)
+    }
+
+    let is_film = match stream.release.span {
+        .Some(.Film) | .None => true,
+        .Some(.Episode(_)) | .Some(.Season(_)) | .Some(.Seasons { .. }) | .Some(.Complete) => false,
+    }
+
+    let subs: Vec<bs_core.SubtitleTrack> = []
+    for sf in stream.subtitles {
+        if sf.link.is_empty() { continue }
+        let ext = bs_core.extension(sf.path)
+        let format = if ext.is_empty() { "srt" } else { ext }
+        let (language, label) = subtitle_language_label(sf.path)
+        subs.push(bs_core.SubtitleTrack {
+            url: sf.link.clone(),
+            language,
+            label,
+            format,
+        })
+    }
+
+    let display_title = if !bs_core.trim_ascii(title).is_empty() {
+        title.clone()
+    } else {
+        stream.release.name.clone()
+    }
+
+    bs_core.MediaItem {
+        url,
+        fallback_url,
+        title: display_title,
+        content_type,
+        size_bytes: stream.video_file.size,
+        duration_secs: .None,
+        is_film,
+        start_position_secs: 0.0,
+        subtitles: subs,
+    }
+}

@@ -1,0 +1,1072 @@
+/// Comprehensive offline unit tests for `bs_debrid` (all 5 providers + prioritized multi-source failover)
+/// using `http.Client.Stub`.
+namespace bs_debrid
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+    }
+}
+
+priv fn has_bearer_header(req: http.ClientRequest, expected_token: str) -> bool {
+    req.headers.get("authorization") == .Some("Bearer $expected_token")
+}
+
+priv fn pm_source() -> DebridSource {
+    DebridSource {
+        id: "pm-main",
+        provider: .Premiumize,
+        label: "Home Premiumize",
+        api_key: "pm_test_key_123",
+        endpoint_url: "https://www.premiumize.me/api",
+    }
+}
+
+priv fn tb_source() -> DebridSource {
+    DebridSource {
+        id: "tb-main",
+        provider: .TorBox,
+        label: "My TorBox",
+        api_key: "tb_secret_tok",
+        endpoint_url: "https://api.torbox.app/v1/api",
+    }
+}
+
+priv fn rd_source() -> DebridSource {
+    DebridSource {
+        id: "rd-main",
+        provider: .RealDebrid,
+        label: "My Real-Debrid",
+        api_key: "rd_secret_tok",
+        endpoint_url: "https://api.real-debrid.com/rest/1.0",
+    }
+}
+
+priv fn ad_source() -> DebridSource {
+    DebridSource {
+        id: "ad-main",
+        provider: .AllDebrid,
+        label: "My AllDebrid",
+        api_key: "ad_secret_tok",
+        endpoint_url: "https://api.alldebrid.com",
+    }
+}
+
+priv fn stremio_source() -> DebridSource {
+    DebridSource {
+        id: "stremio-main",
+        provider: .StremioAddon,
+        label: "Torrentio",
+        endpoint_url: "https://addon.example.test/cfg/manifest.json",
+    }
+}
+
+test "DebridProvider identifiers, parsing, capabilities, and DebridSource defaults" {
+    assert DebridProvider.Premiumize.id() == "premiumize"
+    assert DebridProvider.TorBox.id() == "torbox"
+    assert DebridProvider.RealDebrid.id() == "realdebrid"
+    assert DebridProvider.AllDebrid.id() == "alldebrid"
+    assert DebridProvider.StremioAddon.id() == "stremio"
+
+    assert DebridProvider.from_str("premiumize") == .Some(.Premiumize)
+    assert DebridProvider.from_str("PM") == .Some(.Premiumize)
+    assert DebridProvider.from_str("torbox") == .Some(.TorBox)
+    assert DebridProvider.from_str("real-debrid") == .Some(.RealDebrid)
+    assert DebridProvider.from_str("rd") == .Some(.RealDebrid)
+    assert DebridProvider.from_str("alldebrid") == .Some(.AllDebrid)
+    assert DebridProvider.from_str("stremio") == .Some(.StremioAddon)
+    assert DebridProvider.from_str("stremio-addon") == .Some(.StremioAddon)
+    assert DebridProvider.from_str("unknown").is_none()
+
+    let pm_caps = DebridProvider.Premiumize.capabilities()
+    assert pm_caps.batch_cache_check
+    assert pm_caps.direct_pack_dl
+    assert pm_caps.stream_transcode
+    assert pm_caps.transfer_queue
+    assert pm_caps.needs_api_key
+    assert !pm_caps.needs_endpoint_url
+
+    let tb_caps = DebridProvider.TorBox.capabilities()
+    assert tb_caps.batch_cache_check
+    assert !tb_caps.direct_pack_dl
+    assert !tb_caps.stream_transcode
+    assert tb_caps.transfer_queue
+    assert tb_caps.needs_api_key
+
+    let rd_caps = DebridProvider.RealDebrid.capabilities()
+    assert !rd_caps.batch_cache_check
+    assert rd_caps.transfer_queue
+    assert rd_caps.needs_api_key
+
+    let ad_caps = DebridProvider.AllDebrid.capabilities()
+    assert !ad_caps.batch_cache_check
+    assert ad_caps.transfer_queue
+    assert ad_caps.needs_api_key
+
+    let st_caps = DebridProvider.StremioAddon.capabilities()
+    assert !st_caps.batch_cache_check
+    assert !st_caps.transfer_queue
+    assert !st_caps.needs_api_key
+    assert st_caps.needs_endpoint_url
+
+    let blank = DebridSource { provider: .TorBox, api_key: "k" }
+    assert blank.effective_id() == "torbox"
+    assert blank.effective_label() == "TorBox"
+    assert blank.effective_endpoint_url() == "https://api.torbox.app/v1/api"
+
+    assert normalize_stremio_base("https://addon.test/opt/manifest.json/")? == "https://addon.test/opt"
+    assert normalize_stremio_base("https://addon.test/opt///")? == "https://addon.test/opt"
+}
+
+test "Premiumize verify_account parses quota and maps auth errors" {
+    let ok_json = """
+    {
+      "status": "success",
+      "customer_id": 987654,
+      "premium_until": 1893456000,
+      "space_used": 109951162777.6,
+      "limit_used": 0.25
+    }
+    """
+    let err_json = """
+    {"status":"error","message":"Not logged in. Invalid apikey."}
+    """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/account/info?apikey=pm_test_key_123" },
+            200u16,
+            ok_json,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/account/info?apikey=bad_key" },
+            200u16,
+            err_json,
+        ))
+
+    provide { http.Client.Stub(move stub) } {
+        let st = verify_account(pm_source())?
+        assert st.provider == .Premiumize
+        assert st.label == "Home Premiumize"
+        assert st.active
+        assert st.username == "987654"
+        assert st.expires_at_unix == 1_893_456_000i64
+        assert st.fair_use_pct == 25.0
+        assert st.space_used_pct > 9.9 && st.space_used_pct < 10.1
+
+        let bad = try { verify_account(DebridSource { provider: .Premiumize, api_key: "bad_key" })? }
+        assert bad is .Err(.Auth(_))
+
+        let empty_key = try { verify_account(DebridSource { provider: .Premiumize, api_key: "" })? }
+        assert empty_key is .Err(.Auth(_))
+    }
+}
+
+test "Premiumize check_cache handles partial batch and auto-batches 100 items in chunks of 50" {
+    let small_json = """
+    {
+      "status": "success",
+      "response": [true, false, true],
+      "filename": ["Movie.2024.mkv", null, "Show.S05"],
+      "filesize": ["4200000000", null, 18000000000]
+    }
+    """
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, small_json))
+
+    provide { http.Client.Stub(move stub1) } {
+        let none = check_cache(pm_source(), [])?
+        assert none.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let entries = check_cache(pm_source(), ["hash_a", "hash_b", "hash_c"])?
+        assert entries.len() == 3
+        assert entries[0].cached
+        assert entries[0].filename == .Some("Movie.2024.mkv")
+        assert entries[0].filesize == .Some(4_200_000_000u64)
+        assert !entries[1].cached
+        assert entries[2].cached
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let body = request_body_text(reqs[0])
+        assert body.contains("apikey=pm_test_key_123")
+        assert body.contains("items[]=hash_a")
+        assert body.contains("items[]=hash_c")
+    }
+
+    let resp_flags: Vec<str> = []
+    let fnames: Vec<str> = []
+    let fsizes: Vec<str> = []
+    for i in 0u64..50u64 {
+        let is_even = (i % 2u64) == 0u64
+        resp_flags.push(if is_even { "true" } else { "false" })
+        fnames.push(if is_even { "\"file_$i.mkv\"" } else { "null" })
+        fsizes.push(if is_even { "1000" } else { "null" })
+    }
+    let batch_json = "{\"status\":\"success\",\"response\":[${std.text.join(resp_flags, ",")}],\"filename\":[${std.text.join(fnames, ",")}],\"filesize\":[${std.text.join(fsizes, ",")}]}"
+
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, batch_json))
+
+    let items: Vec<str> = []
+    for i in 0u64..100u64 {
+        items.push("item_$i")
+    }
+
+    provide { http.Client.Stub(move stub2) } {
+        let entries = check_cache(pm_source(), items)?
+        assert entries.len() == 100
+        assert entries[0].cached
+        assert !entries[1].cached
+        assert entries[50].cached
+        assert !entries[99].cached
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "Premiumize directdl, transfer CRUD, resolve_from_source, queue_if_uncached, and anime absolute fallback" {
+    let h_uncached = "1111111111111111111111111111111111111111"
+    let h_cached = "2222222222222222222222222222222222222222"
+    let rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Breaking.Bad.S05E03.2160p.BluRay.x265-TOP",
+            info_hash: h_uncached.clone(),
+            magnet: bs_core.build_magnet(h_uncached, "Breaking.Bad.S05E03"),
+            seeders: 500u32,
+            span: .Some(.Episode(bs_core.Episode { season: 5, episode: 3 })),
+            quality: bs_core.parse_quality("Breaking.Bad.S05E03.2160p.BluRay.x265-TOP"),
+        },
+        bs_core.Release {
+            name: "Breaking.Bad.S05.1080p.BluRay.x264-PACK",
+            info_hash: h_cached.clone(),
+            magnet: bs_core.build_magnet(h_cached, "Breaking.Bad.S05"),
+            seeders: 80u32,
+            span: .Some(.Season(5)),
+            quality: bs_core.parse_quality("Breaking.Bad.S05.1080p.BluRay.x264-PACK"),
+        },
+    ]
+
+    let cache_json = """
+    {"status":"success","response":[false,true],"filename":[null,"Breaking.Bad.S05"],"filesize":[null,18000000000]}
+    """
+    let pack_dl = """
+    {
+      "status": "success",
+      "filename": "Breaking.Bad.S05",
+      "content": [
+        {"path":"Season 05/Breaking.Bad.S05E03.1080p.mkv","size":2200000000,"link":"https://cdn.pm.test/s05e03.mkv","stream_link":"https://cdn.pm.test/s05e03.mp4"},
+        {"path":"Season 05/Breaking.Bad.S05E03.en.srt","size":48000,"link":"https://cdn.pm.test/s05e03.en.srt","stream_link":""}
+      ]
+    }
+    """
+    let list_json = """
+    {"status":"success","transfers":[{"id":"tr_1","name":"Dune","status":"running","progress":0.42,"folder_id":"fld_1","file_id":""}]}
+    """
+    let create_json = r#"{"status":"success","id":"tr_queued_77"}"#
+    let del_json = r#"{"status":"success"}"#
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, pack_dl))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/create" }, 200u16, create_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/api/transfer/list" }, 200u16, list_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/delete" }, 200u16, del_json))
+
+    provide { http.Client.Stub(move stub) } {
+        let stream = resolve_from_source(
+            pm_source(),
+            rels,
+            "tt0903747",
+            .Series,
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert stream.source_id == "pm-main"
+        assert stream.provider == .Premiumize
+        assert stream.cached
+        assert stream.url == "https://cdn.pm.test/s05e03.mkv"
+        assert stream.stream_url == .Some("https://cdn.pm.test/s05e03.mp4")
+        assert stream.subtitles.len() == 1
+
+        let dlna_item = to_media_item(stream, "Breaking Bad S05E03", false)
+        assert dlna_item.url == "https://cdn.pm.test/s05e03.mkv"
+        assert dlna_item.fallback_url == .Some("https://cdn.pm.test/s05e03.mp4")
+        assert dlna_item.content_type == "video/x-matroska"
+        assert !dlna_item.is_film
+        assert dlna_item.subtitles.len() == 1
+
+        let ap_item = to_media_item(stream, "Breaking Bad S05E03", true)
+        assert ap_item.url == "https://cdn.pm.test/s05e03.mp4"
+        assert ap_item.fallback_url == .Some("https://cdn.pm.test/s05e03.mkv")
+        assert ap_item.content_type == "video/mp4"
+
+        let tid = premiumize_create_transfer(pm_source(), "magnet:?xt=urn:btih:$h_uncached")?
+        assert tid == "tr_queued_77"
+        let transfers = premiumize_list_transfers(pm_source())?
+        assert transfers.len() == 1
+        assert transfers[0].id == "tr_1"
+        assert transfers[0].progress == 0.42
+        premiumize_delete_transfer(pm_source(), "tr_1")?
+    }
+
+    // Anime absolute episode fallback
+    let h_anime = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let anime_rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "[SubsPlease] Attack on Titan (01-59) [1080p] [Batch]",
+            info_hash: h_anime.clone(),
+            magnet: bs_core.build_magnet(h_anime, "Attack on Titan Batch"),
+            seeders: 80u32,
+            span: .Some(.Complete),
+        },
+    ]
+    let anime_cache = r#"{"status":"success","response":[true],"filename":["AoT"],"filesize":[50000000000]}"#
+    let anime_dl = """
+    {
+      "status": "success",
+      "filename": "[SubsPlease] Attack on Titan (01-59) [1080p] [Batch]",
+      "content": [
+        {"path":"Batch/[SubsPlease] Attack on Titan - 29 (1080p).mkv","size":1450000000,"link":"https://cdn.pm.test/aot29.mkv","stream_link":""}
+      ]
+    }
+    """
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, anime_cache))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, anime_dl))
+    provide { http.Client.Stub(move stub2) } {
+        let s = resolve_from_source(
+            pm_source(),
+            anime_rels,
+            "tt2560140",
+            .Series,
+            .Some(bs_core.Episode { season: 2, episode: 4 }),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+            .Some(29u32),
+        )?
+        assert s.url == "https://cdn.pm.test/aot29.mkv"
+    }
+}
+
+test "TorBox verify_account, check_cache, resolve_from_source, and delete_torrent" {
+    let h_uncached = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let h_cached = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Dune.2021.2160p.REMUX-UNCACHED",
+            info_hash: h_uncached.clone(),
+            magnet: bs_core.build_magnet(h_uncached, "Dune.2021.UNCACHED"),
+            seeders: 200u32,
+            span: .Some(.Film),
+            quality: bs_core.parse_quality("Dune.2021.2160p.REMUX-UNCACHED"),
+        },
+        bs_core.Release {
+            name: "Dune.2021.2160p.WEB-DL.x265.HDR-CACHED",
+            info_hash: h_cached.clone(),
+            magnet: bs_core.build_magnet(h_cached, "Dune.2021.CACHED"),
+            seeders: 90u32,
+            span: .Some(.Film),
+            quality: bs_core.parse_quality("Dune.2021.2160p.WEB-DL.x265.HDR-CACHED"),
+        },
+    ]
+
+    let user_json = """
+    {
+      "success": true,
+      "detail": "User retrieved.",
+      "data": {
+        "id": 77,
+        "email": "tb@example.test",
+        "plan": 2,
+        "is_subscribed": true,
+        "premium_expires_at": "2027-01-15T12:00:00Z"
+      }
+    }
+    """
+    let check_json = """
+    {
+      "success": true,
+      "detail": "Checked.",
+      "data": [
+        {"name": "Dune.2021.2160p.WEB-DL.x265.HDR", "size": 15000000000, "hash": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}
+      ]
+    }
+    """
+    let create_json = """
+    {"success": true, "detail": "Found Cached Torrent.", "data": {"torrent_id": 42}}
+    """
+    let mylist_json = """
+    {
+      "success": true,
+      "data": {
+        "id": 42,
+        "name": "Dune.2021.2160p.WEB-DL.x265.HDR",
+        "download_state": "cached",
+        "download_finished": true,
+        "files": [
+          {"id": 10, "name": "Dune.2021/Dune.2021.2160p.mkv", "size": 14900000000},
+          {"id": 11, "name": "Dune.2021/Dune.2021.2160p.en.srt", "size": 52000}
+        ]
+      }
+    }
+    """
+    let reqdl_vid = r#"{"success": true, "data": "https://cdn.torbox.test/dl/dune2160.mkv"}"#
+    let reqdl_sub = r#"{"success": true, "data": "https://cdn.torbox.test/dl/dune2160.en.srt"}"#
+    let ctrl_json = r#"{"success": true, "detail": "Deleted."}"#
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v1/api/user/me?settings=false" }, 200u16, user_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/api/torrents/checkcached" }, 200u16, check_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/v1/api/torrents/createtorrent" }, 200u16, create_json))
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v1/api/torrents/mylist?id=42" }, 200u16, mylist_json))
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v1/api/torrents/requestdl?token=tb_secret_tok&torrent_id=42&file_id=10" }, 200u16, reqdl_vid))
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v1/api/torrents/requestdl?token=tb_secret_tok&torrent_id=42&file_id=11" }, 200u16, reqdl_sub))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/v1/api/torrents/controltorrent" }, 200u16, ctrl_json))
+
+    provide { http.Client.Stub(move stub) } {
+        let acct = verify_account(tb_source())?
+        assert acct.provider == .TorBox
+        assert acct.active
+        assert acct.username == "tb@example.test"
+        assert acct.expires_at_unix == 1_800_014_400i64
+        assert acct.detail == "plan=pro"
+
+        let cache = check_cache(tb_source(), [h_uncached.clone(), h_cached.clone()])?
+        assert cache.len() == 2
+        assert !cache[0].cached
+        assert cache[1].cached
+        assert cache[1].filename == .Some("Dune.2021.2160p.WEB-DL.x265.HDR")
+
+        let stream = resolve_from_source(
+            tb_source(),
+            rels,
+            "tt1160419",
+            .Film,
+            .None,
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert stream.source_id == "tb-main"
+        assert stream.provider == .TorBox
+        assert stream.cached
+        assert stream.url == "https://cdn.torbox.test/dl/dune2160.mkv"
+        assert stream.subtitles.len() == 1
+        assert stream.subtitles[0].link == "https://cdn.torbox.test/dl/dune2160.en.srt"
+
+        torbox_delete_torrent(tb_source(), "42")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert has_bearer_header(reqs[0], "tb_secret_tok")
+        let last_body = request_body_text(reqs[reqs.len() - 1])
+        assert last_body.contains("\"torrent_id\":42")
+        assert last_body.contains("\"operation\":\"delete\"")
+    }
+}
+
+test "Real-Debrid verify_account, unsupported check_cache, cached resolve, and uncached cleanup" {
+    let h_cached = "cccccccccccccccccccccccccccccccccccccccc"
+    let h_uncached = "dddddddddddddddddddddddddddddddddddddddd"
+
+    let user_json = """
+    {
+      "id": 55,
+      "username": "rd_alice",
+      "points": 850,
+      "type": "premium",
+      "premium": 864000,
+      "expiration": "2027-01-15T12:00:00.000Z"
+    }
+    """
+    let add_cached_json = r#"{"id":"RD_CACHED","uri":"https://api.real-debrid.com/rest/1.0/torrents/info/RD_CACHED"}"#
+    let info_cached_json = """
+    {
+      "id": "RD_CACHED",
+      "filename": "Breaking.Bad.S05",
+      "status": "downloaded",
+      "files": [
+        {"id": 1, "path": "/Season 05/Breaking.Bad.S05E03.1080p.mkv", "bytes": 2100000000, "selected": 1},
+        {"id": 2, "path": "/Season 05/Breaking.Bad.S05E03.en.srt", "bytes": 44000, "selected": 1},
+        {"id": 3, "path": "/Season 05/Breaking.Bad.S05E04.1080p.mkv", "bytes": 2150000000, "selected": 0}
+      ],
+      "links": [
+        "https://real-debrid.com/d/VIDLINK",
+        "https://real-debrid.com/d/SUBLINK"
+      ]
+    }
+    """
+    let unr_vid_json = """
+    {"id":"U1","filename":"Breaking.Bad.S05E03.1080p.mkv","mimeType":"video/x-matroska","download":"https://cdn.rd.test/s05e03.mkv"}
+    """
+
+    let stub_ok = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/rest/1.0/user" }, 200u16, user_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/rest/1.0/torrents/addMagnet" }, 201u16, add_cached_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/rest/1.0/torrents/info/RD_CACHED" }, 200u16, info_cached_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/rest/1.0/unrestrict/link" }, 200u16, unr_vid_json))
+
+    provide { http.Client.Stub(move stub_ok) } {
+        let acct = verify_account(rd_source())?
+        assert acct.provider == .RealDebrid
+        assert acct.active
+        assert acct.username == "rd_alice"
+        assert acct.expires_at_unix == 1_800_014_400i64
+
+        let cc = try { check_cache(rd_source(), [h_cached.clone()])? }
+        assert cc is .Err(.Unsupported(_))
+
+        let rels: Vec<bs_core.Release> = [
+            bs_core.Release {
+                name: "Breaking.Bad.S05.1080p.BluRay.x264",
+                info_hash: h_cached.clone(),
+                magnet: bs_core.build_magnet(h_cached, "Breaking.Bad.S05"),
+                seeders: 120u32,
+                span: .Some(.Season(5)),
+            },
+        ]
+        let stream = resolve_from_source(
+            rd_source(),
+            rels,
+            "tt0903747",
+            .Series,
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert stream.source_id == "rd-main"
+        assert stream.provider == .RealDebrid
+        assert stream.cached
+        assert stream.url == "https://cdn.rd.test/s05e03.mkv"
+        assert stream.mime == "video/x-matroska"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert has_bearer_header(reqs[0], "rd_secret_tok")
+    }
+
+    // Uncached Real-Debrid probe: addMagnet -> info -> selectFiles -> info (not downloaded) -> DELETE when !queue_if_uncached
+    let add_uncached_json = r#"{"id":"RD_UNCACHED"}"#
+    let info_uncached_json = """
+    {
+      "id": "RD_UNCACHED",
+      "filename": "Rare.Film.2024.1080p.mkv",
+      "status": "waiting_files_selection",
+      "files": [
+        {"id": 1, "path": "/Rare.Film.2024.1080p.mkv", "bytes": 4000000000, "selected": 0}
+      ],
+      "links": []
+    }
+    """
+    let stub_uncached = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/rest/1.0/torrents/addMagnet" }, 201u16, add_uncached_json))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/rest/1.0/torrents/info/RD_UNCACHED" }, 200u16, info_uncached_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/rest/1.0/torrents/selectFiles/RD_UNCACHED" }, 204u16, ""))
+        .with_route(http.StubRoute.text(.Delete, .Exact { path: "/rest/1.0/torrents/delete/RD_UNCACHED" }, 204u16, ""))
+
+    let uncached_rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Rare.Film.2024.1080p.mkv",
+            info_hash: h_uncached.clone(),
+            magnet: bs_core.build_magnet(h_uncached, "Rare.Film.2024"),
+            seeders: 10u32,
+            span: .Some(.Film),
+        },
+    ]
+
+    provide { http.Client.Stub(move stub_uncached) } {
+        let r1 = try {
+            resolve_from_source(rd_source(), uncached_rels, "tt0000001", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert r1 is .Err(.NotCached(_))
+        let reqs1 = http.ClientStubCtrl.requests()
+        // addMagnet, info, selectFiles, info, DELETE
+        assert reqs1.len() == 5
+        assert reqs1[2].method == .Post
+        assert request_body_text(reqs1[2]) == "files=1"
+        assert reqs1[4].method == .Delete
+
+        http.ClientStubCtrl.clear_requests()
+        let r2 = try {
+            resolve_from_source(rd_source(), uncached_rels, "tt0000001", .Film, .None, bs_core.DeviceProfile.dlna_4k(), true)?
+        }
+        match r2 {
+            .Err(.NotCached(msg)) => assert msg.contains("RD_UNCACHED"),
+            _ => assert false,
+        }
+        // When queue_if_uncached is true, DELETE must NOT be issued.
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 4
+        for r in reqs2 {
+            assert r.method != .Delete
+        }
+    }
+}
+
+test "AllDebrid verify_account, nested files resolve, and uncached delete cleanup" {
+    let h_cached = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let user_json = """
+    {
+      "status": "success",
+      "data": {
+        "user": {
+          "username": "ad_bob",
+          "isPremium": true,
+          "isTrial": false,
+          "premiumUntil": 1850000000,
+          "fidelityPoints": 310
+        }
+      }
+    }
+    """
+    let bad_auth_json = """
+    {"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"The auth apikey is invalid"}}
+    """
+    let upload_ready = """
+    {"status":"success","data":{"magnets":[{"id":99001,"name":"Breaking.Bad.S05","ready":true}]}}
+    """
+    let status_ready = """
+    {
+      "status": "success",
+      "data": {
+        "magnets": {
+          "id": 99001,
+          "filename": "Breaking.Bad.S05",
+          "status": "Ready",
+          "statusCode": 4,
+          "files": [
+            {
+              "n": "Season 05",
+              "e": [
+                {"n": "Breaking.Bad.S05E03.1080p.mkv", "s": 2250000000, "l": "https://alldebrid.com/f/vid503"},
+                {"n": "Breaking.Bad.S05E03.es.srt", "s": 41000, "l": "https://alldebrid.com/f/sub503"}
+              ]
+            }
+          ]
+        }
+      }
+    }
+    """
+    let unlock_vid = r#"{"status":"success","data":{"link":"https://cdn.ad.test/s05e03.mkv","filename":"Breaking.Bad.S05E03.1080p.mkv"}}"#
+    let unlock_sub = r#"{"status":"success","data":{"link":"https://cdn.ad.test/s05e03.es.srt","filename":"Breaking.Bad.S05E03.es.srt"}}"#
+
+    let stub_ok = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v4/user?agent=bloodstream" }, 200u16, user_json))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/v4/magnet/upload?agent=bloodstream" }, 200u16, upload_ready))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/v4.1/magnet/status?agent=bloodstream" }, 200u16, status_ready))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/v4/link/unlock?agent=bloodstream&link=https%3A%2F%2Falldebrid.com%2Ff%2Fvid503" },
+            200u16,
+            unlock_vid,
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/v4/link/unlock?agent=bloodstream&link=https%3A%2F%2Falldebrid.com%2Ff%2Fsub503" },
+            200u16,
+            unlock_sub,
+        ))
+
+    provide { http.Client.Stub(move stub_ok) } {
+        let acct = verify_account(ad_source())?
+        assert acct.provider == .AllDebrid
+        assert acct.active
+        assert acct.username == "ad_bob"
+        assert acct.expires_at_unix == 1_850_000_000i64
+
+        let rels: Vec<bs_core.Release> = [
+            bs_core.Release {
+                name: "Breaking.Bad.S05.1080p.BluRay.x264",
+                info_hash: h_cached.clone(),
+                magnet: bs_core.build_magnet(h_cached, "Breaking.Bad.S05"),
+                seeders: 100u32,
+                span: .Some(.Season(5)),
+            },
+        ]
+        let stream = resolve_from_source(
+            ad_source(),
+            rels,
+            "tt0903747",
+            .Series,
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert stream.source_id == "ad-main"
+        assert stream.provider == .AllDebrid
+        assert stream.url == "https://cdn.ad.test/s05e03.mkv"
+        assert stream.subtitles.len() == 1
+        assert stream.subtitles[0].link == "https://cdn.ad.test/s05e03.es.srt"
+        let item = to_media_item(stream, "Breaking Bad S05E03", false)
+        assert item.subtitles[0].language == "es"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert has_bearer_header(reqs[0], "ad_secret_tok")
+    }
+
+    // Auth error + uncached delete cleanup
+    let upload_uncached = """
+    {"status":"success","data":{"magnets":[{"id":99002,"name":"Rare.Film","ready":false}]}}
+    """
+    let del_ok = r#"{"status":"success","data":{"message":"Magnet was successfully deleted"}}"#
+    let stub_err = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v4/user?agent=bloodstream" }, 200u16, bad_auth_json))
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/v4/magnet/upload?agent=bloodstream" }, 200u16, upload_uncached))
+        .with_route(http.StubRoute.text(.Get, .Target { target: "/v4/magnet/delete?agent=bloodstream&id=99002" }, 200u16, del_ok))
+
+    provide { http.Client.Stub(move stub_err) } {
+        let auth_r = try { verify_account(ad_source())? }
+        assert auth_r is .Err(.Auth(_))
+
+        let rels: Vec<bs_core.Release> = [
+            bs_core.Release {
+                name: "Rare.Film.2024.1080p",
+                info_hash: h_cached.clone(),
+                magnet: bs_core.build_magnet(h_cached, "Rare.Film.2024"),
+                seeders: 5u32,
+                span: .Some(.Film),
+            },
+        ]
+        let r = try { resolve_from_source(ad_source(), rels, "tt0000002", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)? }
+        assert r is .Err(.NotCached(_))
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[2].url.contains("/v4/magnet/delete?agent=bloodstream&id=99002")
+    }
+}
+
+test "StremioAddon verify_account and profile-aware stream scoring + subtitles" {
+    let manifest_ok = """
+    {
+      "id": "com.example.torrentio",
+      "name": "Torrentio RD",
+      "version": "0.0.14",
+      "resources": ["catalog", {"name": "stream", "types": ["movie", "series"]}]
+    }
+    """
+    let manifest_no_stream = """
+    {
+      "id": "com.example.catalogonly",
+      "name": "Catalog Only",
+      "version": "1.0.0",
+      "resources": ["catalog", "meta"]
+    }
+    """
+    let series_streams = """
+    {
+      "streams": [
+        {
+          "name": "P2P Only",
+          "title": "Breaking.Bad.S05E03.2160p.mkv",
+          "infoHash": "1234567890abcdef1234567890abcdef12345678"
+        },
+        {
+          "name": "[RD+] Torrentio\\n720p CAM",
+          "title": "Breaking.Bad.S05E03.720p.CAM.mp4",
+          "url": "https://cdn.stremio.test/cam.mp4"
+        },
+        {
+          "name": "[RD+] Torrentio\\n4K HDR",
+          "description": "Breaking.Bad.S05E03.2160p.BluRay.x265.HDR.mkv\\n👤 210 💾 8.4 GB",
+          "url": "https://cdn.stremio.test/s05e03_4k.mkv",
+          "behaviorHints": {
+            "filename": "Breaking.Bad.S05E03.2160p.BluRay.x265.HDR.mkv",
+            "videoSize": 8400000000
+          },
+          "subtitles": [
+            {"id": "sub1", "url": "https://subs.stremio.test/en.vtt", "lang": "eng"}
+          ]
+        },
+        {
+          "name": "[RD+] Torrentio\\n1080p MP4",
+          "title": "Breaking.Bad.S05E03.1080p.WEB-DL.x264.mp4",
+          "url": "https://cdn.stremio.test/s05e03_1080.mp4",
+          "behaviorHints": {
+            "filename": "Breaking.Bad.S05E03.1080p.WEB-DL.x264.mp4",
+            "videoSize": 1800000000
+          }
+        }
+      ]
+    }
+    """
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/cfg/manifest.json" }, 200u16, manifest_ok))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/cat/manifest.json" }, 200u16, manifest_no_stream))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/cfg/stream/series/tt0903747:5:3.json" }, 200u16, series_streams))
+
+    provide { http.Client.Stub(move stub) } {
+        let ok_status = verify_account(stremio_source())?
+        assert ok_status.provider == .StremioAddon
+        assert ok_status.active
+        assert ok_status.username == "Torrentio RD"
+        assert ok_status.detail.contains("0.0.14")
+
+        let no_stream = verify_account(DebridSource {
+            provider: .StremioAddon,
+            endpoint_url: "https://addon.example.test/cat/",
+        })?
+        assert !no_stream.active
+
+        // DLNA 4K supports MKV + HDR -> picks the 4K HDR MKV with subtitles.
+        let dlna_stream = resolve_from_source(
+            stremio_source(),
+            [],
+            "tt0903747",
+            .Series,
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+            bs_core.DeviceProfile.dlna_4k(),
+            false,
+        )?
+        assert dlna_stream.source_id == "stremio-main"
+        assert dlna_stream.provider == .StremioAddon
+        assert dlna_stream.url == "https://cdn.stremio.test/s05e03_4k.mkv"
+        assert dlna_stream.video_file.size == 8_400_000_000u64
+        assert dlna_stream.mime == "video/x-matroska"
+        assert dlna_stream.subtitles.len() == 1
+        let item = to_media_item(dlna_stream, "Breaking Bad S05E03", false)
+        assert item.subtitles[0].format == "vtt"
+        assert item.subtitles[0].language == "en"
+
+        // AirPlay disallows MKV & prefers MP4 -> picks the 1080p MP4 stream instead.
+        let ap_stream = resolve_from_source(
+            stremio_source(),
+            [],
+            "tt0903747",
+            .Series,
+            .Some(bs_core.Episode { season: 5, episode: 3 }),
+            bs_core.DeviceProfile.airplay(),
+            false,
+        )?
+        assert ap_stream.url == "https://cdn.stremio.test/s05e03_1080.mp4"
+        assert ap_stream.mime == "video/mp4"
+    }
+}
+
+test "resolve_prioritized respects priority order, skips disabled sources, and falls through cleanly" {
+    let h = "ffffffffffffffffffffffffffffffffffffffff"
+    let rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "The.Matrix.1999.2160p.UHD.BluRay.x265-GRP",
+            info_hash: h.clone(),
+            magnet: bs_core.build_magnet(h, "The.Matrix.1999"),
+            seeders: 250u32,
+            span: .Some(.Film),
+            quality: bs_core.parse_quality("The.Matrix.1999.2160p.UHD.BluRay.x265-GRP"),
+        },
+    ]
+
+    let disabled_pm = DebridSource {
+        id: "pm-disabled",
+        provider: .Premiumize,
+        api_key: "disabled_key",
+        endpoint_url: "https://disabled.example/api",
+        enabled: false,
+    }
+    let primary_pm = DebridSource {
+        id: "pm-primary",
+        provider: .Premiumize,
+        api_key: "pm_key",
+        endpoint_url: "https://pm.example/api",
+    }
+    let broken_tb = DebridSource {
+        id: "tb-down",
+        provider: .TorBox,
+        api_key: "tb_key",
+        endpoint_url: "https://tb.example/v1/api",
+    }
+    let backup_stremio = DebridSource {
+        id: "stremio-fallback",
+        provider: .StremioAddon,
+        endpoint_url: "https://addon.example/manifest.json",
+    }
+
+    let pm_uncached = r#"{"status":"success","response":[false],"filename":[null],"filesize":[null]}"#
+    let stremio_hit = """
+    {
+      "streams": [
+        {
+          "name": "Fallback 4K",
+          "url": "https://cdn.fallback.test/matrix.mp4",
+          "behaviorHints": {"filename": "The.Matrix.1999.2160p.mp4", "videoSize": 12000000000}
+        }
+      ]
+    }
+    """
+
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, pm_uncached))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/api/torrents/checkcached" }, 503u16, "unavailable"))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/stream/movie/tt0133093.json" }, 200u16, stremio_hit))
+
+    provide { http.Client.Stub(move stub1) } {
+        let sources: Vec<DebridSource> = [
+            disabled_pm.clone(),
+            primary_pm.clone(),
+            broken_tb.clone(),
+            backup_stremio,
+        ]
+        let stream = resolve_prioritized(
+            sources,
+            rels,
+            "tt0133093",
+            .Film,
+            .None,
+            bs_core.DeviceProfile.dlna_4k(),
+            true,
+        )?
+        // Must have skipped disabled source, tried pm-primary (uncached), tried tb-down (503),
+        // and succeeded on stremio-fallback WITHOUT prematurely queuing on pm-primary!
+        assert stream.source_id == "stremio-fallback"
+        assert stream.provider == .StremioAddon
+        assert stream.url == "https://cdn.fallback.test/matrix.mp4"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        for r in reqs {
+            assert !r.url.contains("disabled.example")
+            assert !r.url.contains("/transfer/create")
+        }
+
+        // Empty or all-disabled source list fails cleanly.
+        let none_enabled = try {
+            resolve_prioritized([disabled_pm], rels, "tt0133093", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert none_enabled is .Err(.InvalidInput(_))
+    }
+
+    // When ALL enabled sources miss cache and queue_if_uncached == true, queue on highest-priority transfer-capable source.
+    let tb_uncached = r#"{"success": true, "data": []}"#
+    let pm_create = r#"{"status": "success", "id": "pm_q_99"}"#
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, pm_uncached))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/api/torrents/checkcached" }, 200u16, tb_uncached))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/create" }, 200u16, pm_create))
+
+    provide { http.Client.Stub(move stub2) } {
+        let r = try {
+            resolve_prioritized(
+                [primary_pm, broken_tb],
+                rels,
+                "tt0133093",
+                .Film,
+                .None,
+                bs_core.DeviceProfile.dlna_4k(),
+                true,
+            )?
+        }
+        match r {
+            .Err(.NotCached(msg)) => assert msg.contains("pm_q_99"),
+            _ => assert false,
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[2].url.contains("pm.example/api/transfer/create")
+    }
+}
+test "provider auth error mapping, queue_if_uncached on TorBox & AllDebrid, and Stremio edge cases" {
+    let h = "1212121212121212121212121212121212121212"
+    let rels: Vec<bs_core.Release> = [
+        bs_core.Release {
+            name: "Rare.Movie.2025.1080p.WEB-DL.x264-GRP",
+            info_hash: h.clone(),
+            magnet: bs_core.build_magnet(h, "Rare.Movie.2025"),
+            seeders: 15u32,
+            span: .Some(.Film),
+        },
+    ]
+
+    // 1. TorBox auth failure + queue_if_uncached
+    let tb_auth_err = r#"{"success":false,"error":"AUTH_ERROR","detail":"Invalid token"}"#
+    let tb_empty = r#"{"success":true,"data":[]}"#
+    let tb_queued = r#"{"success":true,"data":{"torrent_id":555}}"#
+    let stub_tb = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/api/user/me" }, 401u16, tb_auth_err))
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/api/torrents/checkcached" }, 200u16, tb_empty))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/v1/api/torrents/createtorrent" }, 200u16, tb_queued))
+
+    provide { http.Client.Stub(move stub_tb) } {
+        let auth_r = try { verify_account(tb_source())? }
+        assert auth_r is .Err(.Auth(_))
+
+        let q_r = try {
+            resolve_from_source(tb_source(), rels, "tt9999999", .Film, .None, bs_core.DeviceProfile.dlna_4k(), true)?
+        }
+        match q_r {
+            .Err(.NotCached(msg)) => assert msg.contains("555"),
+            _ => assert false,
+        }
+    }
+
+    // 2. Real-Debrid 401 bad_token -> .Auth
+    let rd_auth_err = r#"{"error":"bad_token","error_code":8}"#
+    let stub_rd = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/rest/1.0/user" }, 401u16, rd_auth_err))
+    provide { http.Client.Stub(move stub_rd) } {
+        let r = try { verify_account(rd_source())? }
+        assert r is .Err(.Auth(_))
+    }
+
+    // 3. AllDebrid queue_if_uncached retains upload (does not delete)
+    let ad_uncached = r#"{"status":"success","data":{"magnets":[{"id":88001,"name":"Rare.Movie","ready":false}]}}"#
+    let stub_ad = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Target { target: "/v4/magnet/upload?agent=bloodstream" }, 200u16, ad_uncached))
+    provide { http.Client.Stub(move stub_ad) } {
+        let r = try {
+            resolve_from_source(ad_source(), rels, "tt9999999", .Film, .None, bs_core.DeviceProfile.dlna_4k(), true)?
+        }
+        match r {
+            .Err(.NotCached(msg)) => assert msg.contains("88001"),
+            _ => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+
+    // 4. StremioAddon movie resolution, empty streams -> NotFound, missing IMDb ID -> InvalidInput
+    let movie_empty = r#"{"streams":[]}"#
+    let stub_st = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Exact { path: "/cfg/stream/movie/tt0000000.json" }, 200u16, movie_empty))
+    provide { http.Client.Stub(move stub_st) } {
+        let r_empty = try {
+            resolve_from_source(stremio_source(), [], "tt0000000", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert r_empty is .Err(.NotFound(_))
+
+        let r_no_id = try {
+            resolve_from_source(stremio_source(), [], "", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert r_no_id is .Err(.InvalidInput(_))
+
+        let r_cc = try { check_cache(stremio_source(), [h])? }
+        assert r_cc is .Err(.Unsupported(_))
+    }
+
+    // 5. JSON round-trip on DebridSource and AccountStatus
+    let src = DebridSource {
+        id: "rd-1",
+        provider: .RealDebrid,
+        label: "Primary RD",
+        api_key: "tok",
+        endpoint_url: "https://api.real-debrid.com/rest/1.0",
+        enabled: true,
+    }
+    let decoded_src = std.json.decode<DebridSource>(std.json.encode(src))?
+    assert decoded_src == src
+
+    let acct = AccountStatus {
+        provider: .TorBox,
+        label: "TB",
+        active: true,
+        username: "u@example.test",
+        expires_at_unix: 1_800_000_000i64,
+        space_used_pct: 12.5,
+        fair_use_pct: 3.0,
+        detail: "plan=pro",
+    }
+    let decoded_acct = std.json.decode<AccountStatus>(std.json.encode(acct))?
+    assert decoded_acct == acct
+}

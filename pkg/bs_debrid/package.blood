@@ -1,7 +1,8 @@
-/// `bs_premiumize`: Premiumize.me cloud debrid API client (cache check, directdl,
-/// transfer create/list/delete) and end-to-end cached torrent-to-stream resolver.
+/// `bs_debrid`: multi-provider debrid and Stremio addon client (Premiumize.me, TorBox,
+/// Real-Debrid, AllDebrid, and Stremio stream addons) with unified stream resolution
+/// and prioritized multi-source failover.
 Package {
-    name: "bs_premiumize"
+    name: "bs_debrid"
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
