@@ -23,6 +23,19 @@ pub struct ProxySubtitleRef {
     pub label: str
 }
 
+/// Shaping rules applied to multi-variant HLS master playlists (e.g. YouTube `VISIONOS`).
+@derive(Eq, Show, Copy)
+pub struct HlsMasterOptions {
+    pub h264_only: bool = false
+    pub min_height: u64 = 0
+    pub max_height: u64 = 0
+    pub sort_highest_first: bool = false
+}
+
+pub fn HlsMasterOptions.is_active(options: HlsMasterOptions) -> bool {
+    options.h264_only || options.min_height > 0 || options.max_height > 0 || options.sort_highest_first
+}
+
 /// Registered upstream media or subtitle target.
 @derive(Eq, Show)
 pub struct ProxyEntry {
@@ -34,8 +47,20 @@ pub struct ProxyEntry {
     pub is_subtitle: bool = false
     pub convert_srt_to_vtt: bool = false
     pub filter_hls_h264: bool = false
+    pub hls_min_height: u64 = 0
+    pub hls_max_height: u64 = 0
+    pub hls_sort_highest_first: bool = false
     pub remux_hls: bool = false
     pub remux_subtitles: Vec<ProxySubtitleRef> = []
+}
+
+pub fn ProxyEntry.hls_options(entry: ProxyEntry) -> HlsMasterOptions {
+    HlsMasterOptions {
+        h264_only: entry.filter_hls_h264,
+        min_height: entry.hls_min_height,
+        max_height: entry.hls_max_height,
+        sort_highest_first: entry.hls_sort_highest_first,
+    }
 }
 
 /// Parsed incoming proxy route.
@@ -139,6 +164,238 @@ pub fn ProxyRegistry.register_subtitle(
     "$base/bloodstream/sub/$token/${bs_core.url_encode_component(base_name)}"
 }
 
+priv struct HlsVariant {
+    inf_line: str
+    uri_line: str
+    height: u64
+    bandwidth: u64
+    is_vp9_or_av1: bool
+    audio_group: str
+}
+
+priv fn find_hls_attr_value(line: str, key: str) -> Option<str> {
+    let search_from: u64 = 0
+    while search_from < line.len() {
+        let pos = match (try line.find_from(key, search_from)) {
+            .Ok(i) => i,
+            .Err(_) => return .None,
+        }
+        let boundary_ok = if pos == 0 {
+            true
+        } else {
+            let prev = line.byte(pos - 1)
+            prev == ',' || prev == ':' || prev == ' ' || prev == '\t'
+        }
+        let vstart = pos + key.len()
+        if boundary_ok {
+            let vend = vstart
+            while vend < line.len() && line.byte(vend) != ',' {
+                vend += 1
+            }
+            return .Some(line[vstart..vend].clone())
+        }
+        search_from = vstart
+    }
+    .None
+}
+
+priv fn parse_hls_uint(raw: str) -> u64 {
+    let trimmed = bs_core.trim_ascii(raw)
+    if trimmed.is_empty() { return 0 }
+    let val: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { break }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    val
+}
+
+priv fn parse_hls_quoted_attr(line: str, key: str) -> str {
+    let needle = "$key\""
+    let .Some(rest) = find_hls_attr_value(line, needle) else { return "" }
+    match (try rest.find("\"")) {
+        .Ok(end_q) => rest[0..end_q].clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn parse_hls_resolution_height(line: str) -> u64 {
+    let .Some(res_s) = find_hls_attr_value(line, "RESOLUTION=") else { return 0 }
+    let lower = bs_core.ascii_lower(bs_core.trim_ascii(res_s))
+    match bs_core.split_byte(lower, 'x') {
+        .Some(pair) => parse_hls_uint(pair.1),
+        .None => 0,
+    }
+}
+
+priv fn sort_hls_variants_desc(mut items: Vec<HlsVariant>) -> bool {
+    let n = items.len()
+    let swapped = false
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a = items[j - 1]
+            let b = items[j]
+            let should_swap = b.height > a.height || (b.height == a.height && b.bandwidth > a.bandwidth)
+            if !should_swap { break }
+            let tmp = items[j - 1].clone()
+            items[j - 1] = items[j].clone()
+            items[j] = tmp
+            swapped = true
+            j -= 1
+        }
+        i += 1
+    }
+    swapped
+}
+
+/// Shapes a multi-variant HLS master playlist (such as YouTube's `VISIONOS` manifest):
+/// optionally strips VP9/AV1 (for DLNA TVs), applies fail-safe resolution floor/ceiling
+/// bounds (never emptying all variants), sorts variants highest-first so ABR starts sharp,
+/// and prunes unreferenced `TYPE=AUDIO` `#EXT-X-MEDIA` groups.
+pub fn shape_hls_master(raw: str, options: HlsMasterOptions) -> str {
+    if !options.is_active() {
+        return raw.clone()
+    }
+    let raw_lines = raw.split("\n")
+    let header_lines: Vec<str> = []
+    let media_lines: Vec<str> = []
+    let variants: Vec<HlsVariant> = []
+    let pending_inf: Option<str> = .None
+
+    for raw_line in raw_lines {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        if pending_inf is .Some(inf) {
+            if line.trim().is_empty() {
+                continue
+            }
+            if line.starts_with("#") {
+                header_lines.push(inf.clone())
+                pending_inf = .None
+            } else {
+                let lower = bs_core.ascii_lower(inf)
+                let bw = match find_hls_attr_value(inf, "BANDWIDTH=") {
+                    .Some(s) => parse_hls_uint(s),
+                    .None => 0,
+                }
+                variants.push(HlsVariant {
+                    inf_line: inf.clone(),
+                    uri_line: line,
+                    height: parse_hls_resolution_height(inf),
+                    bandwidth: bw,
+                    is_vp9_or_av1: lower.contains("vp09") || lower.contains("vp9") || lower.contains("av01"),
+                    audio_group: parse_hls_quoted_attr(inf, "AUDIO="),
+                })
+                pending_inf = .None
+                continue
+            }
+        }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            pending_inf = .Some(line)
+        } else if line.starts_with("#EXT-X-MEDIA:") {
+            media_lines.push(line)
+        } else {
+            header_lines.push(line)
+        }
+    }
+    if pending_inf is .Some(dangling) {
+        header_lines.push(dangling.clone())
+    }
+    if variants.is_empty() {
+        return raw.clone()
+    }
+
+    let changed = false
+    let kept = variants
+    if options.h264_only {
+        let filtered: Vec<HlsVariant> = []
+        for v in kept {
+            if !v.is_vp9_or_av1 { filtered.push(v.clone()) }
+        }
+        if !filtered.is_empty() && filtered.len() < kept.len() {
+            kept = filtered
+            changed = true
+        }
+    }
+    if options.max_height > 0 {
+        let filtered: Vec<HlsVariant> = []
+        for v in kept {
+            if v.height == 0 || v.height <= options.max_height { filtered.push(v.clone()) }
+        }
+        if !filtered.is_empty() && filtered.len() < kept.len() {
+            kept = filtered
+            changed = true
+        }
+    }
+    if options.min_height > 0 {
+        let filtered: Vec<HlsVariant> = []
+        for v in kept {
+            if v.height == 0 || v.height >= options.min_height { filtered.push(v.clone()) }
+        }
+        if !filtered.is_empty() && filtered.len() < kept.len() {
+            kept = filtered
+            changed = true
+        }
+    }
+    if options.sort_highest_first {
+        if sort_hls_variants_desc(mut kept) {
+            changed = true
+        }
+    }
+    if !changed {
+        return raw.clone()
+    }
+
+    // Prune unused TYPE=AUDIO renditions only when every kept variant declares AUDIO="...".
+    let all_have_audio = true
+    let kept_audio_groups: Vec<str> = []
+    for v in kept {
+        if v.audio_group.is_empty() {
+            all_have_audio = false
+            break
+        }
+        if !kept_audio_groups.contains(v.audio_group) {
+            kept_audio_groups.push(v.audio_group.clone())
+        }
+    }
+    let kept_media: Vec<str> = []
+    if all_have_audio && !kept_audio_groups.is_empty() {
+        let kept_any_audio = false
+        for ml in media_lines {
+            if ml.contains("TYPE=AUDIO") {
+                let gid = parse_hls_quoted_attr(ml, "GROUP-ID=")
+                if !gid.is_empty() && !kept_audio_groups.contains(gid) {
+                    continue
+                }
+                kept_any_audio = true
+            }
+            kept_media.push(ml.clone())
+        }
+        if !kept_any_audio {
+            kept_media = media_lines
+        }
+    } else {
+        kept_media = media_lines
+    }
+
+    let out: Vec<str> = []
+    for h in header_lines {
+        if !h.is_empty() { out.push(h.clone()) }
+    }
+    for ml in kept_media { out.push(ml.clone()) }
+    for v in kept {
+        out.push(v.inf_line.clone())
+        out.push(v.uri_line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
 /// Filters a multi-variant HLS master playlist (such as YouTube's `VISIONOS` manifest)
 /// to strip VP9 (`vp09`/`vp9`) and AV1 (`av01`) video variants while keeping `#EXT-X-MEDIA`
 /// audio/subtitle groups and H.264/HEVC (`avc1`/`hvc1`) streams.
@@ -147,44 +404,16 @@ pub fn ProxyRegistry.register_subtitle(
 /// ABR steps up from initial H.264 to 4K VP9 variants inside HLS. If filtering would drop
 /// every `#EXT-X-STREAM-INF` variant, returns `raw` unchanged.
 pub fn filter_hls_master_h264(raw: str) -> str {
-    let lines = raw.split("\n")
-    let out: Vec<str> = []
-    let skip_next = false
-    let kept_variants: u64 = 0
-    for raw_line in lines {
-        let line = if raw_line.ends_with("\r") {
-            raw_line[0..raw_line.len() - 1].clone()
-        } else {
-            raw_line.clone()
-        }
-        if skip_next {
-            skip_next = false
-            continue
-        }
-        if line.starts_with("#EXT-X-STREAM-INF:") {
-            let lower = bs_core.ascii_lower(line)
-            if lower.contains("vp09") || lower.contains("vp9") || lower.contains("av01") {
-                skip_next = true
-                continue
-            }
-            kept_variants += 1
-        }
-        out.push(line)
-    }
-    if kept_variants == 0 {
-        return raw.clone()
-    }
-    std.text.join(out, "\n")
+    shape_hls_master(raw, HlsMasterOptions { h264_only: true })
 }
 
-/// Registers an upstream HLS master playlist so the proxy serves an H.264-compatible
-/// (non-VP9/AV1) master playlist at `base_lan_url` while keeping all media segments
-/// streaming directly from upstream CDN URLs.
-pub fn ProxyRegistry.register_hls_h264(
+/// Registers an upstream HLS master playlist with explicit variant-shaping options.
+pub fn ProxyRegistry.register_hls_tuned(
     reg: ProxyRegistry,
     upstream_url: str,
     filename: str,
     base_lan_url: str,
+    options: HlsMasterOptions,
 ) -> str {
     let clean_name = if filename.is_empty() { "stream.m3u8" } else { bs_core.basename(filename) }
     let token = reg.state.with { mut st =>
@@ -198,12 +427,32 @@ pub fn ProxyRegistry.register_hls_h264(
             size_bytes: 0,
             is_subtitle: false,
             convert_srt_to_vtt: false,
-            filter_hls_h264: true,
+            filter_hls_h264: options.h264_only,
+            hls_min_height: options.min_height,
+            hls_max_height: options.max_height,
+            hls_sort_highest_first: options.sort_highest_first,
         })
         tok
     }
     let base = strip_trailing_slash(base_lan_url)
     "$base/bloodstream/media/$token/${bs_core.url_encode_component(clean_name)}"
+}
+
+/// Registers an upstream HLS master playlist so the proxy serves an H.264-compatible
+/// (non-VP9/AV1) master playlist at `base_lan_url` while keeping all media segments
+/// streaming directly from upstream CDN URLs.
+pub fn ProxyRegistry.register_hls_h264(
+    reg: ProxyRegistry,
+    upstream_url: str,
+    filename: str,
+    base_lan_url: str,
+) -> str {
+    reg.register_hls_tuned(
+        upstream_url,
+        filename,
+        base_lan_url,
+        HlsMasterOptions { h264_only: true },
+    )
 }
 
 /// Registers an upstream MKV/MP4 video stream for on-the-fly pure-Blood HLS VOD fMP4 remuxing
@@ -501,7 +750,7 @@ pub fn handle_request(reg: ProxyRegistry, req: http.Request) -> http.Response ne
     if entry.is_subtitle {
         return serve_subtitle(entry, method)
     }
-    if entry.filter_hls_h264 {
+    if entry.hls_options().is_active() {
         return serve_filtered_hls(entry, method)
     }
     serve_media(entry, method, req.header("Range"))
@@ -546,7 +795,7 @@ priv fn serve_filtered_hls(entry: ProxyEntry, method: http.Method) -> http.Respo
     let raw_text = resp.text() catch {
         err => return http.Response.text(502u16, "upstream HLS manifest not valid UTF-8: $err")
     }
-    let body = filter_hls_master_h264(raw_text)
+    let body = shape_hls_master(raw_text, entry.hls_options())
     let out = if method == .Head {
         http.Response.empty(200u16)
             .with_header("Content-Length", "${body.len()}")
