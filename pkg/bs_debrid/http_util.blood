@@ -317,14 +317,15 @@ priv fn make_resolved_stream(
     subtitles: Vec<bs_core.TorrentFile>,
     cached: bool,
 ) -> Option<ResolvedStream> {
-    let url = if !video_file.link.is_empty() {
+    let raw_url = if !video_file.link.is_empty() {
         video_file.link.clone()
     } else {
         video_file.stream_link.clone()
     }
-    if url.is_empty() { return .None }
-    let stream_url: Option<str> = if !video_file.stream_link.is_empty() && video_file.stream_link != url {
-        .Some(video_file.stream_link.clone())
+    if raw_url.is_empty() { return .None }
+    let url = bs_core.http_compat_url(raw_url)
+    let stream_url: Option<str> = if !video_file.stream_link.is_empty() && !video_file.link.is_empty() && video_file.stream_link != video_file.link {
+        .Some(bs_core.http_compat_url(video_file.stream_link))
     } else {
         .None
     }

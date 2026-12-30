@@ -389,6 +389,36 @@ pub fn build_magnet(info_hash: str, display_name: str) -> str {
     }
 }
 
+/// Rewrites signed OVH EnergyCDN URLs (`*.energycdn.com`, Premiumize's download CDN)
+/// from `https://` to `http://`. That CDN only negotiates TLS 1.2 while Blood's HTTP client
+/// implements TLS 1.3, and port 80 serves the exact same short-lived signed path with
+/// byte-range support. All other URLs are returned unchanged.
+pub fn http_compat_url(url: str) -> str {
+    if url.len() <= 8u64 {
+        return url.clone()
+    }
+    let head = url[0u64..8u64].clone()
+    if bs_core.ascii_lower(head) != "https://" {
+        return url.clone()
+    }
+    let rest = url[8u64..url.len()].clone()
+    let host_end = match bs_core.split_byte(rest, '/') {
+        .Some(p) => p.0.len(),
+        .None => rest.len(),
+    }
+    let host_port = rest[0u64..host_end].clone()
+    let host = match bs_core.split_byte(host_port, ':') {
+        .Some(p) => p.0.clone(),
+        .None => host_port.clone(),
+    }
+    let lower_host = bs_core.ascii_lower(host)
+    if lower_host == "energycdn.com" || lower_host.ends_with(".energycdn.com") {
+        "http://${rest}"
+    } else {
+        url.clone()
+    }
+}
+
 /// RFC 3986 percent-encoding for a URL query value or path segment.
 pub fn url_encode_component(s: str) -> str {
     let hex_chars: [u8; 16] = [

@@ -104,12 +104,13 @@ pub fn ProxyRegistry.register_media(
     base_lan_url: str,
 ) -> str {
     let clean_name = if filename.is_empty() { "video.mp4" } else { bs_core.basename(filename) }
+    let safe_url = bs_core.http_compat_url(upstream_url)
     let token = reg.state.with { mut st =>
         st.counter += 1
         let tok = "m${st.counter}"
         st.entries.insert(tok.clone(), ProxyEntry {
             token: tok.clone(),
-            upstream_url: upstream_url.clone(),
+            upstream_url: safe_url,
             filename: clean_name.clone(),
             content_type: content_type.clone(),
             size_bytes,
@@ -146,12 +147,13 @@ pub fn ProxyRegistry.register_subtitle(
     } else {
         "application/x-subrip; charset=utf-8"
     }
+    let safe_url = bs_core.http_compat_url(upstream_url)
     let token = reg.state.with { mut st =>
         st.counter += 1
         let tok = "s${st.counter}"
         st.entries.insert(tok.clone(), ProxyEntry {
             token: tok.clone(),
-            upstream_url: upstream_url.clone(),
+            upstream_url: safe_url,
             filename: base_name.clone(),
             content_type: ct.clone(),
             size_bytes: 0,
@@ -421,7 +423,7 @@ pub fn ProxyRegistry.register_hls_tuned(
         let tok = "m${st.counter}"
         st.entries.insert(tok.clone(), ProxyEntry {
             token: tok.clone(),
-            upstream_url: upstream_url.clone(),
+            upstream_url: bs_core.http_compat_url(upstream_url),
             filename: clean_name.clone(),
             content_type: "application/x-mpegURL",
             size_bytes: 0,
@@ -472,7 +474,7 @@ pub fn ProxyRegistry.register_remux_hls(
         let tok = "r${st.counter}"
         st.entries.insert(tok.clone(), ProxyEntry {
             token: tok.clone(),
-            upstream_url: upstream_url.clone(),
+            upstream_url: bs_core.http_compat_url(upstream_url),
             filename: clean_name.clone(),
             content_type: content_type.clone(),
             size_bytes,
