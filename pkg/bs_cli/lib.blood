@@ -1257,6 +1257,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         allow_private_ips: true,
     }
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(fetch_cfg),
     } {

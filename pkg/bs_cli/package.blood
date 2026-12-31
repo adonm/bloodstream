@@ -15,5 +15,6 @@ Package {
         Dep { name: "bs_airplay", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "bloodstream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }
