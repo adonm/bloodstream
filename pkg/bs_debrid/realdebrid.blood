@@ -224,11 +224,9 @@ pub fn realdebrid_resolve(
     queue_if_uncached: bool = false,
 ) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
     let _ = validated_base_and_key(source)?
-    if candidates.is_empty() {
-        fail .NotFound("no candidate releases to resolve on Real-Debrid")
-    }
+    let allowed = filter_allowed_releases(candidates, profile, "Real-Debrid")?
 
-    let ranked = bs_core.rank_releases(candidates, target_episode, profile)
+    let ranked = bs_core.rank_releases(allowed, target_episode, profile)
     let attempts: u64 = 0
     let last_err: Option<bs_core.StreamError> = .None
     let queued_id = ""

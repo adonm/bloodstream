@@ -111,7 +111,7 @@ pub fn resolve_audio_prioritized(
     }
     let last_err: Option<bs_core.StreamError> = .None
     for src in enabled {
-        let res = try { resolve_audio_from_source(src, candidates.clone(), queue_if_uncached)? }
+        let res = try { resolve_audio_from_source(src, candidates, queue_if_uncached)? }
         match res {
             .Ok(audio) => return audio,
             .Err(err) => {

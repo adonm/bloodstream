@@ -141,8 +141,126 @@ test "rank_releases prefers cached non-cam matching episodes and deduplicates ha
         },
     ]
     let ranked = rank_releases(rels, .Some(Episode { season: 5, episode: 3 }), DeviceProfile.dlna_4k())
-    assert ranked.len() == 2
+    assert ranked.len() == 1
     assert ranked[0].info_hash == hash_b
+
+    let allow_profile = DeviceProfile.dlna_4k()
+    allow_profile.allow_cam = true
+    let ranked_with_cam = rank_releases(rels, .Some(Episode { season: 5, episode: 3 }), allow_profile)
+    assert ranked_with_cam.len() == 2
+    assert ranked_with_cam[0].info_hash == hash_b
+    assert ranked_with_cam[1].quality.cam
+}
+
+test "parse_quality detects split CAM/TS/TC/SCR/HC tags without false positives" {
+    let cam_samples: Vec<str> = [
+        "Movie.2026.1080p.HD-TS.x264-GRP",
+        "Movie.2026.1080p.HD.TC.AAC",
+        "Movie.2026.1080p.HD-CAM.x264",
+        "Movie.2026.1080p.HQ.TS.x264",
+        "Movie.2026.1080p.HQCAM.x264",
+        "Movie.2026.1080p.TS.V2.x264-GRP.mkv",
+        "Movie.2026.720p.TC.x264.mp4",
+        "Movie.2026.DVDScr.x264",
+        "Movie.2026.1080p.BDSCR.x264",
+        "Movie.2026.1080p.SCREENER.x264",
+        "Movie.2026.1080p.SCR.x264",
+        "Movie.2026.PreDVD.720p.x264",
+        "Movie.2026.PPVRip.x264",
+        "Movie.2026.R5.LINE.XviD",
+        "Movie.2026.TSRip.x264",
+        "Movie.2026.1080p.KORSUB.HDRip.x264",
+        "Movie.2026.1080p.HC.WEBRip.x264",
+        "Movie.2026.WEB-SCR.x264",
+        "Madame.Web.2024.1080p.TS.x264.mkv",
+        "CAM 1080p",
+    ]
+    for sample in cam_samples {
+        let q = parse_quality(sample)
+        assert q.cam
+    }
+
+    let clean_samples: Vec<str> = [
+        "Show.S01E01.1080p.WEB-DL.H264.ts",
+        "Show.S01E01.1080i.HDTV.MPEG2.TS-GRP.mkv",
+        "Cam.2018.1080p.WEB-DL.x264-GRP.mkv",
+        "Madame.Web.2024.2160p.WEB-DL.DDP5.1.HEVC.mkv",
+        "UFC.300.PPV.1080p.WEB-DL.x264.mkv",
+        "Show.S05E03.1080p.WEB.H264-GRP.mkv",
+    ]
+    for sample in clean_samples {
+        let q = parse_quality(sample)
+        assert !q.cam
+    }
+
+    let dlna = DeviceProfile.dlna_4k()
+    assert !dlna.supports_quality(parse_quality("Movie.2026.1080p.HD-TS.x264"))
+    let dlna_cam = DeviceProfile.dlna_4k()
+    dlna_cam.allow_cam = true
+    assert dlna_cam.supports_quality(parse_quality("Movie.2026.1080p.HD-TS.x264"))
+}
+
+test "parse_quality source tiers format and rank BluRay > WEB-DL > WEBRip > HDTV > DVD > untagged" {
+    let q_remux = parse_quality("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.DV.HDR10Plus-FGT")
+    assert q_remux.source == .Some(.BluRay)
+    assert format_quality(q_remux) == "2160p bluray hevc hdr remux"
+    assert parse_quality("Movie.2024.1080p.Blu-Ray.x264").source == .Some(.BluRay)
+    assert parse_quality("Movie.2024.1080p.WEB-DL.x264").source == .Some(.WebDl)
+    assert parse_quality("Show.S05E03.1080p.WEB.H264-GRP").source == .Some(.WebDl)
+    assert parse_quality("Movie.2024.1080p.WEBRip.x264").source == .Some(.WebRip)
+    assert parse_quality("Show.S01E01.1080p.HDTV.x264").source == .Some(.Hdtv)
+    assert parse_quality("Movie.2005.DVDRip.x264").source == .Some(.Dvd)
+    assert parse_quality("Movie.2024.1080p.x264").source == .None
+
+    let rels: Vec<Release> = [
+        Release {
+            name: "Movie.2024.1080p.x264-UNTAGGED",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "",
+            seeders: 500,
+            quality: parse_quality("Movie.2024.1080p.x264-UNTAGGED"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.HDTV.x264-GRP",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.HDTV.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.WEBRip.x264-GRP",
+            info_hash: "3333333333333333333333333333333333333333",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.WEBRip.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.WEB-DL.x264-GRP",
+            info_hash: "4444444444444444444444444444444444444444",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.WEB-DL.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.BluRay.x264-GRP",
+            info_hash: "5555555555555555555555555555555555555555",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.BluRay.x264-GRP"),
+            cached: .Some(true),
+        },
+    ]
+    let ranked = rank_releases(rels, .None, DeviceProfile.dlna_4k())
+    assert ranked.len() == 5
+    assert ranked[0].quality.source == .Some(.BluRay)
+    assert ranked[1].quality.source == .Some(.WebDl)
+    assert ranked[2].quality.source == .Some(.WebRip)
+    assert ranked[3].quality.source == .Some(.Hdtv)
+    assert ranked[4].quality.source == .None
 }
 
 test "extract_info_hash handles hex and base32 magnet links" {

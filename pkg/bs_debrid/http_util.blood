@@ -375,3 +375,28 @@ priv fn strip_url_query_part(url: str) -> str {
         .Err(_) => url.clone(),
     }
 }
+
+/// Filters out camrip releases when `!profile.allow_cam`, failing with a clear `.NotFound`
+/// error when candidates are empty or contain only camrips.
+priv fn filter_allowed_releases(
+    candidates: Vec<bs_core.Release>,
+    profile: bs_core.DeviceProfile,
+    provider_label: str,
+) -> Vec<bs_core.Release> fails { bs_core.StreamError } {
+    if candidates.is_empty() {
+        fail .NotFound("no candidate releases to resolve on $provider_label")
+    }
+    if profile.allow_cam {
+        return candidates.clone()
+    }
+    let kept: Vec<bs_core.Release> = []
+    for rel in candidates {
+        if !rel.quality.cam {
+            kept.push(rel.clone())
+        }
+    }
+    if kept.is_empty() {
+        fail .NotFound("only camrip/telesync releases found on $provider_label (camrips are disabled)")
+    }
+    kept
+}

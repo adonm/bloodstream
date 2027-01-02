@@ -160,6 +160,7 @@ pub fn stremio_resolve(
 
     let best_stream: Option<ResolvedStream> = .None
     let best_score: i64 = -1_000_000
+    let skipped_cam: u64 = 0
     let span: bs_core.Span = match target_episode {
         .Some(ep) => .Episode(ep),
         .None => .Film,
@@ -214,8 +215,13 @@ pub fn stremio_resolve(
             video_path.clone()
         }
 
-        let combined_meta = "${hint_filename} ${name} ${meta_desc}".replace("\n", " ")
+        let clean_hint = bs_core.strip_media_extension(hint_filename)
+        let combined_meta = "${clean_hint} ${name} ${meta_desc}".replace("\n", " ")
         let quality = bs_core.parse_quality(combined_meta)
+        if !profile.allow_cam && quality.cam {
+            skipped_cam += 1
+            continue
+        }
         let rel = bs_core.Release {
             name: display_name,
             info_hash: "",
@@ -267,6 +273,10 @@ pub fn stremio_resolve(
 
     match best_stream {
         .Some(s) => s,
-        .None => fail .NotFound("Stremio addon returned no directly playable HTTP streams for $video_id"),
+        .None => if skipped_cam > 0 {
+            fail .NotFound("Stremio addon only returned camrip/telesync streams for $video_id (camrips are disabled)")
+        } else {
+            fail .NotFound("Stremio addon returned no directly playable HTTP streams for $video_id")
+        },
     }
 }

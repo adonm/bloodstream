@@ -338,7 +338,9 @@ pub fn premiumize_resolve_audio(
             annotated[idx].cached = .Some(entries[j].cached)
         }
     }
-    let ranked = bs_core.rank_releases(annotated, .None, bs_core.DeviceProfile.dlna_4k())
+    let audio_profile = bs_core.DeviceProfile.dlna_4k()
+    audio_profile.allow_cam = true
+    let ranked = bs_core.rank_releases(annotated, .None, audio_profile)
     let attempts: u64 = 0
     let last_err: Option<bs_core.StreamError> = .None
     let first_multi: Option<ResolvedAudio> = .None
@@ -416,11 +418,9 @@ pub fn premiumize_resolve_cached(
     queue_if_uncached: bool = false,
 ) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
     let _ = validated_base_and_key(source)?
-    if releases.is_empty() {
-        fail .NotFound("no candidate releases to resolve")
-    }
+    let allowed = filter_allowed_releases(releases, profile, "Premiumize")?
 
-    let unique = bs_core.dedup_releases(releases)
+    let unique = bs_core.dedup_releases(allowed)
     let keys: Vec<str> = []
     let key_indices: Vec<u64> = []
     for i in 0..unique.len() {

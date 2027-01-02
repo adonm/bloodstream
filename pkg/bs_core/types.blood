@@ -238,10 +238,31 @@ pub fn AudioCodec.is_apple_native(c: AudioCodec) -> bool {
     }
 }
 
+/// Release source tier parsed from a release name (ordered lowest to highest quality).
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum ReleaseSource {
+    Dvd,
+    Hdtv,
+    WebRip,
+    WebDl,
+    BluRay,
+}
+
+pub fn ReleaseSource.label(s: ReleaseSource) -> str {
+    match s {
+        .Dvd => "dvd",
+        .Hdtv => "hdtv",
+        .WebRip => "webrip",
+        .WebDl => "web-dl",
+        .BluRay => "bluray",
+    }
+}
+
 /// Quality metadata parsed from a release name.
 @derive(Copy, Eq, Show, std.Json)
 pub struct Quality {
     pub resolution: Option<Resolution> = .None
+    pub source: Option<ReleaseSource> = .None
     pub codec: Option<Codec> = .None
     pub audio: Option<AudioCodec> = .None
     pub hdr: bool = false
@@ -314,6 +335,7 @@ pub struct DeviceProfile {
     pub allow_mkv: bool = true
     pub prefer_mp4: bool = false
     pub allow_dts: bool = true
+    pub allow_cam: bool = false
 }
 
 pub fn DeviceProfile.dlna_4k() -> DeviceProfile {
@@ -378,6 +400,7 @@ pub fn DeviceProfile.youtube_lounge() -> DeviceProfile {
 }
 
 pub fn DeviceProfile.supports_quality(p: DeviceProfile, q: Quality) -> bool {
+    if q.cam && !p.allow_cam { return false }
     if q.codec == .Some(.Hevc) && !p.allow_hevc { return false }
     if q.codec == .Some(.Av1) && !p.allow_av1 { return false }
     if q.codec == .Some(.Vp9) && !p.allow_mkv { return false }

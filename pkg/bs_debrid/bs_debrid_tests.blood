@@ -1136,3 +1136,49 @@ test "Premiumize audio resolution returns ordered chapter files and prefers sing
         assert audio.files[0].link == "https://cdn.pm.test/ch1.mp3"
     }
 }
+test "debrid and Stremio reject camrip-only streams unless allow_cam is enabled" {
+    let cam_hash = "cccccccccccccccccccccccccccccccccccccccc"
+    let cam_rel = bs_core.Release {
+        name: "New.Movie.2026.1080p.HD-TS.x264-GRP",
+        info_hash: cam_hash.clone(),
+        magnet: bs_core.build_magnet(cam_hash, "New Movie HD-TS"),
+        seeders: 400u32,
+        quality: bs_core.parse_quality("New.Movie.2026.1080p.HD-TS.x264-GRP"),
+    }
+    let stremio_cam_json = """
+    {
+      "streams": [
+        {
+          "name": "Addon 1080p HD-TS",
+          "title": "New.Movie.2026.1080p.HD-TS.x264.mp4",
+          "url": "https://cdn.stremio.test/new-movie-hdts.mp4",
+          "behaviorHints": { "filename": "New.Movie.2026.1080p.HD-TS.x264.mp4", "videoSize": 1200000000 }
+        }
+      ]
+    }
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/cfg/stream/movie/tt9999998.json" },
+            200u16,
+            stremio_cam_json,
+        ))
+    provide { http.Client.Stub(move stub) } {
+        let pm_res = try {
+            resolve_from_source(pm_source(), [cam_rel], "tt9999998", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert pm_res is .Err(.NotFound(_))
+
+        let st_res = try {
+            resolve_from_source(stremio_source(), [], "tt9999998", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert st_res is .Err(.NotFound(_))
+
+        let allow = bs_core.DeviceProfile.dlna_4k()
+        allow.allow_cam = true
+        let ok = resolve_from_source(stremio_source(), [], "tt9999998", .Film, .None, allow, false)?
+        assert ok.url == "https://cdn.stremio.test/new-movie-hdts.mp4"
+        assert ok.release.quality.cam
+    }
+}

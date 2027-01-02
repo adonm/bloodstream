@@ -25,25 +25,90 @@ priv fn resolution_of_dimensions(token: str) -> Option<Resolution> {
     .Some(resolution_of_width(w))
 }
 
-/// Parses resolution, codec, HDR, remux, and CAM/TS flags from a release or file name.
+priv fn strip_trailing_video_ext(name: str) -> str {
+    let .Some(pair) = rsplit_byte(name, '.') else { return name.clone() }
+    if pair.0.is_empty() { return name.clone() }
+    match ascii_lower(pair.1) {
+        "mkv" | "mp4" | "m4v" | "webm" | "avi" | "ts" | "m2ts" | "mts" | "mov"
+            | "mpg" | "mpeg" | "wmv" | "flv" | "ogv" | "divx" | "vob" => pair.0,
+        _ => name.clone(),
+    }
+}
+
+priv fn is_web_follow_tag(tag: str) -> bool {
+    match tag {
+        "h264" | "x264" | "h265" | "x265" | "hevc" | "avc" | "av1" | "h"
+            | "ddp" | "ddp5" | "ddp51" | "dd5" | "dd51" | "aac" | "ac3" | "eac3"
+            | "hdr" | "hdr10" | "hdr10plus" | "dv" | "dovi" | "atmos" | "10bit" => true,
+        _ => false,
+    }
+}
+
+/// Parses resolution, source tier, codec, HDR, remux, and CAM/TS/SCR flags from a release or file name.
 pub fn parse_quality(name: str) -> Quality {
-    let tags = tokenize_tags(name)
+    let tags = tokenize_tags(strip_trailing_video_ext(name))
     let q = Quality {}
     let saw_dv = false
     let saw_10bit = false
+    let saw_leading_cam = false
+    let saw_bare_ts_tc = false
+    let saw_bare_r5 = false
+    let saw_hc = false
     for i in 0..tags.len() {
         let tag = tags[i]
         let next = if i + 1 < tags.len() { tags[i + 1] } else { "" }
         let res: Option<Resolution> = .None
+        let source: Option<ReleaseSource> = .None
         let codec: Option<Codec> = .None
         let audio: Option<AudioCodec> = .None
         match tag {
             "2160p" | "4k" | "uhd" => res = .Some(.P2160),
             "1080p" | "1080i" | "fhd" => res = .Some(.P1080),
             "720p" => res = .Some(.P720),
-            "576p" | "576i" | "480p" | "480i" | "360p" | "dvdrip" => res = .Some(.Sd),
+            "576p" | "576i" | "480p" | "480i" | "360p" => res = .Some(.Sd),
+            "dvdrip" => {
+                res = .Some(.Sd)
+                source = .Some(.Dvd)
+            }
             "ultra" => if next == "hd" { res = .Some(.P2160) },
             "full" => if next == "hd" { res = .Some(.P1080) },
+            "bluray" | "bdrip" | "brrip" | "bdmv" => source = .Some(.BluRay),
+            "blu" => if next == "ray" { source = .Some(.BluRay) },
+            "bd" => {
+                if next == "rip" || next == "remux" {
+                    source = .Some(.BluRay)
+                } else if next == "scr" || next == "screener" {
+                    q.cam = true
+                }
+            }
+            "remux" | "bdremux" => {
+                q.remux = true
+                source = .Some(.BluRay)
+            }
+            "webdl" => source = .Some(.WebDl),
+            "webrip" => source = .Some(.WebRip),
+            "web" => {
+                if next == "dl" {
+                    source = .Some(.WebDl)
+                } else if next == "rip" {
+                    source = .Some(.WebRip)
+                } else if next == "scr" || next == "screener" {
+                    q.cam = true
+                } else if q.resolution.is_some() || is_web_follow_tag(next) {
+                    source = .Some(.WebDl)
+                }
+            }
+            "hdtv" | "pdtv" | "hdtvrip" | "dsr" | "dsrip" | "satrip" | "dvb" | "dvbrip" => {
+                source = .Some(.Hdtv)
+            }
+            "dvdr" | "dvd5" | "dvd9" => source = .Some(.Dvd),
+            "dvd" => {
+                if next == "scr" || next == "screener" {
+                    q.cam = true
+                } else if next == "rip" || next == "r" || next == "5" || next == "9" {
+                    source = .Some(.Dvd)
+                }
+            }
             "x265" | "h265" | "hevc" => codec = .Some(.Hevc),
             "x264" | "h264" | "avc" => codec = .Some(.H264),
             "av1" => codec = .Some(.Av1),
@@ -77,11 +142,34 @@ pub fn parse_quality(name: str) -> Quality {
             "hdr" | "hdr10" | "hdr10plus" | "dovi" => q.hdr = true,
             "dolby" => if next == "vision" { q.hdr = true },
             "dv" => saw_dv = true,
-            "remux" | "bdremux" => q.remux = true,
-            "cam" | "camrip" | "hdcam" | "telesync" | "hdts" | "telecine" | "hdtc" | "workprint" => q.cam = true,
+            "hd" | "hq" => {
+                if next == "cam" || next == "ts" || next == "tc" {
+                    q.cam = true
+                }
+            }
+            "cam" | "scr" => {
+                if i > 0 {
+                    q.cam = true
+                } else {
+                    saw_leading_cam = true
+                }
+            }
+            "camrip" | "hdcam" | "hqcam" | "newcam" | "camts" | "telesync" | "tsync" | "hdts"
+                | "hqts" | "tsrip" | "telecine" | "hdtc" | "hqtc" | "workprint" | "screener"
+                | "dvdscr" | "dvdscreener" | "bdscr" | "webscr" | "predvd" | "predvdrip" | "pdvd"
+                | "ppvrip" | "korsub" | "korhc" => q.cam = true,
+            "ts" | "tc" => if i > 0 { saw_bare_ts_tc = true },
+            "r5" | "r6" => if i > 0 { saw_bare_r5 = true },
+            "hc" => if i > 0 { saw_hc = true },
             _ => res = resolution_of_dimensions(tag),
         }
         if q.resolution.is_none() { q.resolution = res }
+        if source is .Some(src) {
+            match q.source {
+                .None => q.source = .Some(src),
+                .Some(prev) => if src > prev { q.source = .Some(src) },
+            }
+        }
         if q.codec.is_none() { q.codec = codec }
         if audio is .Some(ac) {
             // Prefer recording an Apple-native compatibility audio track when a release lists both
@@ -100,13 +188,23 @@ pub fn parse_quality(name: str) -> Quality {
     if saw_10bit && q.codec == .Some(.H264) {
         q.hi10p = true
     }
+    if saw_leading_cam && q.source.is_none() {
+        q.cam = true
+    }
+    if (saw_bare_ts_tc || saw_bare_r5) && q.source.is_none() && !q.remux {
+        q.cam = true
+    }
+    if saw_hc && q.source != .Some(.BluRay) {
+        q.cam = true
+    }
     q
 }
 
-/// Formats `q` as e.g. `"2160p hevc hdr"`.
+/// Formats `q` as e.g. `"2160p bluray hevc hdr"`.
 pub fn format_quality(q: Quality) -> str {
     let parts: Vec<str> = []
     if q.resolution is .Some(r) { parts.push(r.label()) }
+    if q.source is .Some(s) { parts.push(s.label()) }
     if q.codec is .Some(c) { parts.push(c.label()) }
     if q.audio is .Some(a) { parts.push(a.label()) }
     if q.hdr { parts.push("hdr") }
