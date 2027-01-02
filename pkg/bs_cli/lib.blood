@@ -92,6 +92,7 @@ pub enum CliCommand {
         endpoint_url: str = "",
         queue_if_uncached: bool = false,
         timeout_ms: u64 = 10_000,
+        hold_secs: u64 = 0,
     },
     PairAirPlay {
         host: str,
@@ -105,6 +106,14 @@ pub enum CliCommand {
         protocol: Option<bs_core.CastProtocol> = .None,
         creds_path: str = "",
         timeout_ms: u64 = 10_000,
+    },
+    YouTube {
+        action: YouTubeAction,
+    },
+    Remux {
+        input_path: str,
+        output_dir: str,
+        seg_secs: u64 = 6,
     },
 }
 
@@ -121,6 +130,8 @@ pub fn help_text() -> str {
         "  bloodstream resolve <query...> [--protocol dlna|cast|airplay] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>] [--json]",
         "  bloodstream cast <url-or-query> [--to <device>] [--protocol dlna|cast|airplay] [--title <t>] [--sub <url>] [--creds <file>] [--queue] [--provider <p>] [--api-key <key>] [--endpoint <url>]",
         "  bloodstream pair-airplay <host> [--port <p>] [--out <file|->] [--timeout <ms>]",
+        "  bloodstream youtube <login|status|logout|pair <code>|search <q>|feed [home|subscriptions|history|library]|cast <url|id|q>>",
+        "  bloodstream remux <input.mkv|mp4> <out-dir> [--seg-secs <n>]",
         "  bloodstream control <device> <status|pause|resume|stop|seek <secs>|volume <0-100>|mute|unmute> [--protocol dlna|cast|airplay] [--creds <file>]",
         "  bloodstream config <path|show|add-source|remove-source|set-device|clear-device> [...]",
         "  bloodstream --version",
@@ -174,6 +185,12 @@ pub fn parse_args(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     }
     if cmd == "control" {
         return parse_control(args)?
+    }
+    if cmd == "youtube" || cmd == "yt" {
+        return parse_youtube(args)?
+    }
+    if cmd == "remux" {
+        return parse_remux(args)?
     }
     fail .InvalidInput("unknown command '$cmd' (run `bloodstream help` for usage)")
 }
@@ -489,6 +506,7 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     let endpoint_url = ""
     let queue_if_uncached = false
     let timeout_ms: u64 = 10_000
+    let hold_secs: u64 = 0
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -522,6 +540,9 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
         } else if a == "--timeout" {
             timeout_ms = parse_u64_flag(need_arg(args, i, a)?, a)?
             i += 2
+        } else if a == "--hold" {
+            hold_secs = parse_u64_flag(need_arg(args, i, a)?, a)?
+            i += 2
         } else if a.starts_with("--") {
             fail .InvalidInput("unknown flag '$a' for cast")
         } else {
@@ -533,7 +554,7 @@ priv fn parse_cast(args: [str]) -> CliCommand fails { bs_core.StreamError } {
     if target.is_empty() {
         fail .InvalidInput("cast requires a media URL or watch query")
     }
-    .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms }
+    .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms, hold_secs }
 }
 
 priv fn parse_pair_airplay(args: [str]) -> CliCommand fails { bs_core.StreamError } {
@@ -808,6 +829,7 @@ priv fn run_discover(timeout_ms: u64, json: bool) needs { std.sys.Clock, std.sys
                 .Some(f) => "  [${format_airplay_flags(f)}]",
                 .None => "",
             },
+            .YouTubeLounge => "  [youtube-lounge]",
         }
         let model_part = if d.model.is_empty() { "" } else { " (${d.model})" }
         write_stdout("[${d.protocol.label()}] ${d.name}$model_part  ${d.host}:${d.port}$extra\n")?
@@ -885,6 +907,10 @@ priv fn run_info(
             if rs.muted is .Some(m) {
                 write_stdout("  muted:        $m\n")?
             }
+        }
+        .YouTubeLounge => {
+            let online = bs_youtube.check_screen_online(location_url)?
+            write_stdout("YouTube Lounge screen_id=$host  online=$online\n")?
         }
     }
 }
@@ -1069,6 +1095,7 @@ priv fn run_resolve(
         .Dlna => bs_core.DeviceProfile.dlna_4k(),
         .GoogleCast => bs_core.DeviceProfile.chromecast(),
         .AirPlay => bs_core.DeviceProfile.airplay(),
+        .YouTubeLounge => bs_core.DeviceProfile.youtube_lounge(),
     }
     let pb = bloodstream.search_and_resolve(
         query,
@@ -1120,6 +1147,41 @@ priv struct CastArgs {
     endpoint_url: str
     queue_if_uncached: bool
     timeout_ms: u64
+    hold_secs: u64
+}
+
+priv fn hold_cast_session(
+    mut handle: bloodstream.CastHandle,
+    hold_secs: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.Client } fails { bs_core.StreamError } {
+    if hold_secs == 0 { return }
+    let end_ns = std.sys.Clock.now() + hold_secs * 1_000_000_000u64
+    while std.sys.Clock.now() < end_ns {
+        std.sys.Clock.sleep(std.time.millis(1500i64))
+        let _ = try { handle.keepalive()?; true } catch {
+            bs_core.StreamError.InvalidInput(_)
+            | bs_core.StreamError.NotFound(_)
+            | bs_core.StreamError.NotCached(_)
+            | bs_core.StreamError.Unsupported(_)
+            | bs_core.StreamError.Auth(_)
+            | bs_core.StreamError.Network(_)
+            | bs_core.StreamError.Protocol(_)
+            | bs_core.StreamError.Timeout(_) => false,
+        }
+    }
+    if (try handle.status()) is .Ok(st) {
+        write_stdout("Status after ${hold_secs}s: state=${st.state} pos=${st.position_secs}s dur=${st.duration_secs ?? 0.0}s\n")?
+    }
+    let _ = try { handle.stop()?; true } catch {
+        bs_core.StreamError.InvalidInput(_)
+        | bs_core.StreamError.NotFound(_)
+        | bs_core.StreamError.NotCached(_)
+        | bs_core.StreamError.Unsupported(_)
+        | bs_core.StreamError.Auth(_)
+        | bs_core.StreamError.Network(_)
+        | bs_core.StreamError.Protocol(_)
+        | bs_core.StreamError.Timeout(_) => false,
+    }
 }
 
 priv fn run_cast(
@@ -1131,8 +1193,18 @@ priv fn run_cast(
         .Some(p) => .Some(p),
         .None => if config.default_protocol.is_empty() { .None } else { bloodstream.parse_protocol(config.default_protocol) },
     }
-    let device = pick_device_live(device_query, protocol, ca.timeout_ms)?
+    let device = pick_device_or_youtube_screen(config, device_query, protocol, ca.timeout_ms)?
     let creds = load_airplay_creds_for_device(ca.creds_path, device)?
+    if bs_youtube.parse_youtube_url(ca.target) is .Some(yt) {
+        let tok = load_fresh_youtube_token(mut config)
+        let handle = bloodstream.CastHandle.connect(device, creds, ca.timeout_ms)?
+        defer handle.close()
+        let yt_title = handle.play_youtube(yt.video_id, yt.list_id, yt.start_secs, tok)?
+        let shown = if !ca.title.is_empty() { ca.title.clone() } else if !yt_title.is_empty() { yt_title } else { "YouTube (${yt.video_id})" }
+        write_stdout("Casting YouTube '$shown' -> ${device.name} [${device.protocol.label()}]\n")?
+        hold_cast_session(mut handle, ca.hold_secs)?
+        return
+    }
     let item = if ca.target.starts_with("http://") || ca.target.starts_with("https://") {
         let subs: Vec<bs_core.SubtitleTrack> = if ca.subtitle_url.is_empty() {
             []
@@ -1162,6 +1234,7 @@ priv fn run_cast(
     defer handle.close()
     handle.play(item)?
     write_stdout("Casting '${item.title}' -> ${device.name} [${device.protocol.label()} ${device.host}:${device.port}]\n")?
+    hold_cast_session(mut handle, ca.hold_secs)?
 }
 
 priv fn run_pair_airplay(
@@ -1230,6 +1303,89 @@ priv fn run_control(
 }
 
 /// CLI entry point for standalone `bloodstream`.
+priv fn parse_remux(args: [str]) -> CliCommand fails { bs_core.StreamError } {
+    let pos: Vec<str> = []
+    let seg_secs: u64 = 6u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--seg-secs" {
+            i += 1u64
+            if i >= args.len() { fail .InvalidInput("--seg-secs requires a value") }
+            let v = args[i]
+            let .Some(n) = bs_core.parse_u32(v) else {
+                fail .InvalidInput("invalid --seg-secs value '${v}'")
+            }
+            seg_secs = n.to_u64()
+        } else if a.starts_with("-") {
+            fail .InvalidInput("unknown flag '${a}' for remux")
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1u64
+    }
+    if pos.len() != 2u64 {
+        fail .InvalidInput("remux requires <input.mkv|mp4> <out-dir>")
+    }
+    .Remux { input_path: pos[0u64].clone(), output_dir: pos[1u64].clone(), seg_secs }
+}
+
+priv fn run_remux(
+    input_path: str,
+    output_dir: str,
+    seg_secs: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bs_core.StreamError } {
+    let bytes = match (try std.sys.Fs.read(input_path)) {
+        .Ok(b) => b,
+        .Err(e) => fail .InvalidInput("failed to read '${input_path}': ${e}"),
+    }
+    let cfg = bs_remux.RemuxConfig {
+        target_segment_secs: if seg_secs >= 2u64 { seg_secs.to_f64() } else { 6.0 },
+    }
+    let sess = bs_remux.ProbeSession.new(bytes.len(), cfg)
+    let probe_reqs: u64 = 0u64
+    let probe_bytes: u64 = 0u64
+    let plan = loop {
+        match sess.next_request()? {
+            .Ready(p) => break p,
+            .NeedRange(span) => {
+                probe_reqs += 1u64
+                let end = std.num.min(span.offset + span.length, bytes.len())
+                probe_bytes += end - span.offset
+                sess.feed(span.offset, bytes.view_of()[span.offset..end])?
+            }
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(output_dir)) is .Err(e) {
+        fail .Protocol("failed creating output dir '${output_dir}': ${e}")
+    }
+    let master = bs_remux.render_master_playlist(plan, "media.m3u8")
+    let media = bs_remux.render_media_playlist(plan, "init.mp4", "seg_")
+    if (try std.sys.Fs.write("${output_dir}/master.m3u8", std.bytes.of_str(master))) is .Err(e) {
+        fail .Protocol("failed writing master.m3u8: ${e}")
+    }
+    if (try std.sys.Fs.write("${output_dir}/media.m3u8", std.bytes.of_str(media))) is .Err(e) {
+        fail .Protocol("failed writing media.m3u8: ${e}")
+    }
+    let init = bs_remux.build_init_segment(plan)?
+    if (try std.sys.Fs.write("${output_dir}/init.mp4", init)) is .Err(e) {
+        fail .Protocol("failed writing init.mp4: ${e}")
+    }
+    for idx in 0u64..plan.segment_count() {
+        let seg = bs_remux.build_media_segment_from_bytes(plan, idx, bytes.view_of())?
+        if (try std.sys.Fs.write("${output_dir}/seg_${idx}.m4s", seg)) is .Err(e) {
+            fail .Protocol("failed writing seg_${idx}.m4s: ${e}")
+        }
+    }
+    let aud_desc = match plan.audio {
+        .Some(a) => "${a.codec_string} (${a.channels}ch @ ${a.sample_rate}Hz)",
+        .None => "none",
+    }
+    write_stdout(
+        "remuxed ${input_path} -> ${output_dir}/master.m3u8 (container=${plan.container}, probe_reqs=${probe_reqs}, probe_bytes=${probe_bytes}, segs=${plan.segment_count()}, video=${plan.video.codec_string} ${plan.video.width}x${plan.video.height}, audio=${aud_desc})\n",
+    )?
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     let args = std.os.args()
     let cmd = try {
@@ -1279,14 +1435,20 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
                 .Resolve { query, protocol, queue_if_uncached, provider, api_key, endpoint_url, json } => {
                     run_resolve(query, protocol, queue_if_uncached, provider, api_key, endpoint_url, json)?
                 }
-                .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms } => {
-                    run_cast(CastArgs { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms })?
+                .Cast { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms, hold_secs } => {
+                    run_cast(CastArgs { target, device_query, title, subtitle_url, protocol, creds_path, provider, api_key, endpoint_url, queue_if_uncached, timeout_ms, hold_secs })?
                 }
                 .PairAirPlay { host, port, out_path, timeout_ms } => {
                     run_pair_airplay(host, port, out_path, timeout_ms)?
                 }
                 .Control { device_query, action, protocol, creds_path, timeout_ms } => {
                     run_control(device_query, action, protocol, creds_path, timeout_ms)?
+                }
+                .YouTube { action } => {
+                    run_youtube(action)?
+                }
+                .Remux { input_path, output_dir, seg_secs } => {
+                    run_remux(input_path, output_dir, seg_secs)?
                 }
             }
             0u8

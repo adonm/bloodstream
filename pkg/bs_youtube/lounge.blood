@@ -1,0 +1,516 @@
+/// YouTube Lounge API client: pair any TV running the YouTube app via its 12-digit
+/// "Link with TV code" (Apple TV, Sony Bravia, LG, Samsung, Roku, SmartTube) or a
+/// Google Cast MDX `screenId`, and control native YouTube playback.
+namespace bs_youtube
+
+pub const LOUNGE_API_BASE: str = "https://www.youtube.com/api/lounge"
+priv const LOUNGE_REMOTE_NAME: str = "bloodstream"
+
+/// One decoded event tuple `(id, name, args)` from the YouTube Lounge BrowserChannel stream.
+@derive(Eq, Show)
+pub struct LoungeEvent {
+    pub id: str
+    pub name: str
+    pub args: Vec<std.json.Value>
+}
+
+/// Active remote-control session connected to a YouTube TV screen over the Lounge API.
+@derive(Eq, Show)
+pub struct LoungeSession {
+    pub screen: LoungeScreen
+    pub sid: str = ""
+    pub gsession: str = ""
+    pub last_event_id: str = ""
+    pub command_ofs: u64 = 1
+    pub current_video_id: str = ""
+    pub current_list_id: str = ""
+    pub last_status: bs_core.PlaybackStatus = bs_core.PlaybackStatus {}
+}
+
+priv fn digits_only(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push(raw[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+priv fn lounge_post(
+    path_and_query: str,
+    form_body: str,
+    lounge_token: str = "",
+) -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let url = "$LOUNGE_API_BASE/$path_and_query"
+    let hdrs: Vec<(str, str)> = [
+        ("Origin", "https://www.youtube.com"),
+        ("User-Agent", WEB_UA),
+    ]
+    if !lounge_token.is_empty() {
+        hdrs.push(("X-YouTube-LoungeId-Token", lounge_token.clone()))
+    }
+    yt_post_form(url, form_body, hdrs)?
+}
+
+/// Exchanges a 12-digit YouTube TV pairing code (`Settings -> Link with TV code`)
+/// for durable [[LoungeScreen]] credentials (`screen_id` + `lounge_token`).
+pub fn pair_tv_code(
+    pairing_code: str,
+) -> LoungeScreen needs { http.Client } fails { bs_core.StreamError } {
+    let digits = digits_only(pairing_code)
+    if digits.len() < 9 || digits.len() > 16 {
+        fail .InvalidInput("YouTube TV pairing code should be 12 digits (from YouTube TV Settings -> Link with TV code)")
+    }
+    let resp = lounge_post(
+        "pairing/get_screen",
+        "pairing_code=${bs_core.url_encode_component(digits)}",
+    )?
+    if !resp.is_ok() {
+        fail .Auth("YouTube TV pairing code rejected (HTTP ${resp.status}) — codes expire quickly, generate a fresh code on the TV")
+    }
+    let root = decode_json_obj("YouTube Lounge get_screen", resp.body.view_of())?
+    let .Some(sc) = root.get_view("screen") else {
+        fail .Auth("YouTube TV pairing code rejected — generate a fresh code on the TV")
+    }
+    let screen_id = json_str(sc, "screenId")
+    let lounge_token = json_str(sc, "loungeToken")
+    let name = json_str(sc, "name")
+    if screen_id.is_empty() || lounge_token.is_empty() {
+        fail .Auth("YouTube TV pairing code returned empty screenId/loungeToken")
+    }
+    LoungeScreen {
+        name: if name.is_empty() { "YouTube TV" } else { name },
+        screen_id,
+        lounge_token,
+    }
+}
+
+/// Exchanges a durable `screen_id` for a fresh `lounge_token` (valid ~13 days).
+pub fn refresh_lounge_token(
+    screen_id: str,
+) -> str needs { http.Client } fails { bs_core.StreamError } {
+    let sid = bs_core.trim_ascii(screen_id)
+    if sid.is_empty() {
+        fail .InvalidInput("YouTube Lounge screen_id cannot be empty")
+    }
+    let resp = lounge_post(
+        "pairing/get_lounge_token_batch",
+        "screen_ids=${bs_core.url_encode_component(sid)}",
+    )?
+    if !resp.is_ok() {
+        fail .Auth("YouTube Lounge token refresh failed (HTTP ${resp.status})")
+    }
+    let root = decode_json_obj("YouTube Lounge get_lounge_token_batch", resp.body.view_of())?
+    let .Some(screens) = root.get_view("screens") else {
+        fail .Auth("YouTube Lounge token refresh returned no screens")
+    }
+    if !screens.is_array() || screens.len() == 0 {
+        fail .Auth("YouTube Lounge screen_id no longer valid — re-pair the TV")
+    }
+    let .Some(first) = screens.at_view(0) else {
+        fail .Auth("YouTube Lounge token refresh returned empty entry")
+    }
+    let tok = json_str(first, "loungeToken")
+    if tok.is_empty() {
+        fail .Auth("YouTube Lounge token refresh returned empty loungeToken")
+    }
+    tok
+}
+
+/// Checks whether a paired YouTube TV screen is currently online and reachable.
+pub fn check_screen_online(
+    lounge_token: str,
+) -> bool needs { http.Client } fails { bs_core.StreamError } {
+    let tok = bs_core.trim_ascii(lounge_token)
+    if tok.is_empty() { return false }
+    let resp = lounge_post(
+        "pairing/get_screen_availability",
+        "lounge_token=${bs_core.url_encode_component(tok)}",
+    )?
+    if !resp.is_ok() { return false }
+    let root = decode_json_obj("YouTube Lounge availability", resp.body.view_of())?
+    let .Some(screens) = root.get_view("screens") else { return false }
+    if !screens.is_array() || screens.len() == 0 { return false }
+    let .Some(first) = screens.at_view(0) else { return false }
+    json_str(first, "status") == "online"
+}
+
+/// Decodes YouTube Lounge BrowserChannel length-prefixed JSON event chunks.
+///
+/// Format: `<byte_length>\n<json_array>\n` repeated, where each JSON array holds
+/// `[event_id, [event_name, arg0, ...]]` tuples.
+pub fn parse_lounge_chunks(raw: str) -> Vec<LoungeEvent> {
+    let out: Vec<LoungeEvent> = []
+    let pos: u64 = 0
+    let total = raw.len()
+    while pos < total {
+        let nl = match (try raw.find_from("\n", pos)) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let len_line = bs_core.trim_ascii(raw[pos..nl].clone())
+        pos = nl + 1
+        let .Some(chunk_len) = bs_core.parse_u64(len_line) else { continue }
+        if chunk_len == 0 { continue }
+        let end = pos + chunk_len
+        if end > total { end = total }
+        let safe_end = raw.floor_char_boundary(end)
+        let chunk_str: str = raw[pos..safe_end].clone()
+        pos = safe_end
+        decode_chunk_events(chunk_str, mut out)
+    }
+    out
+}
+
+priv fn decode_chunk_events(chunk_json: str, mut out: Vec<LoungeEvent>) {
+    let arr_res = try { std.json.Value.parse(chunk_json)? }
+    let .Ok(arr) = arr_res else { return }
+    if !arr.is_array() { return }
+    for i in 0..arr.len() {
+        let .Some(entry) = arr.at_view(i) else { continue }
+        if !entry.is_array() || entry.len() < 2 { continue }
+        let .Some(id_v) = entry.at_view(0) else { continue }
+        let .Some(body) = entry.at_view(1) else { continue }
+        if !body.is_array() || body.len() == 0 { continue }
+        let .Some(name_v) = body.at_view(0) else { continue }
+        let name = name_v.as_str() ?? ""
+        if name.is_empty() { continue }
+        let args: Vec<std.json.Value> = []
+        for j in 1..body.len() {
+            if (try body.at(j)) is .Ok(av) {
+                args.push(av)
+            }
+        }
+        out.push(LoungeEvent {
+            id: json_loose_str(id_v),
+            name,
+            args,
+        })
+    }
+}
+
+priv fn map_youtube_player_state(state_num: i64) -> bs_core.PlaybackState {
+    if state_num == 1i64 { return .Playing }
+    if state_num == 2i64 { return .Paused }
+    if state_num == 3i64 { return .Buffering }
+    if state_num == 0i64 { return .Stopped }
+    if state_num == -1i64 || state_num == 5i64 { return .Idle }
+    .Unknown
+}
+
+priv fn LoungeSession.apply_events(mut s: LoungeSession, events: [LoungeEvent]) {
+    for ev in events {
+        if !ev.id.is_empty() {
+            s.last_event_id = ev.id.clone()
+        }
+        if ev.name == "c" && !ev.args.is_empty() {
+            let sid = json_loose_str(ev.args[0])
+            if !sid.is_empty() { s.sid = sid }
+        } else if ev.name == "S" && !ev.args.is_empty() {
+            let gs = json_loose_str(ev.args[0])
+            if !gs.is_empty() { s.gsession = gs }
+        } else if ev.name == "loungeScreenDisconnected" {
+            s.sid = ""
+            s.gsession = ""
+        } else if (ev.name == "nowPlaying" || ev.name == "onStateChange" || ev.name == "onVideoDataChange")
+            && !ev.args.is_empty()
+        {
+            let p = ev.args[0]
+            if p.is_object() {
+                let vid = json_loose_str_field(p, "videoId")
+                if !vid.is_empty() { s.current_video_id = vid }
+                let lid = json_loose_str_field(p, "listId")
+                if !lid.is_empty() { s.current_list_id = lid }
+                let title = json_loose_str_field(p, "title")
+                if !title.is_empty() { s.last_status.title = title }
+                let dur_s = json_loose_str_field(p, "duration")
+                if (try std.num.parse_f64(dur_s)).ok() is .Some(d) {
+                    if d > 0.0 { s.last_status.duration_secs = .Some(d) }
+                }
+                let pos_s = json_loose_str_field(p, "currentTime")
+                let pos_s2 = if !pos_s.is_empty() { pos_s } else { json_loose_str_field(p, "current_time") }
+                if (try std.num.parse_f64(pos_s2)).ok() is .Some(pos) {
+                    if pos >= 0.0 { s.last_status.position_secs = pos }
+                }
+                let st_s = json_loose_str_field(p, "state")
+                if (try std.num.parse_i64(st_s)).ok() is .Some(st_num) {
+                    s.last_status.state = map_youtube_player_state(st_num)
+                }
+            }
+        } else if ev.name == "onVolumeChanged" && !ev.args.is_empty() {
+            let p = ev.args[0]
+            if p.is_object() {
+                let vol_s = json_loose_str_field(p, "volume")
+                if bs_core.parse_u64(vol_s) is .Some(v) {
+                    let clamped = if v > 100 { 100u32 } else { v.to_u32() }
+                    s.last_status.volume = .Some(clamped)
+                }
+                let muted_s = json_loose_str_field(p, "muted")
+                if !muted_s.is_empty() {
+                    s.last_status.muted = .Some(muted_s == "true")
+                }
+            }
+        }
+    }
+}
+
+priv fn LoungeSession.is_bound(s: LoungeSession) -> bool {
+    !s.sid.is_empty() && !s.gsession.is_empty()
+}
+
+priv fn bind_once(mut s: LoungeSession) -> u16 needs { http.Client } fails { bs_core.StreamError } {
+    let enc_sid = bs_core.url_encode_component(s.screen.screen_id)
+    let enc_tok = bs_core.url_encode_component(s.screen.lounge_token)
+    let form = "app=web&mdx-version=3&name=$LOUNGE_REMOTE_NAME&id=$enc_sid&device=REMOTE_CONTROL&capabilities=que%2Cdsdtr%2Catp%2Cvsp&magnaKey=cloudPairedDevice&ui=false&theme=cl&loungeIdToken=$enc_tok"
+    let resp = lounge_post("bc/bind?RID=1&VER=8&CVER=1&auth_failure_option=send_error", form, s.screen.lounge_token)?
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return resp.status
+    }
+    if !resp.is_ok() {
+        fail .Network("YouTube Lounge bind failed with HTTP ${resp.status}")
+    }
+    let body = std.text.from_utf8_lossy(resp.body.view_of())
+    let events = parse_lounge_chunks(body)
+    s.apply_events(events)
+    s.command_ofs = 1
+    200u16
+}
+
+/// Connects to a paired YouTube TV screen over the Lounge API, automatically refreshing
+/// `lounge_token` from `screen_id` if the previous token expired.
+pub fn LoungeSession.connect(
+    screen: LoungeScreen,
+) -> LoungeSession needs { http.Client } fails { bs_core.StreamError } {
+    if bs_core.trim_ascii(screen.screen_id).is_empty() {
+        fail .InvalidInput("YouTube Lounge screen_id is required")
+    }
+    let sc = screen.clone()
+    if bs_core.trim_ascii(sc.lounge_token).is_empty() {
+        sc.lounge_token = refresh_lounge_token(sc.screen_id)?
+    }
+    let sess = LoungeSession { screen: sc }
+    let status = bind_once(mut sess)?
+    if status == 401u16 || status == 403u16 {
+        sess.screen.lounge_token = refresh_lounge_token(sess.screen.screen_id)?
+        let status2 = bind_once(mut sess)?
+        if status2 == 401u16 || status2 == 403u16 {
+            fail .Auth("YouTube Lounge rejected credentials after refresh — re-pair the TV")
+        }
+    }
+    if !sess.is_bound() {
+        fail .Network("YouTube TV '${sess.screen.name}' did not establish a Lounge session (ensure the YouTube app is open on the TV)")
+    }
+    sess
+}
+
+priv fn LoungeSession.session_query(s: LoungeSession, rid: u64) -> str {
+    let q = "name=$LOUNGE_REMOTE_NAME"
+    q.push("&loungeIdToken=${bs_core.url_encode_component(s.screen.lounge_token)}")
+    q.push("&SID=${bs_core.url_encode_component(s.sid)}")
+    q.push("&AID=${bs_core.url_encode_component(s.last_event_id)}")
+    q.push("&gsessionid=${bs_core.url_encode_component(s.gsession)}")
+    q.push("&device=REMOTE_CONTROL&app=youtube-desktop&VER=8&v=2&RID=$rid")
+    q
+}
+
+/// Sends one Lounge remote-control command (`setPlaylist`, `play`, `pause`, `seekTo`, etc.).
+pub fn LoungeSession.command(
+    mut s: LoungeSession,
+    cmd_name: str,
+    params: [(str, str)],
+) needs { http.Client } fails { bs_core.StreamError } {
+    if !s.is_bound() {
+        let re = LoungeSession.connect(s.screen)?
+        s.screen = re.screen
+        s.sid = re.sid
+        s.gsession = re.gsession
+        s.last_event_id = re.last_event_id
+        s.command_ofs = re.command_ofs
+    }
+    let ofs = s.command_ofs
+    s.command_ofs += 1
+    let form = "count=1&ofs=$ofs&req0__sc=${bs_core.url_encode_component(cmd_name)}"
+    for (k, v) in params {
+        form.push("&req0_${bs_core.url_encode_component(k)}=${bs_core.url_encode_component(v)}")
+    }
+    let query = s.session_query(s.command_ofs)
+    let resp = lounge_post("bc/bind?$query", form, s.screen.lounge_token)?
+    if resp.status == 400u16 || resp.status == 401u16 || resp.status == 403u16 || resp.status == 410u16 {
+        // Rebind once (refreshing token on 401/403) and retry the command.
+        if resp.status == 401u16 || resp.status == 403u16 {
+            s.screen.lounge_token = refresh_lounge_token(s.screen.screen_id)?
+        }
+        s.sid = ""
+        s.gsession = ""
+        let _ = bind_once(mut s)?
+        if !s.is_bound() {
+            fail .Network("YouTube Lounge session dropped — open the YouTube app on the TV")
+        }
+        let ofs2 = s.command_ofs
+        s.command_ofs += 1
+        let form2 = "count=1&ofs=$ofs2&req0__sc=${bs_core.url_encode_component(cmd_name)}"
+        for (k, v) in params {
+            form2.push("&req0_${bs_core.url_encode_component(k)}=${bs_core.url_encode_component(v)}")
+        }
+        let query2 = s.session_query(s.command_ofs)
+        let resp2 = lounge_post("bc/bind?$query2", form2, s.screen.lounge_token)?
+        if !resp2.is_ok() {
+            fail .Protocol("YouTube Lounge command '$cmd_name' failed with HTTP ${resp2.status}")
+        }
+        return
+    }
+    if !resp.is_ok() {
+        fail .Protocol("YouTube Lounge command '$cmd_name' failed with HTTP ${resp.status}")
+    }
+}
+
+/// Starts playing `video_id` (with optional `list_id` and `start_secs`) in the TV's YouTube app.
+pub fn LoungeSession.play_video(
+    mut s: LoungeSession,
+    video_id: str,
+    list_id: str = "",
+    start_secs: u64 = 0,
+) needs { http.Client } fails { bs_core.StreamError } {
+    if !is_valid_video_id(video_id) {
+        fail .InvalidInput("invalid YouTube video ID '$video_id'")
+    }
+    let params: Vec<(str, str)> = [
+        ("videoId", video_id.clone()),
+        ("currentTime", "$start_secs"),
+        ("currentIndex", "-1"),
+        ("audioOnly", "false"),
+    ]
+    if !list_id.is_empty() {
+        params.push(("listId", list_id.clone()))
+    }
+    s.command("setPlaylist", params)?
+    s.current_video_id = video_id.clone()
+    s.current_list_id = list_id.clone()
+    s.last_status.state = .Playing
+    s.last_status.position_secs = start_secs.to_f64()
+}
+
+/// Appends `video_id` to the TV's YouTube playback queue (`addVideo`).
+pub fn LoungeSession.queue_video(
+    mut s: LoungeSession,
+    video_id: str,
+) needs { http.Client } fails { bs_core.StreamError } {
+    if !is_valid_video_id(video_id) {
+        fail .InvalidInput("invalid YouTube video ID '$video_id'")
+    }
+    s.command("addVideo", [("videoId", video_id.clone())])?
+}
+
+/// Pauses playback on the TV's YouTube app.
+pub fn LoungeSession.pause(mut s: LoungeSession) needs { http.Client } fails { bs_core.StreamError } {
+    s.command("pause", [])?
+    s.last_status.state = .Paused
+}
+
+/// Resumes playback on the TV's YouTube app.
+pub fn LoungeSession.resume(mut s: LoungeSession) needs { http.Client } fails { bs_core.StreamError } {
+    s.command("play", [])?
+    s.last_status.state = .Playing
+}
+
+/// Seeks to `secs` seconds in the TV's YouTube app.
+pub fn LoungeSession.seek(mut s: LoungeSession, secs: f64) needs { http.Client } fails { bs_core.StreamError } {
+    let clamped = if secs < 0.0 { 0i64 } else { std.f64.round(secs).to_i64() }
+    s.command("seekTo", [("newTime", "$clamped")])?
+    s.last_status.position_secs = clamped.to_f64()
+}
+
+/// Stops playback in the TV's YouTube app.
+pub fn LoungeSession.stop(mut s: LoungeSession) needs { http.Client } fails { bs_core.StreamError } {
+    s.command("stopVideo", [])?
+    s.last_status.state = .Stopped
+}
+
+/// Skips to the next queued video in the TV's YouTube app.
+pub fn LoungeSession.next(mut s: LoungeSession) needs { http.Client } fails { bs_core.StreamError } {
+    s.command("next", [])?
+}
+
+/// Skips to the previous video in the TV's YouTube app.
+pub fn LoungeSession.previous(mut s: LoungeSession) needs { http.Client } fails { bs_core.StreamError } {
+    s.command("previous", [])?
+}
+
+/// Sets the YouTube TV player volume (`0..=100`).
+pub fn LoungeSession.set_volume(
+    mut s: LoungeSession,
+    volume_0_100: u32,
+) needs { http.Client } fails { bs_core.StreamError } {
+    let clamped = if volume_0_100 > 100u32 { 100u32 } else { volume_0_100 }
+    s.command("setVolume", [("volume", "$clamped")])?
+    s.last_status.volume = .Some(clamped)
+    s.last_status.muted = .Some(clamped == 0u32)
+}
+
+/// Mutes or unmutes the YouTube TV player.
+pub fn LoungeSession.set_mute(
+    mut s: LoungeSession,
+    muted: bool,
+) needs { http.Client } fails { bs_core.StreamError } {
+    let vol: u32 = if muted { 0u32 } else {
+        match s.last_status.volume {
+            .Some(v) if v > 0u32 => v,
+            _ => 50u32,
+        }
+    }
+    s.set_volume(vol)?
+    s.last_status.muted = .Some(muted)
+}
+
+/// Refreshes and returns the TV's current YouTube playback status.
+pub fn LoungeSession.status(
+    mut s: LoungeSession,
+) -> bs_core.PlaybackStatus needs { http.Client } fails { bs_core.StreamError } {
+    // Re-binding returns fresh initial `nowPlaying`, `onStateChange`, and `onVolumeChanged` events in one RTT.
+    let status = bind_once(mut s)?
+    if status == 401u16 || status == 403u16 {
+        s.screen.lounge_token = refresh_lounge_token(s.screen.screen_id)?
+        let _ = bind_once(mut s)?
+    }
+    s.last_status.clone()
+}
+
+/// Politely terminates the Lounge remote session so the TV drops it from connected devices.
+pub fn LoungeSession.disconnect(mut s: LoungeSession) needs { http.Client } {
+    if !s.is_bound() { return }
+    let query = "${s.session_query(s.command_ofs)}&CVER=1&auth_failure_option=send_error"
+    let form = "ui=&TYPE=terminate&clientDisconnectReason=MDX_SESSION_DISCONNECT_REASON_DISCONNECTED_BY_USER"
+    let _ = try { lounge_post("bc/bind?$query", form, s.screen.lounge_token)?; true } catch {
+        bs_core.StreamError.InvalidInput(_)
+        | bs_core.StreamError.NotFound(_)
+        | bs_core.StreamError.NotCached(_)
+        | bs_core.StreamError.Unsupported(_)
+        | bs_core.StreamError.Auth(_)
+        | bs_core.StreamError.Network(_)
+        | bs_core.StreamError.Protocol(_)
+        | bs_core.StreamError.Timeout(_) => false,
+    }
+    s.sid = ""
+    s.gsession = ""
+    s.last_event_id = ""
+}
+
+/// Convenience helper for Google Cast MDX / DIAL: exchanges `screen_id` for a `lounge_token`,
+/// binds a session, and starts `video_id` in the TV's native YouTube app.
+pub fn play_on_screen_id(
+    screen_id: str,
+    video_id: str,
+    list_id: str = "",
+    start_secs: u64 = 0,
+) -> LoungeSession needs { http.Client } fails { bs_core.StreamError } {
+    let token = refresh_lounge_token(screen_id)?
+    let sess = LoungeSession.connect(LoungeScreen {
+        name: "YouTube TV",
+        screen_id: screen_id.clone(),
+        lounge_token: token,
+    })?
+    sess.play_video(video_id, list_id, start_secs)?
+    sess
+}

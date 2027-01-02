@@ -1,0 +1,464 @@
+/// Pure domain types, URL/ID parsers, and shared HTTP/JSON utilities for `bs_youtube`.
+namespace bs_youtube
+
+/// Parsed YouTube URL or link carrying a video ID, optional playlist ID, and start offset.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeLink {
+    pub video_id: str
+    pub list_id: str = ""
+    pub start_secs: u64 = 0
+}
+
+/// Public profile for a signed-in YouTube account.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeAccount {
+    pub name: str = ""
+    pub handle: str = ""
+    pub avatar_url: str = ""
+}
+
+/// Stored OAuth 2.0 TV credentials for a YouTube account.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeCredentials {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at_unix: i64 = 0
+    pub account: YouTubeAccount = YouTubeAccount {}
+}
+
+/// Result of initiating the YouTube TV OAuth 2.0 device code flow (`google.com/device`).
+@derive(Eq, Show, std.Json)
+pub struct DeviceLoginStart {
+    pub device_code: str
+    pub user_code: str
+    pub verification_url: str
+    pub interval_secs: u64 = 5
+    pub expires_in_secs: u64 = 1800
+}
+
+/// One poll result from the YouTube TV OAuth 2.0 device token endpoint.
+@derive(Eq, Show)
+pub enum DeviceLoginPoll {
+    Pending,
+    SlowDown,
+    Authorized(YouTubeCredentials),
+}
+
+/// Authenticated personal YouTube feed tabs browsable via InnerTube `TVHTML5`.
+@derive(Copy, Eq, Show)
+pub enum YouTubeFeed {
+    Home,
+    Subscriptions,
+    History,
+    Library,
+}
+
+/// Returns the canonical InnerTube `browseId` for `feed`.
+pub fn YouTubeFeed.browse_id(feed: YouTubeFeed) -> str {
+    match feed {
+        .Home => "FEwhat_to_watch",
+        .Subscriptions => "FEsubscriptions",
+        .History => "FEhistory",
+        .Library => "FElibrary",
+    }
+}
+
+/// Returns the canonical lowercase slug for `feed`.
+pub fn YouTubeFeed.slug(feed: YouTubeFeed) -> str {
+    match feed {
+        .Home => "home",
+        .Subscriptions => "subscriptions",
+        .History => "history",
+        .Library => "library",
+    }
+}
+
+/// Parses a feed name (`home`, `subscriptions`/`subs`, `history`, `library`).
+pub fn parse_feed_name(raw: str) -> Option<YouTubeFeed> {
+    let lower = bs_core.ascii_lower(bs_core.trim_ascii(raw))
+    if lower == "home" || lower == "recommended" { return .Some(.Home) }
+    if lower == "subscriptions" || lower == "subs" || lower == "sub" { return .Some(.Subscriptions) }
+    if lower == "history" || lower == "recent" { return .Some(.History) }
+    if lower == "library" || lower == "playlists" { return .Some(.Library) }
+    .None
+}
+
+/// One YouTube video result from search or a personal feed.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeVideo {
+    pub video_id: str
+    pub title: str
+    pub channel: str = ""
+    pub duration_text: str = ""
+    pub view_count_text: str = ""
+    pub published_text: str = ""
+    pub thumbnail_url: str = ""
+    pub is_live: bool = false
+}
+
+/// Resolved playable stream metadata for a YouTube video (HLS manifest and/or direct MP4).
+@derive(Eq, Show, std.Json)
+pub struct YouTubeResolvedStream {
+    pub video_id: str
+    pub title: str
+    pub author: str = ""
+    pub duration_secs: f64 = 0.0
+    pub thumbnail_url: str = ""
+    pub hls_url: str = ""
+    pub direct_mp4_url: str = ""
+    pub item: bs_core.MediaItem
+}
+
+/// Durable YouTube Lounge TV pairing credentials returned by `pairing/get_screen`.
+@derive(Eq, Show, std.Json)
+pub struct LoungeScreen {
+    pub name: str
+    pub screen_id: str
+    pub lounge_token: str
+}
+
+/// Returns the default high-quality YouTube thumbnail URL for `video_id`.
+pub fn thumbnail_for_video_id(video_id: str) -> str {
+    "https://i.ytimg.com/vi/$video_id/hqdefault.jpg"
+}
+
+/// Whether `s` is a valid 11-character YouTube video ID (`[A-Za-z0-9_-]{11}`).
+pub fn is_valid_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..11 {
+        let b = s.byte(i)
+        let ok = bs_core.is_ascii_alnum(b) || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses a YouTube `t` start timestamp (`"90"`, `"90s"`, `"2m30s"`, `"1h2m3s"`).
+pub fn parse_start_time_secs(raw: str) -> u64 {
+    let trimmed = bs_core.ascii_lower(bs_core.trim_ascii(raw))
+    if trimmed.is_empty() { return 0 }
+    if bs_core.parse_u64(trimmed) is .Some(n) {
+        return n
+    }
+    let total: u64 = 0
+    let cur: u64 = 0
+    let has_digit = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            cur = cur * 10 + (b - '0').to_u64()
+            has_digit = true
+        } else if has_digit {
+            if b == 'h' {
+                total += cur * 3600
+            } else if b == 'm' {
+                total += cur * 60
+            } else if b == 's' {
+                total += cur
+            }
+            cur = 0
+            has_digit = false
+        }
+    }
+    if has_digit {
+        total += cur
+    }
+    total
+}
+
+/// Extracts query parameter `name` from a URL query string (after `?`, before `#`).
+priv fn query_param_value(query: str, name: str) -> str {
+    if query.is_empty() { return "" }
+    let parts = query.split("&")
+    for p in parts {
+        if bs_core.split_byte(p, '=') is .Some((k, v)) {
+            if k == name {
+                return v
+            }
+        }
+    }
+    ""
+}
+
+/// Strips a leading prefix if present and returns the first path segment after it.
+priv fn path_segment_after(path: str, prefix: str) -> str {
+    if !path.starts_with(prefix) { return "" }
+    let rest: str = path[prefix.len()..path.len()].clone()
+    match bs_core.split_byte(rest, '/') {
+        .Some((seg, _)) => seg,
+        .None => rest,
+    }
+}
+
+/// Parses a YouTube URL (`watch?v=`, `youtu.be/`, `/shorts/`, `/live/`, `/embed/`,
+/// `m.youtube.com`, `music.youtube.com`, `youtube-nocookie.com`) into a [[YouTubeLink]].
+pub fn parse_youtube_url(raw: str) -> Option<YouTubeLink> {
+    let trimmed = bs_core.trim_ascii(raw)
+    if trimmed.is_empty() { return .None }
+    let after_scheme = if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+
+    // Strip fragment `#...`
+    let no_frag = match bs_core.split_byte(after_scheme, '#') {
+        .Some((before, _)) => before,
+        .None => after_scheme,
+    }
+    let (host_and_path, query) = match bs_core.split_byte(no_frag, '?') {
+        .Some((hp, q)) => (hp, q),
+        .None => (no_frag, ""),
+    }
+    let (host_raw, path) = match bs_core.split_byte(host_and_path, '/') {
+        .Some((h, p)) => (h, "/$p"),
+        .None => (host_and_path, "/"),
+    }
+    let host_only = match bs_core.split_byte(host_raw, ':') {
+        .Some((h, _)) => h,
+        .None => host_raw,
+    }
+    let host = bs_core.ascii_lower(host_only)
+    if host.starts_with("www.") {
+        host = host[4..host.len()].clone()
+    }
+
+    let list_id = query_param_value(query, "list")
+    let t_raw = query_param_value(query, "t")
+    let start_raw = if !t_raw.is_empty() { t_raw } else { query_param_value(query, "start") }
+    let start_secs = parse_start_time_secs(start_raw)
+
+    let video_id = ""
+    if host == "youtu.be" {
+        video_id = path_segment_after(path, "/")
+    } else if host == "youtube.com"
+        || host == "m.youtube.com"
+        || host == "music.youtube.com"
+        || host == "youtube-nocookie.com"
+    {
+        video_id = query_param_value(query, "v")
+        if video_id.is_empty() {
+            video_id = path_segment_after(path, "/shorts/")
+        }
+        if video_id.is_empty() {
+            video_id = path_segment_after(path, "/live/")
+        }
+        if video_id.is_empty() {
+            video_id = path_segment_after(path, "/embed/")
+        }
+        if video_id.is_empty() {
+            video_id = path_segment_after(path, "/v/")
+        }
+    } else {
+        return .None
+    }
+
+    if !is_valid_video_id(video_id) {
+        return .None
+    }
+    .Some(YouTubeLink { video_id, list_id, start_secs })
+}
+
+// ---------------------------------------------------------------------------
+// Shared HTTP & JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn map_http_error(err: http.ClientError) -> bs_core.StreamError {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => .Timeout(err.describe()),
+        .Request { .. } => .Network(err.describe()),
+        .Response { status, kind, .. } => match kind {
+            .Decode { .. } | .Malformed { .. } | .BodyTooLarge { .. } => .Protocol(err.describe()),
+            .Status => {
+                if status == 401u16 || status == 403u16 {
+                    .Auth(err.describe())
+                } else if status == 404u16 {
+                    .NotFound(err.describe())
+                } else {
+                    .Network(err.describe())
+                }
+            }
+        },
+    }
+}
+
+priv fn yt_post_json(
+    url: str,
+    json_body: str,
+    headers: Vec<(str, str)>,
+) -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let hdrs = headers.clone()
+    hdrs.push(("Content-Type", "application/json"))
+    hdrs.push(("Accept", "application/json"))
+    http.Client.post(
+        url,
+        http.ClientBody.Json { data: json_body.clone() },
+        http.RequestOptions { headers: hdrs },
+    ) catch {
+        e => fail map_http_error(e)
+    }
+}
+
+priv fn yt_post_form(
+    url: str,
+    form_body: str,
+    headers: Vec<(str, str)>,
+) -> http.ClientResponse needs { http.Client } fails { bs_core.StreamError } {
+    let hdrs = headers.clone()
+    hdrs.push(("Content-Type", "application/x-www-form-urlencoded"))
+    http.Client.post(
+        url,
+        http.ClientBody.Text { data: form_body.clone() },
+        http.RequestOptions { headers: hdrs },
+    ) catch {
+        e => fail map_http_error(e)
+    }
+}
+
+priv fn decode_json_obj(ctx: str, body: [u8]) -> std.json.Value fails { bs_core.StreamError } {
+    let v = std.json.Value.parse_bytes(body) catch {
+        e => fail .Protocol("$ctx JSON parse failed: ${e.format()}")
+    }
+    if !v.is_object() {
+        fail .Protocol("$ctx expected JSON object")
+    }
+    v
+}
+
+priv fn json_str(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_loose_str(v: view std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+priv fn json_loose_str_field(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => json_loose_str(v),
+        .None => "",
+    }
+}
+
+priv fn json_i64_field(obj: view std.json.Value, key: str, default_val: i64 = 0) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => match v.as_str() {
+                .Some(s) => (try std.num.parse_i64(bs_core.trim_ascii(s))).ok() ?? default_val,
+                .None => default_val,
+            },
+        },
+        .None => default_val,
+    }
+}
+
+priv fn json_u64_field(obj: view std.json.Value, key: str, default_val: u64 = 0) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => match v.as_str() {
+                .Some(s) => bs_core.parse_u64(bs_core.trim_ascii(s)) ?? default_val,
+                .None => default_val,
+            },
+        },
+        .None => default_val,
+    }
+}
+
+/// Extracts YouTube InnerTube text from a string, `simpleText`, or `runs[].text`.
+priv fn yt_text(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    if v.get_view("simpleText") is .Some(st) {
+        if st.as_str() is .Some(s) { return s }
+    }
+    if v.get_view("content") is .Some(c) {
+        if c.as_str() is .Some(s) { return s }
+    }
+    if v.get_view("runs") is .Some(runs) {
+        if runs.is_array() {
+            let out = ""
+            for i in 0..runs.len() {
+                if runs.at_view(i) is .Some(r) {
+                    let piece = json_str(r, "text")
+                    if !piece.is_empty() {
+                        out.push(piece)
+                    }
+                }
+            }
+            return out
+        }
+    }
+    ""
+}
+
+/// Picks the highest-resolution thumbnail URL from a `{ thumbnails: [{ url, width }] }` object.
+priv fn yt_best_thumb(v: view std.json.Value) -> str {
+    let arr_opt: Option<view std.json.Value> = match v.get_view("thumbnails") {
+        .Some(t) => .Some(t),
+        .None => if v.is_array() { .Some(v) } else { .None },
+    }
+    let .Some(arr) = arr_opt else { return "" }
+    if !arr.is_array() || arr.len() == 0 { return "" }
+    let best_url = ""
+    let best_w: u64 = 0
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        let url = json_str(item, "url")
+        if url.is_empty() { continue }
+        let w = json_u64_field(item, "width", 0)
+        if best_url.is_empty() || w >= best_w {
+            best_url = url
+            best_w = w
+        }
+    }
+    if best_url.starts_with("//") {
+        return "https:$best_url"
+    }
+    best_url
+}
+
+/// Recursively finds the first JSON object value under key `target_key` (depth-bounded).
+priv fn json_find_first_key(v: view std.json.Value, target_key: str, depth: u64 = 0) -> Option<std.json.Value> {
+    if depth > 24 { return .None }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == target_key {
+                    return .Some(values[i].clone())
+                }
+            }
+            for i in 0..values.len() {
+                if json_find_first_key(values[i], target_key, depth + 1) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_find_first_key(items[i], target_key, depth + 1) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}

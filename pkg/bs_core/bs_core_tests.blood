@@ -141,8 +141,126 @@ test "rank_releases prefers cached non-cam matching episodes and deduplicates ha
         },
     ]
     let ranked = rank_releases(rels, .Some(Episode { season: 5, episode: 3 }), DeviceProfile.dlna_4k())
-    assert ranked.len() == 2
+    assert ranked.len() == 1
     assert ranked[0].info_hash == hash_b
+
+    let allow_profile = DeviceProfile.dlna_4k()
+    allow_profile.allow_cam = true
+    let ranked_with_cam = rank_releases(rels, .Some(Episode { season: 5, episode: 3 }), allow_profile)
+    assert ranked_with_cam.len() == 2
+    assert ranked_with_cam[0].info_hash == hash_b
+    assert ranked_with_cam[1].quality.cam
+}
+
+test "parse_quality detects split CAM/TS/TC/SCR/HC tags without false positives" {
+    let cam_samples: Vec<str> = [
+        "Movie.2026.1080p.HD-TS.x264-GRP",
+        "Movie.2026.1080p.HD.TC.AAC",
+        "Movie.2026.1080p.HD-CAM.x264",
+        "Movie.2026.1080p.HQ.TS.x264",
+        "Movie.2026.1080p.HQCAM.x264",
+        "Movie.2026.1080p.TS.V2.x264-GRP.mkv",
+        "Movie.2026.720p.TC.x264.mp4",
+        "Movie.2026.DVDScr.x264",
+        "Movie.2026.1080p.BDSCR.x264",
+        "Movie.2026.1080p.SCREENER.x264",
+        "Movie.2026.1080p.SCR.x264",
+        "Movie.2026.PreDVD.720p.x264",
+        "Movie.2026.PPVRip.x264",
+        "Movie.2026.R5.LINE.XviD",
+        "Movie.2026.TSRip.x264",
+        "Movie.2026.1080p.KORSUB.HDRip.x264",
+        "Movie.2026.1080p.HC.WEBRip.x264",
+        "Movie.2026.WEB-SCR.x264",
+        "Madame.Web.2024.1080p.TS.x264.mkv",
+        "CAM 1080p",
+    ]
+    for sample in cam_samples {
+        let q = parse_quality(sample)
+        assert q.cam
+    }
+
+    let clean_samples: Vec<str> = [
+        "Show.S01E01.1080p.WEB-DL.H264.ts",
+        "Show.S01E01.1080i.HDTV.MPEG2.TS-GRP.mkv",
+        "Cam.2018.1080p.WEB-DL.x264-GRP.mkv",
+        "Madame.Web.2024.2160p.WEB-DL.DDP5.1.HEVC.mkv",
+        "UFC.300.PPV.1080p.WEB-DL.x264.mkv",
+        "Show.S05E03.1080p.WEB.H264-GRP.mkv",
+    ]
+    for sample in clean_samples {
+        let q = parse_quality(sample)
+        assert !q.cam
+    }
+
+    let dlna = DeviceProfile.dlna_4k()
+    assert !dlna.supports_quality(parse_quality("Movie.2026.1080p.HD-TS.x264"))
+    let dlna_cam = DeviceProfile.dlna_4k()
+    dlna_cam.allow_cam = true
+    assert dlna_cam.supports_quality(parse_quality("Movie.2026.1080p.HD-TS.x264"))
+}
+
+test "parse_quality source tiers format and rank BluRay > WEB-DL > WEBRip > HDTV > DVD > untagged" {
+    let q_remux = parse_quality("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.DV.HDR10Plus-FGT")
+    assert q_remux.source == .Some(.BluRay)
+    assert format_quality(q_remux) == "2160p bluray hevc hdr remux"
+    assert parse_quality("Movie.2024.1080p.Blu-Ray.x264").source == .Some(.BluRay)
+    assert parse_quality("Movie.2024.1080p.WEB-DL.x264").source == .Some(.WebDl)
+    assert parse_quality("Show.S05E03.1080p.WEB.H264-GRP").source == .Some(.WebDl)
+    assert parse_quality("Movie.2024.1080p.WEBRip.x264").source == .Some(.WebRip)
+    assert parse_quality("Show.S01E01.1080p.HDTV.x264").source == .Some(.Hdtv)
+    assert parse_quality("Movie.2005.DVDRip.x264").source == .Some(.Dvd)
+    assert parse_quality("Movie.2024.1080p.x264").source == .None
+
+    let rels: Vec<Release> = [
+        Release {
+            name: "Movie.2024.1080p.x264-UNTAGGED",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "",
+            seeders: 500,
+            quality: parse_quality("Movie.2024.1080p.x264-UNTAGGED"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.HDTV.x264-GRP",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.HDTV.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.WEBRip.x264-GRP",
+            info_hash: "3333333333333333333333333333333333333333",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.WEBRip.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.WEB-DL.x264-GRP",
+            info_hash: "4444444444444444444444444444444444444444",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.WEB-DL.x264-GRP"),
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.1080p.BluRay.x264-GRP",
+            info_hash: "5555555555555555555555555555555555555555",
+            magnet: "",
+            seeders: 30,
+            quality: parse_quality("Movie.2024.1080p.BluRay.x264-GRP"),
+            cached: .Some(true),
+        },
+    ]
+    let ranked = rank_releases(rels, .None, DeviceProfile.dlna_4k())
+    assert ranked.len() == 5
+    assert ranked[0].quality.source == .Some(.BluRay)
+    assert ranked[1].quality.source == .Some(.WebDl)
+    assert ranked[2].quality.source == .Some(.WebRip)
+    assert ranked[3].quality.source == .Some(.Hdtv)
+    assert ranked[4].quality.source == .None
 }
 
 test "extract_info_hash handles hex and base32 magnet links" {
@@ -150,4 +268,70 @@ test "extract_info_hash handles hex and base32 magnet links" {
     assert extract_info_hash("magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Test") == .Some(h)
     // RFC 4648 base32 for 20 zero bytes is 32 'A's
     assert extract_info_hash("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") == .Some("0000000000000000000000000000000000000000")
+}
+
+test "parse_quality and rank_releases prefer Apple-native audio and reject DTS/Hi10P on airplay_remux" {
+    let q_ddp = parse_quality("Movie.2024.2160p.WEB-DL.DDP5.1.HDR.HEVC.mkv")
+    assert q_ddp.resolution == .Some(.P2160)
+    assert q_ddp.codec == .Some(.Hevc)
+    assert q_ddp.audio == .Some(.Eac3)
+    assert q_ddp.hdr
+    assert !q_ddp.hi10p
+
+    let q_dts = parse_quality("Movie.2024.2160p.BluRay.DTS-HD.MA.5.1.x265.mkv")
+    assert q_dts.audio == .Some(.Dts)
+
+    let q_dual = parse_quality("Movie.2024.2160p.BluRay.TrueHD.Atmos.AC3.x265.mkv")
+    assert q_dual.audio == .Some(.Ac3)
+
+    let q_hi10 = parse_quality("[Group] Anime - 01 [1080p 10bit x264 AAC].mkv")
+    assert q_hi10.hi10p
+
+    let ap = DeviceProfile.airplay_remux()
+    assert ap.allow_mkv && ap.allow_hevc && ap.allow_hdr && !ap.allow_dts
+    assert ap.supports_quality(q_ddp)
+    assert !ap.supports_quality(q_hi10)
+
+    let rels: Vec<Release> = [
+        Release {
+            name: "Movie.2024.2160p.BluRay.DTS-HD.MA.5.1.x265.mkv",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "",
+            seeders: 200,
+            quality: q_dts,
+            cached: .Some(true),
+        },
+        Release {
+            name: "Movie.2024.2160p.WEB-DL.DDP5.1.HDR.HEVC.mkv",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "",
+            seeders: 40,
+            quality: q_ddp,
+            cached: .Some(true),
+        },
+    ]
+    let ranked = rank_releases(rels, .None, ap)
+    assert ranked[0].info_hash == "2222222222222222222222222222222222222222"
+}
+
+test "audio extensions classify with MIME types and pick_audio_files orders chapters naturally" {
+    let .Some(m4b_ft) = file_type_of("book.m4b") else { assert false; return }
+    assert m4b_ft.kind == .Audio
+    assert mime_of_path("book.m4b") == "audio/mp4"
+    assert mime_of_path("episode.mp3") == "audio/mpeg"
+    assert mime_of_path("chapter.opus") == "audio/ogg"
+    assert mime_of_path("voice.flac") == "audio/flac"
+    assert is_audio_path("cover.jpg") == false
+    let files: Vec<TorrentFile> = [
+        TorrentFile { index: 0, path: "Book/Chapter 10.mp3", size: 10, link: "u10" },
+        TorrentFile { index: 1, path: "Book/Chapter 2.mp3", size: 10, link: "u2" },
+        TorrentFile { index: 2, path: "Book/Chapter 1.mp3", size: 10, link: "u1" },
+        TorrentFile { index: 3, path: "Book/cover.jpg", size: 10, link: "img" },
+        TorrentFile { index: 4, path: "Sample/sample.mp3", size: 10, link: "s" },
+    ]
+    let picked = pick_audio_files(files)
+    assert picked.len() == 3u64
+    assert picked[0].path == "Book/Chapter 1.mp3"
+    assert picked[1].path == "Book/Chapter 2.mp3"
+    assert picked[2].path == "Book/Chapter 10.mp3"
 }

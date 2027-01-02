@@ -30,6 +30,8 @@ pub fn parse_protocol(name: str) -> Option<bs_core.CastProtocol> {
         .Some(.GoogleCast)
     } else if lower == "airplay" || lower == "airplay2" || lower == "ap" {
         .Some(.AirPlay)
+    } else if lower == "youtube" || lower == "yt" || lower == "youtube-tv" || lower == "lounge" {
+        .Some(.YouTubeLounge)
     } else {
         .None
     }
@@ -41,6 +43,15 @@ pub fn profile_for_device(device: bs_core.CastDevice) -> bs_core.DeviceProfile {
         .Dlna => bs_core.DeviceProfile.dlna_4k(),
         .GoogleCast => bs_core.DeviceProfile.chromecast(),
         .AirPlay => bs_core.DeviceProfile.airplay(),
+        .YouTubeLounge => bs_core.DeviceProfile.youtube_lounge(),
+    }
+}
+
+/// Returns the `DeviceProfile` for `device` when backed by the `bs_remux` HLS fMP4 remuxer.
+pub fn profile_for_device_remux(device: bs_core.CastDevice) -> bs_core.DeviceProfile {
+    match device.protocol {
+        .AirPlay => bs_core.DeviceProfile.airplay_remux(),
+        _ => profile_for_device(device),
     }
 }
 
@@ -254,7 +265,7 @@ pub fn find_device(
 
 priv fn is_video_capable(d: bs_core.CastDevice) -> bool {
     match d.protocol {
-        .Dlna | .GoogleCast => true,
+        .Dlna | .GoogleCast | .YouTubeLounge => true,
         .AirPlay => match d.airplay_features {
             .Some(f) => f.video_v1 || f.video_v2 || f.unified_media_control,
             .None => true,
@@ -400,6 +411,7 @@ priv linear enum CastHandleInner {
     Dlna { renderer: bs_dlna.DlnaRenderer },
     Cast { session: bs_cast.CastSession },
     AirPlay { session: bs_airplay.AirPlaySession },
+    YouTubeLounge { session: bs_youtube.LoungeSession },
 }
 
 pub linear struct CastHandle {
@@ -430,7 +442,7 @@ pub fn CastHandle.connect(
             let port = if device.port == 0 { 7000u16 } else { device.port }
             let mode: bs_airplay.AirPlayMode = match device.airplay_features {
                 .Some(f) => {
-                    if f.unified_media_control && !f.video_v1 {
+                    if f.unified_media_control {
                         .PlayQueue
                     } else {
                         .Auto
@@ -455,7 +467,24 @@ pub fn CastHandle.connect(
             }
             CastHandle { inner: .AirPlay { session } }
         }
+        .YouTubeLounge => {
+            let screen = bs_youtube.LoungeScreen {
+                name: device.name.clone(),
+                screen_id: device.id.clone(),
+                lounge_token: device.location_url.clone(),
+            }
+            let session = bs_youtube.LoungeSession.connect(screen)?
+            CastHandle { inner: .YouTubeLounge { session } }
+        }
     }
+}
+
+/// Connects directly to a paired YouTube TV Lounge screen.
+pub fn CastHandle.connect_youtube_lounge(
+    screen: bs_youtube.LoungeScreen,
+) -> CastHandle needs { http.Client } fails { bs_core.StreamError } {
+    let session = bs_youtube.LoungeSession.connect(screen)?
+    CastHandle { inner: .YouTubeLounge { session } }
 }
 
 /// Starts playing `item` on the connected TV/receiver.
@@ -481,6 +510,75 @@ pub fn CastHandle.play(
             restore_inner(mut handle, .AirPlay { session })
             match res { .Ok(()) => (), .Err(e) => fail e }
         }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try {
+                let .Some(link) = bs_youtube.parse_youtube_url(item.url) else {
+                    fail .Unsupported("YouTube TV Lounge target can only cast YouTube videos")
+                }
+                let start_s = if item.start_position_secs > 0.0 {
+                    std.f64.round(item.start_position_secs).to_u64()
+                } else {
+                    link.start_secs
+                }
+                session.play_video(link.video_id, link.list_id, start_s)?
+            }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Plays a YouTube video on any connected receiver:
+/// - **YouTube Lounge**: sends `setPlaylist` straight to the TV's native YouTube app.
+/// - **Google Cast**: launches the native YouTube Cast app (`233637DE`), fetches its MDX
+///   `screenId`, and starts playback via YouTube Lounge.
+/// - **AirPlay 2 / DLNA**: resolves a playable HLS/MP4 stream via `bs_youtube.resolve_stream`
+///   and starts playback directly on the receiver.
+///
+/// Returns the resolved video title (empty when played natively without a player lookup).
+pub fn CastHandle.play_youtube(
+    mut handle: CastHandle,
+    video_id: str,
+    list_id: str = "",
+    start_secs: u64 = 0,
+    access_token: Option<str> = .None,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => fail .Protocol("cast session is closed"),
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try {
+                session.play_video(video_id, list_id, start_secs)?
+            }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => "", .Err(e) => fail e }
+        }
+        .Cast { session } => {
+            let res: Result<(), bs_core.StreamError> = try {
+                let screen_id = bs_cast.launch_youtube_screen_id(mut session)?
+                let _ = bs_youtube.play_on_screen_id(screen_id, video_id, list_id, start_secs)?
+            }
+            restore_inner(mut handle, .Cast { session })
+            match res { .Ok(()) => "", .Err(e) => fail e }
+        }
+        .Dlna { renderer } => {
+            let res: Result<str, bs_core.StreamError> = try {
+                let resolved = bs_youtube.resolve_stream(video_id, access_token, start_secs.to_f64())?
+                bs_dlna.play(renderer, resolved.item)?
+                resolved.title
+            }
+            restore_inner(mut handle, .Dlna { renderer })
+            match res { .Ok(t) => t, .Err(e) => fail e }
+        }
+        .AirPlay { session } => {
+            let res: Result<str, bs_core.StreamError> = try {
+                let resolved = bs_youtube.resolve_stream(video_id, access_token, start_secs.to_f64())?
+                session.play(resolved.item)?
+                resolved.title
+            }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(t) => t, .Err(e) => fail e }
+        }
     }
 }
 
@@ -504,6 +602,11 @@ pub fn CastHandle.pause(
         .AirPlay { session } => {
             let res: Result<(), bs_core.StreamError> = try { session.pause()? }
             restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.pause()? }
+            restore_inner(mut handle, .YouTubeLounge { session })
             match res { .Ok(()) => (), .Err(e) => fail e }
         }
     }
@@ -531,6 +634,11 @@ pub fn CastHandle.resume(
             restore_inner(mut handle, .AirPlay { session })
             match res { .Ok(()) => (), .Err(e) => fail e }
         }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.resume()? }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
     }
 }
 
@@ -554,6 +662,11 @@ pub fn CastHandle.stop(
         .AirPlay { session } => {
             let res: Result<(), bs_core.StreamError> = try { session.stop()? }
             restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.stop()? }
+            restore_inner(mut handle, .YouTubeLounge { session })
             match res { .Ok(()) => (), .Err(e) => fail e }
         }
     }
@@ -582,6 +695,11 @@ pub fn CastHandle.seek(
             restore_inner(mut handle, .AirPlay { session })
             match res { .Ok(()) => (), .Err(e) => fail e }
         }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.seek(secs)? }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
     }
 }
 
@@ -605,6 +723,11 @@ pub fn CastHandle.status(
         .AirPlay { session } => {
             let res: Result<bs_core.PlaybackStatus, bs_core.StreamError> = try { session.status()? }
             restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(st) => st, .Err(e) => fail e }
+        }
+        .YouTubeLounge { session } => {
+            let res: Result<bs_core.PlaybackStatus, bs_core.StreamError> = try { session.status()? }
+            restore_inner(mut handle, .YouTubeLounge { session })
             match res { .Ok(st) => st, .Err(e) => fail e }
         }
     }
@@ -632,6 +755,11 @@ pub fn CastHandle.set_volume(
             restore_inner(mut handle, .AirPlay { session })
             fail .Unsupported("volume control is not supported over AirPlay video sessions")
         }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.set_volume(volume_0_100)? }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
     }
 }
 
@@ -657,6 +785,29 @@ pub fn CastHandle.set_mute(
             restore_inner(mut handle, .AirPlay { session })
             fail .Unsupported("mute control is not supported over AirPlay video sessions")
         }
+        .YouTubeLounge { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.set_mute(muted)? }
+            restore_inner(mut handle, .YouTubeLounge { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+/// Sends a keepalive / event-drain heartbeat on sessions that require it (AirPlay 2).
+pub fn CastHandle.keepalive(
+    mut handle: CastHandle,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { bs_core.StreamError } {
+    let cur = std.mem.replace(mut handle.inner, .Closed)
+    match cur {
+        .Closed => (),
+        .Dlna { renderer } => restore_inner(mut handle, .Dlna { renderer }),
+        .Cast { session } => restore_inner(mut handle, .Cast { session }),
+        .AirPlay { session } => {
+            let res: Result<(), bs_core.StreamError> = try { session.keepalive()? }
+            restore_inner(mut handle, .AirPlay { session })
+            match res { .Ok(()) => (), .Err(e) => fail e }
+        }
+        .YouTubeLounge { session } => restore_inner(mut handle, .YouTubeLounge { session }),
     }
 }
 
@@ -668,6 +819,7 @@ pub fn CastHandle.close(move handle: CastHandle) needs { std.sys.Net } {
         .Dlna { .. } => (),
         .Cast { session } => bs_cast.close(move session),
         .AirPlay { session } => session.close(),
+        .YouTubeLounge { .. } => (),
     }
 }
 
@@ -678,6 +830,7 @@ priv fn restore_inner(mut handle: CastHandle, move next: CastHandleInner) needs 
         .Dlna { .. } => (),
         .Cast { session } => bs_cast.close(move session),
         .AirPlay { session } => session.close(),
+        .YouTubeLounge { .. } => (),
     }
 }
 

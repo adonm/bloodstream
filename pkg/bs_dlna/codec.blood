@@ -173,7 +173,14 @@ pub fn choose_mime(renderer: DlnaRenderer, item: bs_core.MediaItem) -> str {
 /// Builds a DIDL-Lite XML document for `item` with `mime`, DLNA 1.5 flags, duration,
 /// and companion subtitle tags (`<res>`, `sec:CaptionInfoEx`, and `sec:CaptionInfo`).
 pub fn build_didl_lite(item: bs_core.MediaItem, mime: str) -> str {
-    let upnp_class = if item.is_film { "object.item.videoItem.movie" } else { "object.item.videoItem" }
+    let lower_mime = bs_core.ascii_lower(bs_core.trim_ascii(mime))
+    let upnp_class = if lower_mime.starts_with("audio/") {
+        "object.item.audioItem.musicTrack"
+    } else if item.is_film {
+        "object.item.videoItem.movie"
+    } else {
+        "object.item.videoItem"
+    }
     let size_attr = if item.size_bytes > 0u64 { " size=\"${item.size_bytes}\"" } else { "" }
     let dur_attr = match item.duration_secs {
         .Some(d) => if d > 0.0 && is_finite_f64(d) {

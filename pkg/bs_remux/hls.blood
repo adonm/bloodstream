@@ -1,0 +1,112 @@
+/// RFC 8216 / Apple HLS v7 playlist rendering for fMP4 VOD remux streams.
+namespace bs_remux
+
+/// Formats a non-negative `f64` duration with fixed 6 decimal places (e.g. `"6.006000"`).
+pub fn format_hls_duration(secs: f64) -> str {
+    let clamped = if secs < 0.001 { 0.001 } else { secs }
+    let micros = std.f64.round(clamped * 1_000_000.0).to_u64()
+    let whole = micros / 1_000_000u64
+    let frac = micros % 1_000_000u64
+    "${whole}.${pad6(frac)}"
+}
+
+priv fn pad6(n: u64) -> str {
+    let s = "${n}"
+    if s.len() >= 6u64 {
+        return s
+    }
+    let out = ""
+    let zeros = 6u64 - s.len()
+    for _ in 0u64..zeros {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+priv fn sanitize_hls_quoted(raw: str) -> str {
+    let out = ""
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' || b == '\r' || b == '\n' {
+            out.push(" ")
+        } else {
+            let ch: view str = raw[i..i + 1u64]
+            out.push(ch.to_owned())
+        }
+    }
+    out
+}
+
+/// Renders the HLS v7 multivariant (`master.m3u8`) playlist for `plan`.
+pub fn render_master_playlist(
+    plan: RemuxPlan,
+    media_uri: str = "media.m3u8",
+    subtitles: [HlsSubtitleTrack] = [],
+) -> str {
+    let codecs = plan.video.codec_string.clone()
+    if plan.audio is .Some(aud) && !aud.codec_string.is_empty() {
+        codecs.push(",")
+        codecs.push(aud.codec_string)
+    }
+    let bw = if plan.bandwidth_bps > 0u64 { plan.bandwidth_bps } else { 8_000_000u64 }
+    let w = if plan.video.display_width > 0u32 { plan.video.display_width } else { plan.video.width }
+    let h = if plan.video.display_height > 0u32 { plan.video.display_height } else { plan.video.height }
+
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    let has_subs = !subtitles.is_empty()
+    if has_subs {
+        for sub in subtitles {
+            let lang = sanitize_hls_quoted(if sub.language.is_empty() { "und" } else { sub.language })
+            let name = sanitize_hls_quoted(if sub.name.is_empty() { lang.clone() } else { sub.name })
+            let def_str = if sub.is_default { "YES" } else { "NO" }
+            out.push("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"${name}\",LANGUAGE=\"${lang}\",AUTOSELECT=YES,DEFAULT=${def_str},URI=\"${sub.playlist_uri}\"\n")
+        }
+    }
+    out.push("#EXT-X-STREAM-INF:BANDWIDTH=${bw},AVERAGE-BANDWIDTH=${bw},RESOLUTION=${w}x${h},CODECS=\"${codecs}\"")
+    if has_subs {
+        out.push(",SUBTITLES=\"subs\"")
+    }
+    out.push("\n${media_uri}\n")
+    out
+}
+
+/// Renders the HLS v7 VOD media playlist (`media.m3u8`) referencing `init_uri` and
+/// `${seg_uri_prefix}<index>.m4s`.
+pub fn render_media_playlist(
+    plan: RemuxPlan,
+    init_uri: str = "init.mp4",
+    seg_uri_prefix: str = "seg_",
+) -> str {
+    let max_dur: f64 = 1.0
+    for seg in plan.segments {
+        if seg.duration_secs > max_dur {
+            max_dur = seg.duration_secs
+        }
+    }
+    let target_dur = std.f64.ceil(max_dur).to_u64()
+    if target_dur == 0u64 {
+        target_dur = 1u64
+    }
+
+    let out = "#EXTM3U\n"
+    out.push("#EXT-X-VERSION:7\n")
+    out.push("#EXT-X-TARGETDURATION:${target_dur}\n")
+    out.push("#EXT-X-MEDIA-SEQUENCE:0\n")
+    out.push("#EXT-X-PLAYLIST-TYPE:VOD\n")
+    out.push("#EXT-X-INDEPENDENT-SEGMENTS\n")
+    out.push("#EXT-X-MAP:URI=\"${init_uri}\"\n")
+    for seg in plan.segments {
+        out.push("#EXTINF:${format_hls_duration(seg.duration_secs)},\n")
+        out.push("${seg_uri_prefix}${seg.index}.m4s\n")
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    out
+}
+
+/// Renders a single-segment VOD WebVTT subtitle media playlist for companion subtitles.
+pub fn render_subtitle_playlist(vtt_uri: str, duration_secs: f64) -> str {
+    let dur = if duration_secs > 1.0 { duration_secs } else { 7200.0 }
+    let target = std.f64.ceil(dur).to_u64()
+    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:${format_hls_duration(dur)},\n${vtt_uri}\n#EXT-X-ENDLIST\n"
+}

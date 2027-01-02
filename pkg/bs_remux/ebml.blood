@@ -1,0 +1,1354 @@
+/// Pure-Blood EBML / Matroska (`MKV`) container parser and on-demand cluster demuxer.
+///
+/// Parses `EBML` header, `SeekHead` (including chained secondary `SeekHead`), `Info`,
+/// `Tracks` (with HDR `Colour` metadata and `ContentEncodings` header-stripping / zlib),
+/// `Cues` keyframe index, and `Cluster` (`SimpleBlock` + `BlockGroup` + all 4 lacing modes).
+namespace bs_remux
+
+// Top-level & structural EBML/Matroska element IDs.
+pub const EBML_ID_HEADER: u32 = 0x1A45_DFA3u32
+pub const EBML_ID_SEGMENT: u32 = 0x1853_8067u32
+pub const EBML_ID_SEEK_HEAD: u32 = 0x114D_9B74u32
+pub const EBML_ID_SEEK: u32 = 0x4DBBu32
+pub const EBML_ID_SEEK_ID: u32 = 0x53ABu32
+pub const EBML_ID_SEEK_POSITION: u32 = 0x53ACu32
+pub const EBML_ID_INFO: u32 = 0x1549_A966u32
+pub const EBML_ID_TRACKS: u32 = 0x1654_AE6Bu32
+pub const EBML_ID_CUES: u32 = 0x1C53_BB6Bu32
+pub const EBML_ID_CLUSTER: u32 = 0x1F43_B675u32
+pub const EBML_ID_CHAPTERS: u32 = 0x1043_A770u32
+pub const EBML_ID_TAGS: u32 = 0x1254_C367u32
+pub const EBML_ID_ATTACHMENTS: u32 = 0x1941_A469u32
+
+// Info child IDs.
+priv const ID_TIMESTAMP_SCALE: u32 = 0x2A_D7B1u32
+priv const ID_DURATION: u32 = 0x4489u32
+
+// Tracks child IDs.
+priv const ID_TRACK_ENTRY: u32 = 0xAEu32
+priv const ID_TRACK_NUMBER: u32 = 0xD7u32
+priv const ID_TRACK_TYPE: u32 = 0x83u32
+priv const ID_FLAG_ENABLED: u32 = 0xB9u32
+priv const ID_FLAG_DEFAULT: u32 = 0x88u32
+priv const ID_DEFAULT_DURATION: u32 = 0x23_E383u32
+priv const ID_NAME: u32 = 0x536Eu32
+priv const ID_LANGUAGE: u32 = 0x22_B59Cu32
+priv const ID_LANGUAGE_BCP47: u32 = 0x22_B59Du32
+priv const ID_CODEC_ID: u32 = 0x86u32
+priv const ID_CODEC_PRIVATE: u32 = 0x63A2u32
+priv const ID_VIDEO: u32 = 0xE0u32
+priv const ID_PIXEL_WIDTH: u32 = 0xB0u32
+priv const ID_PIXEL_HEIGHT: u32 = 0xBAu32
+priv const ID_DISPLAY_WIDTH: u32 = 0x54B0u32
+priv const ID_DISPLAY_HEIGHT: u32 = 0x54BAu32
+priv const ID_COLOUR: u32 = 0x55B0u32
+priv const ID_MATRIX_COEFFS: u32 = 0x55B1u32
+priv const ID_COLOUR_RANGE: u32 = 0x55B9u32
+priv const ID_TRANSFER_CHARS: u32 = 0x55BAu32
+priv const ID_PRIMARIES: u32 = 0x55BBu32
+priv const ID_MAX_CLL: u32 = 0x55BCu32
+priv const ID_MAX_FALL: u32 = 0x55BDu32
+priv const ID_AUDIO: u32 = 0xE1u32
+priv const ID_SAMPLING_FREQ: u32 = 0xB5u32
+priv const ID_OUTPUT_SAMPLING_FREQ: u32 = 0x78B5u32
+priv const ID_CHANNELS: u32 = 0x9Fu32
+priv const ID_BIT_DEPTH: u32 = 0x6264u32
+priv const ID_CONTENT_ENCODINGS: u32 = 0x6D80u32
+priv const ID_CONTENT_ENCODING: u32 = 0x6240u32
+priv const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033u32
+priv const ID_CONTENT_COMPRESSION: u32 = 0x5034u32
+priv const ID_CONTENT_COMP_ALGO: u32 = 0x4254u32
+priv const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255u32
+
+// Cues child IDs.
+priv const ID_CUE_POINT: u32 = 0xBBu32
+priv const ID_CUE_TIME: u32 = 0xB3u32
+priv const ID_CUE_TRACK_POSITIONS: u32 = 0xB7u32
+priv const ID_CUE_TRACK: u32 = 0xF7u32
+priv const ID_CUE_CLUSTER_POSITION: u32 = 0xF1u32
+
+// Cluster child IDs.
+priv const ID_CLUSTER_TIMESTAMP: u32 = 0xE7u32
+priv const ID_SIMPLE_BLOCK: u32 = 0xA3u32
+priv const ID_BLOCK_GROUP: u32 = 0xA0u32
+priv const ID_BLOCK: u32 = 0xA1u32
+priv const ID_BLOCK_DURATION: u32 = 0x9Bu32
+priv const ID_REFERENCE_BLOCK: u32 = 0xFBu32
+
+/// Decoded EBML element header.
+@derive(Copy, Eq, Show)
+pub struct EbmlElem {
+    pub id: u32
+    pub data_offset: u64
+    pub data_size: Option<u64>
+    pub end_offset: Option<u64>
+}
+
+/// Reads an EBML element ID (1..4 bytes, marker bit preserved). Returns `(id, bytes_read)`.
+@budget(max_heap_allocs: 0)
+pub fn read_ebml_id(data: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos >= data.len() {
+        return .None
+    }
+    let first = data[pos]
+    if first == 0u8 {
+        return .None
+    }
+    let width: u64 = if (first & 0x80u8) != 0u8 {
+        1u64
+    } else if (first & 0x40u8) != 0u8 {
+        2u64
+    } else if (first & 0x20u8) != 0u8 {
+        3u64
+    } else if (first & 0x10u8) != 0u8 {
+        4u64
+    } else {
+        return .None
+    }
+    if pos + width > data.len() {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0u64..width {
+        val = (val << 8u32) | data[pos + i].to_u32()
+    }
+    .Some((val, width))
+}
+
+/// Reads an EBML VINT unsigned integer where all-ones is not treated specially (track numbers, lacing).
+@budget(max_heap_allocs: 0)
+pub fn read_ebml_vint_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= data.len() {
+        return .None
+    }
+    let first = data[pos]
+    if first == 0u8 {
+        return .None
+    }
+    let width: u64 = 1u64
+    let mask: u8 = 0x80u8
+    while width <= 8u64 && (first & mask) == 0u8 {
+        width += 1u64
+        mask = mask >> 1u8
+    }
+    if width > 8u64 || pos + width > data.len() {
+        return .None
+    }
+    let val = (first & (mask - 1u8)).to_u64()
+    for i in 1u64..width {
+        val = (val << 8u64) | data[pos + i].to_u64()
+    }
+    .Some((val, width))
+}
+
+/// Reads an EBML VINT unsigned integer (1..8 bytes, marker bit cleared).
+/// Returns `(Option<u64>, bytes_read)` where `.None` indicates an all-ones unknown size.
+@budget(max_heap_allocs: 0)
+pub fn read_ebml_vint_size(data: [u8], pos: u64) -> Option<(Option<u64>, u64)> {
+    let (val, width) = read_ebml_vint_u64(data, pos)?
+    let all_ones: u64 = (1u64 << (7u64 * width)) - 1u64
+    if val == all_ones {
+        .Some((.None, width))
+    } else {
+        .Some((.Some(val), width))
+    }
+}
+
+/// Reads an EBML signed VINT (used for EBML lacing frame-size deltas).
+@budget(max_heap_allocs: 0)
+pub fn read_ebml_vint_i64(data: [u8], pos: u64) -> Option<(i64, u64)> {
+    let (raw, width) = read_ebml_vint_u64(data, pos)?
+    let bias: u64 = (1u64 << (7u64 * width - 1u64)) - 1u64
+    .Some((raw.cast_signed() - bias.cast_signed(), width))
+}
+
+/// Reads an EBML element header (ID + size) starting at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn read_ebml_elem(data: [u8], pos: u64) -> Option<EbmlElem> {
+    let (id, id_len) = read_ebml_id(data, pos)?
+    let (size_opt, sz_len) = read_ebml_vint_size(data, pos + id_len)?
+    let data_offset = pos + id_len + sz_len
+    let end_offset: Option<u64> = match size_opt {
+        .Some(sz) => {
+            if data_offset > std.u64.MAX - sz { Option<u64>.None } else { Option<u64>.Some(data_offset + sz) }
+        }
+        .None => Option<u64>.None,
+    }
+    .Some(EbmlElem { id, data_offset, data_size: size_opt, end_offset })
+}
+
+priv fn read_be_u64(data: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let n = std.num.min(data.len(), 8u64)
+    for i in 0u64..n {
+        acc = (acc << 8u64) | data[i].to_u64()
+    }
+    acc
+}
+
+priv fn read_ebml_float(data: [u8]) -> f64 {
+    if data.len() == 4u64 {
+        let bits = read_be_u64(data).to_u32()
+        std.f32.from_bits(bits).to_f64()
+    } else if data.len() == 8u64 {
+        let bits = read_be_u64(data)
+        std.f64.from_bits(bits)
+    } else {
+        0.0
+    }
+}
+
+priv fn read_ebml_str(data: [u8]) -> str {
+    let end = data.len()
+    while end > 0u64 && data[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(data[0u64..end])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extracted byte positions (relative to Segment data start) from Matroska `SeekHead`.
+@derive(Eq, Show)
+pub struct MkvSeekPositions {
+    pub info_pos: Option<u64> = .None
+    pub tracks_pos: Option<u64> = .None
+    pub cues_pos: Option<u64> = .None
+    pub extra_seek_heads: Vec<u64> = []
+}
+
+/// Parses a Matroska `SeekHead` element payload into relative Segment byte positions.
+pub fn parse_mkv_seek_head(data: [u8]) -> MkvSeekPositions {
+    let out = MkvSeekPositions {}
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        if el.id == EBML_ID_SEEK {
+            let seek_id: Option<u32> = .None
+            let seek_pos: Option<u64> = .None
+            let sp = el.data_offset
+            while sp < end {
+                let .Some(sub) = read_ebml_elem(data, sp) else { break }
+                let .Some(sub_end) = sub.end_offset else { break }
+                if sub_end > end { break }
+                if sub.id == EBML_ID_SEEK_ID {
+                    seek_id = .Some(read_be_u64(data[sub.data_offset..sub_end]).to_u32())
+                } else if sub.id == EBML_ID_SEEK_POSITION {
+                    seek_pos = .Some(read_be_u64(data[sub.data_offset..sub_end]))
+                }
+                sp = sub_end
+            }
+            if seek_id is .Some(sid) && seek_pos is .Some(spos) {
+                if sid == EBML_ID_INFO && out.info_pos.is_none() {
+                    out.info_pos = .Some(spos)
+                } else if sid == EBML_ID_TRACKS && out.tracks_pos.is_none() {
+                    out.tracks_pos = .Some(spos)
+                } else if sid == EBML_ID_CUES && out.cues_pos.is_none() {
+                    out.cues_pos = .Some(spos)
+                } else if sid == EBML_ID_SEEK_HEAD {
+                    out.extra_seek_heads.push(spos)
+                }
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+/// Parsed Matroska `Info` metadata.
+@derive(Copy, Eq, Show)
+pub struct MkvInfo {
+    pub timestamp_scale_ns: u64 = 1_000_000u64
+    pub duration_ticks: f64 = 0.0
+}
+
+pub fn MkvInfo.duration_secs(info: MkvInfo) -> f64 {
+    if info.duration_ticks <= 0.0 || info.timestamp_scale_ns == 0u64 {
+        return 0.0
+    }
+    (info.duration_ticks * info.timestamp_scale_ns.to_f64()) / 1_000_000_000.0
+}
+
+/// Parses a Matroska `Info` element payload.
+pub fn parse_mkv_info(data: [u8]) -> MkvInfo {
+    let info = MkvInfo {}
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        if el.id == ID_TIMESTAMP_SCALE {
+            let v = read_be_u64(data[el.data_offset..end])
+            if v > 0u64 {
+                info.timestamp_scale_ns = v
+            }
+        } else if el.id == ID_DURATION {
+            info.duration_ticks = read_ebml_float(data[el.data_offset..end])
+        }
+        pos = end
+    }
+    info
+}
+
+/// Raw parsed Matroska `TrackEntry`.
+@derive(Eq, Show)
+pub struct MkvRawTrack {
+    pub track_number: u32 = 0u32
+    pub track_type: u8 = 0u8
+    pub flag_enabled: bool = true
+    pub flag_default: bool = true
+    pub default_duration_ns: u64 = 0u64
+    pub name: str = ""
+    pub language: str = "und"
+    pub codec_id: str = ""
+    pub codec_private: Vec<u8> = []
+    pub pixel_width: u32 = 0u32
+    pub pixel_height: u32 = 0u32
+    pub display_width: u32 = 0u32
+    pub display_height: u32 = 0u32
+    pub color: Option<ColorInfo> = .None
+    pub sampling_freq: f64 = 0.0
+    pub output_sampling_freq: f64 = 0.0
+    pub channels: u16 = 2u16
+    pub bit_depth: u16 = 16u16
+    pub header_strip: Vec<u8> = []
+    pub zlib_compressed: bool = false
+    pub unsupported_encoding: bool = false
+}
+
+/// Parses a Matroska `Tracks` element payload into raw tracks.
+pub fn parse_mkv_tracks(data: [u8]) -> Vec<MkvRawTrack> {
+    let out: Vec<MkvRawTrack> = []
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        if el.id == ID_TRACK_ENTRY {
+            let tr = parse_mkv_track_entry(data[el.data_offset..end])
+            if tr.track_number > 0u32 {
+                out.push(tr)
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+priv fn parse_mkv_track_entry(data: [u8]) -> MkvRawTrack {
+    let tr = MkvRawTrack {}
+    let has_bcp47 = false
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        let body = data[el.data_offset..end]
+        if el.id == ID_TRACK_NUMBER {
+            tr.track_number = read_be_u64(body).to_u32()
+        } else if el.id == ID_TRACK_TYPE {
+            tr.track_type = read_be_u64(body).to_u8()
+        } else if el.id == ID_FLAG_ENABLED {
+            tr.flag_enabled = read_be_u64(body) != 0u64
+        } else if el.id == ID_FLAG_DEFAULT {
+            tr.flag_default = read_be_u64(body) != 0u64
+        } else if el.id == ID_DEFAULT_DURATION {
+            tr.default_duration_ns = read_be_u64(body)
+        } else if el.id == ID_NAME {
+            tr.name = read_ebml_str(body)
+        } else if el.id == ID_LANGUAGE_BCP47 {
+            tr.language = normalize_iso639_2(read_ebml_str(body))
+            has_bcp47 = true
+        } else if el.id == ID_LANGUAGE && !has_bcp47 {
+            tr.language = normalize_iso639_2(read_ebml_str(body))
+        } else if el.id == ID_CODEC_ID {
+            tr.codec_id = read_ebml_str(body)
+        } else if el.id == ID_CODEC_PRIVATE {
+            let b = std.bytes.Bytes.with_capacity(body.len())
+            b.push_bytes(body)
+            tr.codec_private = std.bytes.Bytes.into_vec(move b)
+        } else if el.id == ID_VIDEO {
+            parse_mkv_video_fields(body, mut tr)
+        } else if el.id == ID_AUDIO {
+            parse_mkv_audio_fields(body, mut tr)
+        } else if el.id == ID_CONTENT_ENCODINGS {
+            parse_mkv_content_encodings(body, mut tr)
+        }
+        pos = end
+    }
+    tr
+}
+
+priv fn parse_mkv_video_fields(data: [u8], mut tr: MkvRawTrack) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        let body = data[el.data_offset..end]
+        if el.id == ID_PIXEL_WIDTH {
+            tr.pixel_width = read_be_u64(body).to_u32()
+        } else if el.id == ID_PIXEL_HEIGHT {
+            tr.pixel_height = read_be_u64(body).to_u32()
+        } else if el.id == ID_DISPLAY_WIDTH {
+            tr.display_width = read_be_u64(body).to_u32()
+        } else if el.id == ID_DISPLAY_HEIGHT {
+            tr.display_height = read_be_u64(body).to_u32()
+        } else if el.id == ID_COLOUR {
+            tr.color = parse_mkv_colour(body)
+        }
+        pos = end
+    }
+}
+
+priv fn parse_mkv_colour(data: [u8]) -> Option<ColorInfo> {
+    let ci = ColorInfo {}
+    let max_cll: u16 = 0u16
+    let max_fall: u16 = 0u16
+    let saw_any = false
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        let body = data[el.data_offset..end]
+        if el.id == ID_PRIMARIES {
+            ci.colour_primaries = read_be_u64(body).to_u16()
+            saw_any = true
+        } else if el.id == ID_TRANSFER_CHARS {
+            ci.transfer_characteristics = read_be_u64(body).to_u16()
+            saw_any = true
+        } else if el.id == ID_MATRIX_COEFFS {
+            ci.matrix_coefficients = read_be_u64(body).to_u16()
+            saw_any = true
+        } else if el.id == ID_COLOUR_RANGE {
+            ci.full_range = read_be_u64(body) == 2u64
+            saw_any = true
+        } else if el.id == ID_MAX_CLL {
+            max_cll = read_be_u64(body).to_u16()
+            saw_any = true
+        } else if el.id == ID_MAX_FALL {
+            max_fall = read_be_u64(body).to_u16()
+            saw_any = true
+        }
+        pos = end
+    }
+    if max_cll > 0u16 || max_fall > 0u16 {
+        let cb = std.bytes.Bytes.with_capacity(4u64)
+        cb.push_u16_be(max_cll)
+        cb.push_u16_be(max_fall)
+        ci.clli = std.bytes.Bytes.into_vec(move cb)
+    }
+    if saw_any { .Some(ci) } else { .None }
+}
+
+priv fn parse_mkv_audio_fields(data: [u8], mut tr: MkvRawTrack) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        let body = data[el.data_offset..end]
+        if el.id == ID_SAMPLING_FREQ {
+            tr.sampling_freq = read_ebml_float(body)
+        } else if el.id == ID_OUTPUT_SAMPLING_FREQ {
+            tr.output_sampling_freq = read_ebml_float(body)
+        } else if el.id == ID_CHANNELS {
+            let ch = read_be_u64(body).to_u16()
+            if ch > 0u16 { tr.channels = ch }
+        } else if el.id == ID_BIT_DEPTH {
+            let bd = read_be_u64(body).to_u16()
+            if bd > 0u16 { tr.bit_depth = bd }
+        }
+        pos = end
+    }
+}
+
+priv fn parse_mkv_content_encodings(data: [u8], mut tr: MkvRawTrack) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        if el.id == ID_CONTENT_ENCODING {
+            let enc_type: u64 = 0u64
+            let comp_algo: u64 = 0u64
+            let has_comp = false
+            let comp_settings: Vec<u8> = []
+            let ep = el.data_offset
+            while ep < end {
+                let .Some(sub) = read_ebml_elem(data, ep) else { break }
+                let .Some(sub_end) = sub.end_offset else { break }
+                if sub_end > end { break }
+                if sub.id == ID_CONTENT_ENCODING_TYPE {
+                    enc_type = read_be_u64(data[sub.data_offset..sub_end])
+                } else if sub.id == ID_CONTENT_COMPRESSION {
+                    has_comp = true
+                    let cp = sub.data_offset
+                    while cp < sub_end {
+                        let .Some(cel) = read_ebml_elem(data, cp) else { break }
+                        let .Some(cend) = cel.end_offset else { break }
+                        if cend > sub_end { break }
+                        if cel.id == ID_CONTENT_COMP_ALGO {
+                            comp_algo = read_be_u64(data[cel.data_offset..cend])
+                        } else if cel.id == ID_CONTENT_COMP_SETTINGS {
+                            let b = std.bytes.Bytes.with_capacity(cend - cel.data_offset)
+                            b.push_bytes(data[cel.data_offset..cend])
+                            comp_settings = std.bytes.Bytes.into_vec(move b)
+                        }
+                        cp = cend
+                    }
+                }
+                ep = sub_end
+            }
+            if enc_type != 0u64 {
+                // Encryption (enc_type == 1) is not supported.
+                tr.unsupported_encoding = true
+            } else if has_comp {
+                if comp_algo == 3u64 {
+                    tr.header_strip = comp_settings
+                } else if comp_algo == 0u64 {
+                    tr.zlib_compressed = true
+                } else {
+                    tr.unsupported_encoding = true
+                }
+            }
+        }
+        pos = end
+    }
+}
+
+/// Selected MKV video + optional audio track pair prior to AC-3/E-AC-3 first-frame inspection.
+@derive(Eq, Show)
+pub struct SelectedMkvTracks {
+    pub video: VideoTrackConfig
+    pub audio: Option<AudioTrackConfig> = .None
+    pub needs_audio_frame_probe: bool = false
+    pub had_unsupported_audio_only: bool = false
+}
+
+/// Picks the best Apple TV compatible video and audio tracks from Matroska `Tracks`.
+pub fn select_mkv_tracks(tracks: [MkvRawTrack]) -> SelectedMkvTracks fails { bs_core.StreamError } {
+    let best_video: Option<MkvRawTrack> = .None
+    let best_video_score: i64 = -10_000i64
+    let saw_video = false
+    let saw_hi10p_h264 = false
+
+    let best_audio: Option<MkvRawTrack> = .None
+    let best_audio_codec: AudioCodec = .Aac
+    let best_audio_score: i64 = -10_000i64
+    let saw_any_audio = false
+
+    for tr in tracks {
+        if !tr.flag_enabled || tr.unsupported_encoding {
+            continue
+        }
+        if tr.track_type == 1u8 {
+            saw_video = true
+            let ok_codec = tr.codec_id == "V_MPEG4/ISO/AVC" || tr.codec_id == "V_MPEGH/ISO/HEVC"
+            if !ok_codec || tr.codec_private.is_empty() {
+                continue
+            }
+            if tr.codec_id == "V_MPEG4/ISO/AVC" && !avc_is_8bit_apple_compatible(tr.codec_private.view_of()) {
+                saw_hi10p_h264 = true
+                continue
+            }
+            let sc: i64 = 0i64
+            if tr.flag_default { sc += 100i64 }
+            if tr.pixel_width >= 1920u32 { sc += 50i64 }
+            if sc > best_video_score {
+                best_video_score = sc
+                best_video = .Some(tr.clone())
+            }
+        } else if tr.track_type == 2u8 {
+            saw_any_audio = true
+            if classify_mkv_audio_codec(tr.codec_id) is .Some(ac) {
+                let sc = score_audio_candidate(ac, tr.language, tr.flag_default, tr.channels)
+                if sc > best_audio_score {
+                    best_audio_score = sc
+                    best_audio_codec = ac
+                    best_audio = .Some(tr.clone())
+                }
+            }
+        }
+    }
+
+    let .Some(vtr) = best_video else {
+        if saw_hi10p_h264 {
+            fail .Unsupported("Matroska H.264 10-bit (Hi10P) video is not hardware-decodable on Apple TV")
+        }
+        if saw_video {
+            fail .Unsupported("Matroska video codec is not Apple-compatible (requires H.264 or HEVC)")
+        }
+        fail .Protocol("Matroska file contains no video track")
+    }
+
+    let vcodec: VideoCodec = if vtr.codec_id == "V_MPEGH/ISO/HEVC" { .Hevc } else { .Avc }
+    let nal_len = if vcodec == .Hevc {
+        hevc_nal_length_size(vtr.codec_private.view_of())
+    } else {
+        avc_nal_length_size(vtr.codec_private.view_of())
+    }
+    let vcodec_str = if vcodec == .Hevc {
+        hevc_codec_string(vtr.codec_private.view_of())
+    } else {
+        avc_codec_string(vtr.codec_private.view_of())
+    }
+    let def_dur_90k: u32 = if vtr.default_duration_ns > 0u64 {
+        let d = mul_div_u64(vtr.default_duration_ns, 90_000u64, 1_000_000_000u64)
+        if d > 0u64 && d < 90_000u64 { d.to_u32() } else { 3754u32 }
+    } else {
+        3754u32
+    }
+    let disp_w = if vtr.display_width > 0u32 { vtr.display_width } else { vtr.pixel_width }
+    let disp_h = if vtr.display_height > 0u32 { vtr.display_height } else { vtr.pixel_height }
+
+    let video_cfg = VideoTrackConfig {
+        source_track_id: vtr.track_number,
+        codec: vcodec,
+        width: if vtr.pixel_width > 0u32 { vtr.pixel_width } else { 1920u32 },
+        height: if vtr.pixel_height > 0u32 { vtr.pixel_height } else { 1080u32 },
+        display_width: if disp_w > 0u32 { disp_w } else { 1920u32 },
+        display_height: if disp_h > 0u32 { disp_h } else { 1080u32 },
+        timescale: 90_000u32,
+        default_sample_duration: def_dur_90k,
+        codec_config: vtr.codec_private,
+        nal_length_size: nal_len,
+        strip_inband_param_sets: vcodec == .Hevc,
+        codec_string: vcodec_str,
+        language: vtr.language,
+        color: vtr.color,
+        header_strip: vtr.header_strip,
+        zlib_compressed: vtr.zlib_compressed,
+    }
+
+    let needs_probe = false
+    let audio_opt: Option<AudioTrackConfig> = match best_audio {
+        .Some(atr) => {
+            let base_sr = if atr.sampling_freq > 0.0 {
+                std.f64.round(atr.sampling_freq).to_u32()
+            } else {
+                48_000u32
+            }
+            let out_sr = if atr.output_sampling_freq > 0.0 {
+                std.f64.round(atr.output_sampling_freq).to_u32()
+            } else {
+                base_sr
+            }
+            let (cfg_bytes, codec_str, frame_samples, want_probe) = match best_audio_codec {
+                .Aac => {
+                    let asc = if !atr.codec_private.is_empty() {
+                        atr.codec_private.clone()
+                    } else {
+                        let aot: u8 = if atr.codec_id.contains("SBR") {
+                            5u8
+                        } else if atr.codec_id.contains("MAIN") {
+                            1u8
+                        } else if atr.codec_id.contains("SSR") {
+                            3u8
+                        } else {
+                            2u8
+                        }
+                        synthesize_aac_asc(base_sr, atr.channels, aot)
+                    }
+                    let fs: u32 = if out_sr > base_sr && base_sr > 0u32 { 2048u32 } else { 1024u32 }
+                    (asc.clone(), aac_codec_string(asc.view_of()), fs, false)
+                }
+                .Ac3 => {
+                    needs_probe = true
+                    let empty_cfg: Vec<u8> = []
+                    (empty_cfg, "ac-3", 1536u32, true)
+                }
+                .Eac3 => {
+                    needs_probe = true
+                    let empty_cfg: Vec<u8> = []
+                    (empty_cfg, "ec-3", 1536u32, true)
+                }
+                .Flac => {
+                    let dfla = parse_flac_dfla(atr.codec_private.view_of()) ?? []
+                    let fs: u32 = if atr.default_duration_ns > 0u64 {
+                        let s = mul_div_u64(atr.default_duration_ns, base_sr.to_u64(), 1_000_000_000u64)
+                        if s > 0u64 { s.to_u32() } else { 4096u32 }
+                    } else {
+                        4096u32
+                    }
+                    (dfla, "fLaC", fs, false)
+                }
+                .Alac => {
+                    let alac = parse_alac_config(atr.codec_private.view_of()) ?? []
+                    (alac, "alac", 4096u32, false)
+                }
+            }
+            if want_probe {
+                needs_probe = true
+            }
+            let effective_sr = if best_audio_codec == .Aac && out_sr > base_sr { out_sr } else { base_sr }
+            .Some(AudioTrackConfig {
+                source_track_id: atr.track_number,
+                codec: best_audio_codec,
+                sample_rate: effective_sr,
+                channels: atr.channels,
+                sample_size: atr.bit_depth,
+                timescale: effective_sr,
+                frame_samples,
+                codec_config: cfg_bytes,
+                codec_string: codec_str,
+                language: atr.language,
+                name: atr.name,
+                header_strip: atr.header_strip,
+                zlib_compressed: atr.zlib_compressed,
+            })
+        }
+        .None => .None,
+    }
+
+    SelectedMkvTracks {
+        video: video_cfg,
+        audio: audio_opt,
+        needs_audio_frame_probe: needs_probe,
+        had_unsupported_audio_only: saw_any_audio && audio_opt.is_none(),
+    }
+}
+
+priv fn classify_mkv_audio_codec(codec_id: str) -> Option<AudioCodec> {
+    if codec_id == "A_AAC" || codec_id.starts_with("A_AAC/") {
+        return .Some(.Aac)
+    }
+    if codec_id == "A_AC3" {
+        return .Some(.Ac3)
+    }
+    if codec_id == "A_EAC3" {
+        return .Some(.Eac3)
+    }
+    if codec_id == "A_FLAC" {
+        return .Some(.Flac)
+    }
+    if codec_id == "A_ALAC" {
+        return .Some(.Alac)
+    }
+    .None
+}
+
+/// Shared audio-track preference score used by both MKV and MP4 track selection.
+@budget(max_heap_allocs: 0)
+pub fn score_audio_candidate(codec: AudioCodec, language: str, is_default: bool, channels: u16) -> i64 {
+    let sc: i64 = 0i64
+    if language == "eng" {
+        sc += 300i64
+    } else if language == "und" {
+        sc += 100i64
+    }
+    if is_default {
+        sc += 150i64
+    }
+    let codec_pts: i64 = match codec {
+        .Eac3 => 120i64,
+        .Ac3 => 100i64,
+        .Aac => 90i64,
+        .Flac => 70i64,
+        .Alac => 70i64,
+    }
+    sc += codec_pts
+    if channels >= 6u16 {
+        sc += 40i64
+    } else if channels >= 2u16 {
+        sc += 20i64
+    }
+    sc
+}
+
+/// Parsed Matroska `CuePoint` entry.
+@derive(Copy, Eq, Show)
+pub struct MkvCuePoint {
+    pub time_ticks: u64
+    pub track_number: u32
+    pub cluster_pos: u64
+}
+
+/// Parses a Matroska `Cues` element payload into cue points.
+pub fn parse_mkv_cues(data: [u8]) -> Vec<MkvCuePoint> {
+    let out: Vec<MkvCuePoint> = []
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(el) = read_ebml_elem(data, pos) else { break }
+        let .Some(end) = el.end_offset else { break }
+        if end > data.len() { break }
+        if el.id == ID_CUE_POINT {
+            let cue_time: Option<u64> = .None
+            let cp = el.data_offset
+            while cp < end {
+                let .Some(sub) = read_ebml_elem(data, cp) else { break }
+                let .Some(sub_end) = sub.end_offset else { break }
+                if sub_end > end { break }
+                if sub.id == ID_CUE_TIME {
+                    cue_time = .Some(read_be_u64(data[sub.data_offset..sub_end]))
+                } else if sub.id == ID_CUE_TRACK_POSITIONS {
+                    let trk: Option<u32> = .None
+                    let cpos: Option<u64> = .None
+                    let tp = sub.data_offset
+                    while tp < sub_end {
+                        let .Some(tel) = read_ebml_elem(data, tp) else { break }
+                        let .Some(tend) = tel.end_offset else { break }
+                        if tend > sub_end { break }
+                        if tel.id == ID_CUE_TRACK {
+                            trk = .Some(read_be_u64(data[tel.data_offset..tend]).to_u32())
+                        } else if tel.id == ID_CUE_CLUSTER_POSITION {
+                            cpos = .Some(read_be_u64(data[tel.data_offset..tend]))
+                        }
+                        tp = tend
+                    }
+                    if cue_time is .Some(ct) && trk is .Some(tnum) && cpos is .Some(cl_pos) {
+                        out.push(MkvCuePoint {
+                            time_ticks: ct,
+                            track_number: tnum,
+                            cluster_pos: cl_pos,
+                        })
+                    }
+                }
+                cp = sub_end
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+/// Groups video `MkvCuePoint`s into ~`config.target_segment_secs` HLS `SegmentPlan`s.
+pub fn build_mkv_segment_plans(
+    cues: [MkvCuePoint],
+    video_track_num: u32,
+    segment_data_offset: u64,
+    timestamp_scale_ns: u64,
+    total_duration_secs: f64,
+    media_end_offset: u64,
+    config: RemuxConfig,
+) -> Vec<SegmentPlan> fails { bs_core.StreamError } {
+    let filtered: Vec<MkvCuePoint> = []
+    for c in cues {
+        if c.track_number == video_track_num {
+            filtered.push(c)
+        }
+    }
+    if filtered.is_empty() {
+        for c in cues {
+            filtered.push(c)
+        }
+    }
+    if filtered.is_empty() {
+        fail .Unsupported("Matroska file has no Cues index for video keyframes")
+    }
+    filtered.sort_by { a, b =>
+        if a.cluster_pos < b.cluster_pos {
+            .Less
+        } else if a.cluster_pos > b.cluster_pos {
+            .Greater
+        } else if a.time_ticks < b.time_ticks {
+            .Less
+        } else if a.time_ticks > b.time_ticks {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    // Deduplicate cues sharing the same cluster byte offset (keep earliest timestamp).
+    let unique: Vec<MkvCuePoint> = []
+    for c in filtered {
+        let abs_pos = segment_data_offset + c.cluster_pos
+        if abs_pos >= media_end_offset { continue }
+        if !unique.is_empty() && unique[unique.len() - 1u64].cluster_pos == c.cluster_pos {
+            continue
+        }
+        unique.push(c)
+    }
+    if unique.is_empty() {
+        fail .Unsupported("Matroska Cues contain no valid cluster offsets")
+    }
+
+    let target_secs = if config.target_segment_secs > 1.0 { config.target_segment_secs } else { 6.0 }
+    let min_secs = if config.min_segment_secs > 0.5 { config.min_segment_secs } else { 2.0 }
+
+    // Choose cue indices that open each HLS segment.
+    let chosen: Vec<MkvCuePoint> = [unique[0u64]]
+    let last_start_secs = mkv_ticks_to_secs(unique[0u64].time_ticks, timestamp_scale_ns)
+    for i in 1u64..unique.len() {
+        let t_secs = mkv_ticks_to_secs(unique[i].time_ticks, timestamp_scale_ns)
+        let elapsed = t_secs - last_start_secs
+        let next_elapsed = if i + 1u64 < unique.len() {
+            mkv_ticks_to_secs(unique[i + 1u64].time_ticks, timestamp_scale_ns) - last_start_secs
+        } else {
+            total_duration_secs - last_start_secs
+        }
+        // Cut here when we reached target duration, OR if waiting for the next cue would
+        // exceed 1.5x target duration while we are already above min_secs.
+        if elapsed >= target_secs || (elapsed >= min_secs && next_elapsed > target_secs * 1.5) {
+            chosen.push(unique[i])
+            last_start_secs = t_secs
+        }
+    }
+
+    let segments: Vec<SegmentPlan> = []
+    for i in 0u64..chosen.len() {
+        let cur = chosen[i]
+        let start_abs = segment_data_offset + cur.cluster_pos
+        let end_abs = if i + 1u64 < chosen.len() {
+            segment_data_offset + chosen[i + 1u64].cluster_pos
+        } else {
+            media_end_offset
+        }
+        if end_abs <= start_abs { continue }
+
+        let start_secs = mkv_ticks_to_secs(cur.time_ticks, timestamp_scale_ns)
+        let end_secs = if i + 1u64 < chosen.len() {
+            mkv_ticks_to_secs(chosen[i + 1u64].time_ticks, timestamp_scale_ns)
+        } else if total_duration_secs > start_secs + 0.05 {
+            total_duration_secs
+        } else {
+            start_secs + target_secs
+        }
+        let dur_secs = if end_secs > start_secs { end_secs - start_secs } else { 0.042 }
+        let start_90k = mkv_ticks_to_90k(cur.time_ticks, timestamp_scale_ns)
+        let end_90k = if i + 1u64 < chosen.len() {
+            mkv_ticks_to_90k(chosen[i + 1u64].time_ticks, timestamp_scale_ns)
+        } else {
+            std.f64.round(end_secs * 90_000.0).to_u64()
+        }
+
+        segments.push(SegmentPlan {
+            index: segments.len(),
+            start_secs,
+            duration_secs: dur_secs,
+            start_video_ticks: start_90k,
+            end_video_ticks: if end_90k > start_90k { end_90k } else { start_90k + 3754u64 },
+            byte_spans: [ByteSpan { offset: start_abs, length: end_abs - start_abs }],
+        })
+    }
+    if segments.is_empty() {
+        fail .Unsupported("Matroska Cues produced zero playable segments")
+    }
+    segments
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mkv_ticks_to_secs(ticks: u64, timestamp_scale_ns: u64) -> f64 {
+    (ticks.to_f64() * timestamp_scale_ns.to_f64()) / 1_000_000_000.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mkv_ticks_to_90k(ticks: u64, timestamp_scale_ns: u64) -> u64 {
+    let ns = mul_div_u64(ticks, timestamp_scale_ns, 1u64)
+    mul_div_u64(ns, 90_000u64, 1_000_000_000u64)
+}
+
+priv fn mkv_signed_ticks_to_timescale(ticks: i64, timestamp_scale_ns: u64, timescale: u32) -> i64 {
+    let neg = ticks < 0i64
+    let abs_t: u64 = if neg { (-ticks).cast_unsigned() } else { ticks.cast_unsigned() }
+    let ns = mul_div_u64(abs_t, timestamp_scale_ns, 1u64)
+    let scaled = mul_div_u64(ns, timescale.to_u64(), 1_000_000_000u64)
+    if neg { -(scaled.cast_signed()) } else { scaled.cast_signed() }
+}
+
+priv fn is_segment_top_level_id(id: u32) -> bool {
+    id == EBML_ID_CLUSTER
+        || id == EBML_ID_CUES
+        || id == EBML_ID_TAGS
+        || id == EBML_ID_SEEK_HEAD
+        || id == EBML_ID_INFO
+        || id == EBML_ID_TRACKS
+        || id == EBML_ID_CHAPTERS
+        || id == EBML_ID_ATTACHMENTS
+}
+
+/// Scans the beginning of a Matroska cluster buffer to extract the first frame and timestamp
+/// of `audio_track` (used during probe for AC-3 `dac3` / E-AC-3 `dec3` construction).
+pub fn probe_mkv_first_audio_frame(
+    cluster_bytes: [u8],
+    audio: AudioTrackConfig,
+    timestamp_scale_ns: u64,
+) -> Option<(Vec<u8>, i64)> fails { bs_core.StreamError } {
+    let pos: u64 = 0u64
+    while pos < cluster_bytes.len() {
+        let .Some(el) = read_ebml_elem(cluster_bytes, pos) else { break }
+        if el.id != EBML_ID_CLUSTER {
+            match el.end_offset {
+                .Some(e) if e > pos && e <= cluster_bytes.len() => {
+                    pos = e
+                    continue
+                }
+                _ => break,
+            }
+        }
+        let cl_end = match el.end_offset {
+            .Some(e) if e <= cluster_bytes.len() => e,
+            _ => cluster_bytes.len(),
+        }
+        let cluster_ts: i64 = 0i64
+        let p = el.data_offset
+        while p < cl_end {
+            let .Some(sub) = read_ebml_elem(cluster_bytes, p) else { break }
+            if sub.id != ID_CLUSTER_TIMESTAMP && is_segment_top_level_id(sub.id) {
+                break
+            }
+            let .Some(sub_end) = sub.end_offset else { break }
+            if sub_end > cl_end { break }
+            if sub.id == ID_CLUSTER_TIMESTAMP {
+                cluster_ts = read_be_u64(cluster_bytes[sub.data_offset..sub_end]).cast_signed()
+            } else if sub.id == ID_SIMPLE_BLOCK {
+                let frames: Vec<DemuxedSample> = []
+                decode_mkv_block(
+                    cluster_bytes[sub.data_offset..sub_end],
+                    cluster_ts,
+                    true,
+                    false,
+                    0u32,
+                    audio.source_track_id,
+                    audio.timescale,
+                    audio.frame_samples,
+                    timestamp_scale_ns,
+                    audio.header_strip,
+                    audio.zlib_compressed,
+                    mut frames,
+                )?
+                if !frames.is_empty() {
+                    return .Some((frames[0u64].data.clone(), frames[0u64].pts))
+                }
+            } else if sub.id == ID_BLOCK_GROUP {
+                let gp = sub.data_offset
+                while gp < sub_end {
+                    let .Some(gel) = read_ebml_elem(cluster_bytes, gp) else { break }
+                    let .Some(gend) = gel.end_offset else { break }
+                    if gend > sub_end { break }
+                    if gel.id == ID_BLOCK {
+                        let frames: Vec<DemuxedSample> = []
+                        decode_mkv_block(
+                            cluster_bytes[gel.data_offset..gend],
+                            cluster_ts,
+                            false,
+                            true,
+                            0u32,
+                            audio.source_track_id,
+                            audio.timescale,
+                            audio.frame_samples,
+                            timestamp_scale_ns,
+                            audio.header_strip,
+                            audio.zlib_compressed,
+                            mut frames,
+                        )?
+                        if !frames.is_empty() {
+                            return .Some((frames[0u64].data.clone(), frames[0u64].pts))
+                        }
+                    }
+                    gp = gend
+                }
+            }
+            p = sub_end
+        }
+        pos = cl_end
+    }
+    .None
+}
+
+/// Demuxes all `Cluster` elements contained in `segment_bytes` for the selected video and
+/// optional audio tracks of `plan`.
+pub fn demux_mkv_segment_clusters(
+    plan: RemuxPlan,
+    segment_bytes: [u8],
+) -> DemuxedSegment fails { bs_core.StreamError } {
+    let .Some(mkv_idx) = plan.mkv else {
+        fail .Protocol("demux_mkv_segment_clusters called on non-Matroska plan")
+    }
+    let video_samples: Vec<DemuxedSample> = []
+    let audio_samples: Vec<DemuxedSample> = []
+    let pos: u64 = 0u64
+
+    while pos < segment_bytes.len() {
+        let .Some(el) = read_ebml_elem(segment_bytes, pos) else { break }
+        if el.id != EBML_ID_CLUSTER {
+            if el.id == EBML_ID_CUES || el.id == EBML_ID_TAGS {
+                break
+            }
+            match el.end_offset {
+                .Some(e) if e > pos && e <= segment_bytes.len() => {
+                    pos = e
+                    continue
+                }
+                _ => break,
+            }
+        }
+        let cl_end = match el.end_offset {
+            .Some(e) if e <= segment_bytes.len() => e,
+            _ => segment_bytes.len(),
+        }
+        let cluster_ts: i64 = 0i64
+        let p = el.data_offset
+        let next_pos = cl_end
+
+        while p < cl_end {
+            let .Some(sub) = read_ebml_elem(segment_bytes, p) else { break }
+            if is_segment_top_level_id(sub.id) {
+                next_pos = p
+                break
+            }
+            let .Some(sub_end) = sub.end_offset else { break }
+            if sub_end > cl_end { break }
+            if sub.id == ID_CLUSTER_TIMESTAMP {
+                cluster_ts = read_be_u64(segment_bytes[sub.data_offset..sub_end]).cast_signed()
+            } else if sub.id == ID_SIMPLE_BLOCK {
+                dispatch_mkv_block(
+                    segment_bytes[sub.data_offset..sub_end],
+                    cluster_ts,
+                    true,
+                    false,
+                    0u32,
+                    plan.video,
+                    plan.audio,
+                    mkv_idx.timestamp_scale_ns,
+                    mut video_samples,
+                    mut audio_samples,
+                )?
+            } else if sub.id == ID_BLOCK_GROUP {
+                let block_slice_start: u64 = 0u64
+                let block_slice_end: u64 = 0u64
+                let has_ref = false
+                let block_dur_ticks: u64 = 0u64
+                let gp = sub.data_offset
+                while gp < sub_end {
+                    let .Some(gel) = read_ebml_elem(segment_bytes, gp) else { break }
+                    let .Some(gend) = gel.end_offset else { break }
+                    if gend > sub_end { break }
+                    if gel.id == ID_BLOCK {
+                        block_slice_start = gel.data_offset
+                        block_slice_end = gend
+                    } else if gel.id == ID_REFERENCE_BLOCK {
+                        has_ref = true
+                    } else if gel.id == ID_BLOCK_DURATION {
+                        block_dur_ticks = read_be_u64(segment_bytes[gel.data_offset..gend])
+                    }
+                    gp = gend
+                }
+                if block_slice_end > block_slice_start {
+                    let dur_90k: u32 = if block_dur_ticks > 0u64 {
+                        mkv_ticks_to_90k(block_dur_ticks, mkv_idx.timestamp_scale_ns).to_u32()
+                    } else {
+                        0u32
+                    }
+                    dispatch_mkv_block(
+                        segment_bytes[block_slice_start..block_slice_end],
+                        cluster_ts,
+                        false,
+                        !has_ref,
+                        dur_90k,
+                        plan.video,
+                        plan.audio,
+                        mkv_idx.timestamp_scale_ns,
+                        mut video_samples,
+                        mut audio_samples,
+                    )?
+                }
+            }
+            p = sub_end
+        }
+        pos = next_pos
+    }
+
+    DemuxedSegment {
+        video: video_samples,
+        audio: audio_samples,
+        video_has_explicit_dts: false,
+        audio_snap_to_frame_grid: true,
+    }
+}
+
+priv fn dispatch_mkv_block(
+    block: [u8],
+    cluster_ts: i64,
+    is_simple: bool,
+    block_group_sync: bool,
+    explicit_video_dur: u32,
+    video: VideoTrackConfig,
+    audio_opt: Option<AudioTrackConfig>,
+    timestamp_scale_ns: u64,
+    mut video_out: Vec<DemuxedSample>,
+    mut audio_out: Vec<DemuxedSample>,
+) fails { bs_core.StreamError } {
+    let .Some((trk_u64, _)) = read_ebml_vint_u64(block, 0u64) else { return }
+    let trk = trk_u64.to_u32()
+    if trk == video.source_track_id {
+        decode_mkv_block(
+            block,
+            cluster_ts,
+            is_simple,
+            block_group_sync,
+            explicit_video_dur,
+            video.source_track_id,
+            video.timescale,
+            video.default_sample_duration,
+            timestamp_scale_ns,
+            video.header_strip,
+            video.zlib_compressed,
+            mut video_out,
+        )?
+    } else if audio_opt is .Some(aud) && trk == aud.source_track_id {
+        decode_mkv_block(
+            block,
+            cluster_ts,
+            is_simple,
+            true,
+            0u32,
+            aud.source_track_id,
+            aud.timescale,
+            aud.frame_samples,
+            timestamp_scale_ns,
+            aud.header_strip,
+            aud.zlib_compressed,
+            mut audio_out,
+        )?
+    }
+}
+
+priv fn decode_mkv_block(
+    block: [u8],
+    cluster_ts: i64,
+    is_simple: bool,
+    block_group_sync: bool,
+    explicit_dur: u32,
+    want_track: u32,
+    timescale: u32,
+    default_frame_dur: u32,
+    timestamp_scale_ns: u64,
+    header_strip: Vec<u8>,
+    zlib_compressed: bool,
+    mut out: Vec<DemuxedSample>,
+) fails { bs_core.StreamError } {
+    let .Some((trk_u64, trk_len)) = read_ebml_vint_u64(block, 0u64) else { return }
+    if trk_u64.to_u32() != want_track {
+        return
+    }
+    if trk_len + 3u64 > block.len() {
+        return
+    }
+    let rel_raw: u16 = (block[trk_len].to_u16() << 8u16) | block[trk_len + 1u64].to_u16()
+    let rel_ts: i64 = if rel_raw >= 0x8000u16 { rel_raw.to_i64() - 65536i64 } else { rel_raw.to_i64() }
+    let flags = block[trk_len + 2u64]
+    let is_sync = if is_simple { (flags & 0x80u8) != 0u8 } else { block_group_sync }
+    let lacing = (flags >> 1u8) & 0x03u8
+    let payload_start = trk_len + 3u64
+    let abs_ticks = cluster_ts + rel_ts
+    let base_pts = mkv_signed_ticks_to_timescale(abs_ticks, timestamp_scale_ns, timescale)
+
+    if lacing == 0u8 {
+        let frame_data = apply_mkv_content_encoding(
+            block[payload_start..block.len()],
+            header_strip,
+            zlib_compressed,
+        )?
+        out.push(DemuxedSample {
+            dts: base_pts,
+            pts: base_pts,
+            duration: if explicit_dur > 0u32 { explicit_dur } else { default_frame_dur },
+            is_sync,
+            data: frame_data,
+        })
+        return
+    }
+
+    // Laced block: byte at `payload_start` is `(num_frames - 1)`.
+    if payload_start >= block.len() {
+        return
+    }
+    let num_frames = block[payload_start].to_u64() + 1u64
+    let cursor = payload_start + 1u64
+    let sizes: Vec<u64> = []
+
+    if lacing == 1u8 {
+        // Xiph lacing.
+        for _ in 0u64..(num_frames - 1u64) {
+            let fsz: u64 = 0u64
+            while cursor < block.len() {
+                let b = block[cursor]
+                cursor += 1u64
+                fsz += b.to_u64()
+                if b != 255u8 { break }
+            }
+            sizes.push(fsz)
+        }
+    } else if lacing == 2u8 {
+        // Fixed-size lacing.
+        let rem = block.len() - cursor
+        let each = rem / num_frames
+        for _ in 0u64..(num_frames - 1u64) {
+            sizes.push(each)
+        }
+    } else {
+        // EBML lacing (`lacing == 3`).
+        let .Some((first_sz, n1)) = read_ebml_vint_u64(block, cursor) else { return }
+        cursor += n1
+        sizes.push(first_sz)
+        let prev_sz: i64 = first_sz.cast_signed()
+        for _ in 1u64..(num_frames - 1u64) {
+            let .Some((delta, nd)) = read_ebml_vint_i64(block, cursor) else { return }
+            cursor += nd
+            prev_sz += delta
+            if prev_sz < 0i64 { return }
+            sizes.push(prev_sz.cast_unsigned())
+        }
+    }
+
+    let sum_known: u64 = 0u64
+    for s in sizes { sum_known += s }
+    if cursor + sum_known > block.len() {
+        return
+    }
+    sizes.push(block.len() - cursor - sum_known)
+
+    let step_dur: i64 = if default_frame_dur > 0u32 { default_frame_dur.to_i64() } else { 1024i64 }
+    let foff = cursor
+    for i in 0u64..sizes.len() {
+        let fsz = sizes[i]
+        let frame_data = apply_mkv_content_encoding(
+            block[foff..foff + fsz],
+            header_strip,
+            zlib_compressed,
+        )?
+        let pts_i = base_pts + i.cast_signed() * step_dur
+        out.push(DemuxedSample {
+            dts: pts_i,
+            pts: pts_i,
+            duration: default_frame_dur,
+            is_sync: is_sync && i == 0u64,
+            data: frame_data,
+        })
+        foff += fsz
+    }
+}
+
+priv fn apply_mkv_content_encoding(
+    raw: [u8],
+    header_strip: Vec<u8>,
+    zlib_compressed: bool,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    if !zlib_compressed && header_strip.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        b.push_bytes(raw)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if zlib_compressed {
+        let opts = std.compress.deflate.Options { max_out: 32u64 * 1024u64 * 1024u64 }
+        let inflated = match (try std.compress.deflate.inflate_zlib(raw, opts)) {
+            .Ok(v) => v,
+            .Err(_) => fail .Protocol("Matroska zlib frame decompression failed"),
+        }
+        if header_strip.is_empty() {
+            return inflated
+        }
+        let b = std.bytes.Bytes.with_capacity(header_strip.len() + inflated.len())
+        b.push_bytes(header_strip.view_of())
+        b.push_bytes(inflated.view_of())
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    let b = std.bytes.Bytes.with_capacity(header_strip.len() + raw.len())
+    b.push_bytes(header_strip.view_of())
+    b.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move b)
+}

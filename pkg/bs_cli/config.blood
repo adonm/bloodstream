@@ -8,6 +8,8 @@ pub struct StandaloneConfig {
     pub sources: Vec<bs_debrid.DebridSource> = []
     pub default_device: str = ""
     pub default_protocol: str = ""
+    pub youtube_auth: Option<bs_youtube.YouTubeCredentials> = .None
+    pub youtube_screens: Vec<bs_youtube.LoungeScreen> = []
 }
 
 /// Returns the standalone configuration directory (`BLOODSTREAM_CONFIG_DIR`,
@@ -227,4 +229,15 @@ pub fn remove_config_source(mut config: StandaloneConfig, id_query: str) -> bool
         config.sources = kept
     }
     removed
+}
+
+/// Inserts or updates a paired YouTube TV Lounge screen in `config`.
+pub fn upsert_youtube_screen(mut config: StandaloneConfig, screen: bs_youtube.LoungeScreen) {
+    for i in 0u64..config.youtube_screens.len() {
+        if config.youtube_screens[i].screen_id == screen.screen_id {
+            config.youtube_screens[i] = screen.clone()
+            return
+        }
+    }
+    config.youtube_screens.push(screen.clone())
 }

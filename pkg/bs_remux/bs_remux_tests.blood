@@ -1,0 +1,637 @@
+/// Pure unit & roundtrip tests for `bs_remux` (MKV/MP4 -> HLS VOD fMP4).
+namespace bs_remux
+
+// ---- Synthetic fixture builders for deterministic pure tests ----
+
+priv fn push_ebml_vint_size(mut b: std.bytes.Bytes, size: u64) {
+    if size < 127u64 {
+        b.push_byte((0x80u64 | size).to_u8())
+    } else if size < 16383u64 {
+        b.push_u16_be((0x4000u64 | size).to_u16())
+    } else {
+        b.push_u32_be((0x1000_0000u64 | size).to_u32())
+    }
+}
+
+priv fn push_ebml_id(mut b: std.bytes.Bytes, id: u32) {
+    if id <= 0xFFu32 {
+        b.push_byte(id.to_u8())
+    } else if id <= 0xFFFFu32 {
+        b.push_u16_be(id.to_u16())
+    } else if id <= 0xFF_FFFFu32 {
+        b.push_u24_be(id)
+    } else {
+        b.push_u32_be(id)
+    }
+}
+
+priv fn ebml_elem(id: u32, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
+    push_ebml_id(mut b, id)
+    push_ebml_vint_size(mut b, payload.len())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ebml_uint(id: u32, val: u64) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(8u64)
+    if val <= 0xFFu64 {
+        p.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        p.push_u16_be(val.to_u16())
+    } else if val <= 0xFFFF_FFFFu64 {
+        p.push_u32_be(val.to_u32())
+    } else {
+        p.push_u64_be(val)
+    }
+    ebml_elem(id, p.view_of())
+}
+
+priv fn ebml_f64(id: u32, val: f64) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(8u64)
+    p.push_u64_be(std.f64.to_bits(val))
+    ebml_elem(id, p.view_of())
+}
+
+priv fn ebml_str(id: u32, s: str) -> Vec<u8> {
+    ebml_elem(id, std.bytes.of_str(s).view_of())
+}
+
+priv fn concat_vecs(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        b.push_bytes(p.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_simple_block(track_num: u8, rel_ts: i16, flags: u8, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    b.push_byte(0x80u8 | track_num)
+    let rel_u16: u16 = if rel_ts >= 0i16 { rel_ts.to_u16() } else { (65536i64 + rel_ts.to_i64()).to_u16() }
+    b.push_u16_be(rel_u16)
+    b.push_byte(flags)
+    b.push_bytes(payload)
+    ebml_elem(0xA3u32, b.view_of())
+}
+
+priv fn make_sample_avcc() -> Vec<u8> {
+    // Minimal valid High@L4.0 avcC (configurationVersion=1, profile=0x64, compat=0x00, level=0x28, lenSizeMinus1=3)
+    [
+        0x01u8, 0x64u8, 0x00u8, 0x28u8, 0xFFu8,
+        0xE1u8, 0x00u8, 0x04u8, 0x67u8, 0x64u8, 0x00u8, 0x28u8,
+        0x01u8, 0x00u8, 0x02u8, 0x68u8, 0xEEu8,
+    ]
+}
+
+priv fn make_sample_hvcc(with_arrays: bool) -> Vec<u8> {
+    // Main 10 @ L5.0, compat = 0x20000000 (rev = 4), constraint = 0xB0 00 00 00 00 00
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x01u8) // configurationVersion
+    b.push_byte(0x02u8) // space=0, tier=0(L), profile_idc=2 (Main 10)
+    b.push_u32_be(0x2000_0000u32) // general_profile_compatibility_flags
+    b.push_bytes([0xB0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) // constraints
+    b.push_byte(150u8) // level 5.0
+    b.push_u16_be(0xF000u16)
+    b.push_byte(0xFCu8)
+    b.push_byte(0xFDu8)
+    b.push_byte(0xFAu8)
+    b.push_byte(0xFAu8)
+    b.push_u16_be(0u16)
+    b.push_byte(0x0Fu8) // lengthSizeMinusOne = 3 (4-byte NAL lengths)
+    if with_arrays {
+        b.push_byte(1u8)
+        b.push_byte(0xA0u8) // VPS (32)
+        b.push_u16_be(1u16)
+        b.push_u16_be(4u16)
+        b.push_bytes([0x40u8, 0x01u8, 0x0Cu8, 0x01u8])
+    } else {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_len4_nal(nal: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + nal.len())
+    b.push_u32_be(nal.len().to_u32())
+    b.push_bytes(nal)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_synthetic_mkv() -> Vec<u8> {
+    let ebml_hdr = ebml_elem(EBML_ID_HEADER, concat_vecs([
+        ebml_str(0x4282u32, "matroska"),
+    ]).view_of())
+
+    let info_elem = ebml_elem(EBML_ID_INFO, concat_vecs([
+        ebml_uint(0x2A_D7B1u32, 1_000_000u64), // 1 ms ticks
+        ebml_f64(0x4489u32, 12_000.0), // 12 seconds
+    ]).view_of())
+
+    let v_video = ebml_elem(0xE0u32, concat_vecs([
+        ebml_uint(0xB0u32, 1920u64),
+        ebml_uint(0xBAu32, 1080u64),
+    ]).view_of())
+    let v_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 1u64),
+        ebml_uint(0x83u32, 1u64),
+        ebml_uint(0x23_E383u32, 41_666_667u64),
+        ebml_str(0x86u32, "V_MPEG4/ISO/AVC"),
+        ebml_elem(0x63A2u32, make_sample_avcc().view_of()),
+        v_video,
+    ]).view_of())
+
+    // Audio track 2: unsupported DTS (should be skipped in favour of track 3 AAC!)
+    let dts_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 2u64),
+        ebml_uint(0x83u32, 2u64),
+        ebml_str(0x86u32, "A_DTS"),
+        ebml_str(0x22_B59Cu32, "eng"),
+        ebml_elem(0xE1u32, concat_vecs([
+            ebml_f64(0xB5u32, 48_000.0),
+            ebml_uint(0x9Fu32, 6u64),
+        ]).view_of()),
+    ]).view_of())
+
+    // Audio track 3: AAC-LC 48kHz stereo
+    let aac_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 3u64),
+        ebml_uint(0x83u32, 2u64),
+        ebml_str(0x86u32, "A_AAC"),
+        ebml_str(0x22_B59Cu32, "eng"),
+        ebml_elem(0x63A2u32, [0x11u8, 0x90u8]),
+        ebml_elem(0xE1u32, concat_vecs([
+            ebml_f64(0xB5u32, 48_000.0),
+            ebml_uint(0x9Fu32, 2u64),
+        ]).view_of()),
+    ]).view_of())
+
+    let tracks_elem = ebml_elem(EBML_ID_TRACKS, concat_vecs([v_track, dts_track, aac_track]).view_of())
+
+    // Cluster 0 (t = 0 ms) with B-frame reordering: PTS = [0, 84, 42] + fixed-laced 2 AAC frames
+    let laced_aac = std.bytes.Bytes.new()
+    laced_aac.push_byte(1u8) // 2 frames (num - 1 = 1)
+    laced_aac.push_bytes([0xAAu8, 0x01u8, 0x02u8, 0x03u8])
+    laced_aac.push_bytes([0xAAu8, 0x04u8, 0x05u8, 0x06u8])
+    let cluster0 = ebml_elem(EBML_ID_CLUSTER, concat_vecs([
+        ebml_uint(0xE7u32, 0u64),
+        make_simple_block(1u8, 0i16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x01u8]),
+        make_simple_block(1u8, 84i16, 0x00u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x41u8, 0x02u8]),
+        make_simple_block(1u8, 42i16, 0x00u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x01u8, 0x03u8]),
+        make_simple_block(3u8, 0i16, 0x84u8, laced_aac.view_of()), // flags 0x84 = keyframe + fixed lacing
+    ]).view_of())
+
+    // Cluster 1 (t = 6000 ms)
+    let cluster1 = ebml_elem(EBML_ID_CLUSTER, concat_vecs([
+        ebml_uint(0xE7u32, 6000u64),
+        make_simple_block(1u8, 0i16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x11u8]),
+        make_simple_block(1u8, 42i16, 0x00u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x41u8, 0x12u8]),
+        make_simple_block(3u8, 0i16, 0x80u8, [0xBBu8, 0x01u8, 0x02u8, 0x03u8]),
+    ]).view_of())
+
+    // Build SeekHead knowing exact relative positions inside Segment body.
+    // Layout inside Segment: SeekHead (fixed padded? or compute exact size iteratively!)
+    let sh_placeholder = ebml_elem(EBML_ID_SEEK_HEAD, concat_vecs([
+        ebml_elem(EBML_ID_SEEK, concat_vecs([ebml_uint(EBML_ID_SEEK_ID, EBML_ID_CUES.to_u64()), ebml_uint(EBML_ID_SEEK_POSITION, 0x1234u64)]).view_of()),
+    ]).view_of())
+    let c0_pos = sh_placeholder.len() + info_elem.len() + tracks_elem.len()
+    let c1_pos = c0_pos + cluster0.len()
+    let cues_pos = c1_pos + cluster1.len()
+
+    let seek_head = ebml_elem(EBML_ID_SEEK_HEAD, concat_vecs([
+        ebml_elem(EBML_ID_SEEK, concat_vecs([
+            ebml_uint(EBML_ID_SEEK_ID, EBML_ID_CUES.to_u64()),
+            ebml_uint(EBML_ID_SEEK_POSITION, cues_pos),
+        ]).view_of()),
+    ]).view_of())
+    // Recompute offsets using exact `seek_head.len()`.
+    let adj_c0 = seek_head.len() + info_elem.len() + tracks_elem.len()
+    let adj_c1 = adj_c0 + cluster0.len()
+    let adj_cues = adj_c1 + cluster1.len()
+    let seek_head2 = ebml_elem(EBML_ID_SEEK_HEAD, concat_vecs([
+        ebml_elem(EBML_ID_SEEK, concat_vecs([
+            ebml_uint(EBML_ID_SEEK_ID, EBML_ID_CUES.to_u64()),
+            ebml_uint(EBML_ID_SEEK_POSITION, adj_cues),
+        ]).view_of()),
+    ]).view_of())
+    assert seek_head2.len() == seek_head.len()
+
+    let cues_elem = ebml_elem(EBML_ID_CUES, concat_vecs([
+        ebml_elem(0xBBu32, concat_vecs([
+            ebml_uint(0xB3u32, 0u64),
+            ebml_elem(0xB7u32, concat_vecs([
+                ebml_uint(0xF7u32, 1u64),
+                ebml_uint(0xF1u32, adj_c0),
+            ]).view_of()),
+        ]).view_of()),
+        ebml_elem(0xBBu32, concat_vecs([
+            ebml_uint(0xB3u32, 6000u64),
+            ebml_elem(0xB7u32, concat_vecs([
+                ebml_uint(0xF7u32, 1u64),
+                ebml_uint(0xF1u32, adj_c1),
+            ]).view_of()),
+        ]).view_of()),
+    ]).view_of())
+
+    let seg_body = concat_vecs([seek_head2, info_elem, tracks_elem, cluster0, cluster1, cues_elem])
+    let seg_elem = ebml_elem(EBML_ID_SEGMENT, seg_body.view_of())
+    concat_vecs([ebml_hdr, seg_elem])
+}
+
+priv fn find_box_in_bytes(data: [u8], want_tag: u32) -> Option<(u64, u64)> {
+    let pos: u64 = 0u64
+    while pos + 8u64 <= data.len() {
+        let .Some(h) = read_mp4_box_header(data, pos, data.len() - pos) else { return .None }
+        if h.box_type == want_tag {
+            return .Some((pos, h.total_size))
+        }
+        pos += h.total_size
+    }
+    .None
+}
+
+// ---- Unit Tests ----
+
+test "codec strings format avc1, hvc1 (bit-reversed compat), and mp4a accurately" {
+    let avcc = make_sample_avcc()
+    assert avc_codec_string(avcc.view_of()) == "avc1.640028"
+    assert avc_is_8bit_apple_compatible(avcc.view_of())
+
+    let hi10p = [0x01u8, 110u8, 0x00u8, 0x28u8, 0xFFu8]
+    assert !avc_is_8bit_apple_compatible(hi10p)
+
+    let hvcc = make_sample_hvcc(true)
+    assert hevc_codec_string(hvcc.view_of()) == "hvc1.2.4.L150.B0"
+    assert hevc_nal_length_size(hvcc.view_of()) == 4u8
+    assert hevc_hvcc_has_param_sets(hvcc.view_of())
+
+    // Main @ L4.0 with compat 0x60000000 -> reversed 6, constraint 0x90
+    let main_hvcc: Vec<u8> = [
+        0x01u8, 0x01u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8,
+        0x90u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        120u8,
+    ]
+    assert hevc_codec_string(main_hvcc.view_of()) == "hvc1.1.6.L120.90"
+
+    let asc = synthesize_aac_asc(48_000u32, 2u16, 2u8)
+    assert asc == [0x11u8, 0x90u8]
+    assert aac_codec_string(asc.view_of()) == "mp4a.40.2"
+}
+
+test "hev1 parameter-set extraction populates empty hvcC and strips in-band VPS/SPS/PPS" {
+    let empty_hvcc = make_sample_hvcc(false)
+    assert !hevc_hvcc_has_param_sets(empty_hvcc.view_of())
+
+    // Sample with VPS(32 -> 0x40), SPS(33 -> 0x42), PPS(34 -> 0x44), and IDR slice(19 -> 0x26)
+    let vps = make_len4_nal([0x40u8, 0x01u8, 0x0Cu8, 0x01u8])
+    let sps = make_len4_nal([0x42u8, 0x01u8, 0x01u8, 0x02u8])
+    let pps = make_len4_nal([0x44u8, 0x01u8, 0xC0u8, 0xF3u8])
+    let idr = make_len4_nal([0x26u8, 0x01u8, 0xAFu8, 0x11u8, 0x22u8])
+    let sample = concat_vecs([vps, sps, pps, idr.clone()])
+
+    let filled = hevc_populate_hvcc_from_sample(empty_hvcc.view_of(), sample.view_of(), 4u8)
+    assert hevc_hvcc_has_param_sets(filled.view_of())
+    assert filled[22u64] == 3u8
+
+    let stripped = strip_inband_hevc_param_sets(sample.view_of(), 4u8)
+    assert stripped == idr
+}
+
+test "AC-3 dac3 and E-AC-3 dec3 parsers decode standard Dolby headers" {
+    // AC-3 48kHz (fscod=0), 384kbps (frmsizecod=28 -> rate_code=14), bsid=8, bsmod=0, acmod=7 (3/2 5.1), cmix=0, surmix=0, lfeon=1
+    // Byte 6..7 bits: acmod=111 (3b), cmixlev=00 (2b), surmixlev=00 (2b), lfeon=1 (1b) -> 0b1110_0001 = 0xE1
+    let ac3_frame: Vec<u8> = [0x0Bu8, 0x77u8, 0x00u8, 0x00u8, 0x1Cu8, 0x40u8, 0xE1u8, 0x00u8]
+    let .Some(dac3) = parse_ac3_dac3(ac3_frame.view_of()) else {
+        assert false
+        return
+    }
+    assert dac3.len() == 3u64
+    // fscod(0)<<22 | bsid(8)<<17 | bsmod(0)<<14 | acmod(7)<<11 | lfeon(1)<<10 | rate_code(14)<<5
+    // = 0x100000 | 0x3800 | 0x0400 | 0x01C0 = 0x103DC0
+    assert dac3 == [0x10u8, 0x3Du8, 0xC0u8]
+
+    // E-AC-3 48kHz (fscod=0), 6 blocks (numblkscod=3), 5.1 (acmod=7, lfeon=1), bsid=16, frmsiz=383 (768 bytes = 192 kbps)
+    let eac3_frame = Vec.filled(768u64, 0u8)
+    eac3_frame[0u64] = 0x0Bu8
+    eac3_frame[1u64] = 0x77u8
+    eac3_frame[2u64] = 0x01u8 // strmtyp=0, frmsiz_hi=1
+    eac3_frame[3u64] = 0x7Fu8 // frmsiz=0x17F=383 -> 384*2 = 768 bytes
+    eac3_frame[4u64] = 0x3Fu8 // fscod=00, numblkscod=11, acmod=111, lfeon=1
+    eac3_frame[5u64] = 0x80u8 // bsid=16 (10000 << 3)
+    let .Some((dec3, fs)) = parse_eac3_dec3(eac3_frame.view_of()) else {
+        assert false
+        return
+    }
+    assert fs == 1536u32
+    assert dec3.len() == 5u64
+    assert dec3[2u64] == 0x20u8 // fscod=0 | bsid=16<<1
+    assert dec3[3u64] == 0x0Fu8 // acmod=7<<1 | lfeon=1
+}
+
+test "synthetic Matroska MKV remuxes via ProbeSession into valid HLS playlists and fMP4 segments" {
+    let mkv = build_synthetic_mkv()
+    let plan = probe_from_bytes(mkv.view_of(), RemuxConfig { target_segment_secs: 5.0 })?
+
+    assert plan.container == .Matroska
+    assert plan.video.codec == .Avc
+    assert plan.video.codec_string == "avc1.640028"
+    assert plan.video.width == 1920u32 && plan.video.height == 1080u32
+    // Track 2 was DTS, so track 3 (AAC) MUST have been chosen automatically!
+    let .Some(aud) = plan.audio else {
+        assert false
+        return
+    }
+    assert aud.source_track_id == 3u32
+    assert aud.codec == .Aac
+    assert aud.codec_string == "mp4a.40.2"
+    assert plan.segment_count() == 2u64
+
+    let master = render_master_playlist(plan, "media.m3u8")
+    assert master.contains("#EXT-X-VERSION:7")
+    assert master.contains("#EXT-X-INDEPENDENT-SEGMENTS")
+    assert master.contains("CODECS=\"avc1.640028,mp4a.40.2\"")
+    assert master.contains("RESOLUTION=1920x1080")
+
+    let media = render_media_playlist(plan, "init.mp4", "seg_")
+    assert media.contains("#EXT-X-PLAYLIST-TYPE:VOD")
+    assert media.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+    assert media.contains("seg_0.m4s")
+    assert media.contains("seg_1.m4s")
+    assert media.contains("#EXT-X-ENDLIST")
+
+    let init = build_init_segment(plan)?
+    assert find_box_in_bytes(init.view_of(), fourcc('f', 't', 'y', 'p')).is_some()
+    assert find_box_in_bytes(init.view_of(), fourcc('m', 'o', 'o', 'v')).is_some()
+
+    let seg0 = build_media_segment_from_bytes(plan, 0u64, mkv.view_of())?
+    assert find_box_in_bytes(seg0.view_of(), fourcc('s', 't', 'y', 'p')).is_some()
+    assert find_box_in_bytes(seg0.view_of(), fourcc('m', 'o', 'o', 'f')).is_some()
+    assert find_box_in_bytes(seg0.view_of(), fourcc('m', 'd', 'a', 't')).is_some()
+
+    let seg1 = build_media_segment_from_bytes(plan, 1u64, mkv.view_of())?
+    assert find_box_in_bytes(seg1.view_of(), fourcc('m', 'o', 'o', 'f')).is_some()
+    assert find_box_in_bytes(seg1.view_of(), fourcc('m', 'd', 'a', 't')).is_some()
+}
+
+test "coalesce_spans merges adjacent spans and read_from_slices spans multiple chunks" {
+    let merged = coalesce_spans([
+        ByteSpan { offset: 1000u64, length: 500u64 },
+        ByteSpan { offset: 1600u64, length: 400u64 },
+        ByteSpan { offset: 500_000u64, length: 100u64 },
+    ], 1024u64)
+    assert merged.len() == 2u64
+    assert merged[0u64] == ByteSpan { offset: 1000u64, length: 1000u64 }
+    assert merged[1u64] == ByteSpan { offset: 500_000u64, length: 100u64 }
+
+    let chunks = [
+        ByteSlice { offset: 10u64, data: [1u8, 2u8, 3u8, 4u8] },
+        ByteSlice { offset: 14u64, data: [5u8, 6u8, 7u8, 8u8] },
+    ]
+    assert read_from_slices(chunks, 12u64, 4u64) == .Some([3u8, 4u8, 5u8, 6u8])
+}
+
+priv fn wrap_mp4_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wrap_mp4_fullbox(tag: str, ver: u8, flags: u32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64 + body.len())
+    b.push_u32_be((12u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_byte(ver)
+    b.push_u24_be(flags)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "non-faststart hev1 MP4 with empty hvcC and co64 rewrites to hvc1 with populated hvcC" {
+    let ftyp_b = std.bytes.Bytes.new()
+    ftyp_b.push_str("isom")
+    ftyp_b.push_u32_be(0u32)
+    ftyp_b.push_str("isom")
+    let ftyp = wrap_mp4_box("ftyp", ftyp_b.view_of())
+
+    // Sample 0 (keyframe): VPS(32) + SPS(33) + PPS(34) + IDR(19)
+    let vps = make_len4_nal([0x40u8, 0x01u8, 0x0Cu8, 0x01u8])
+    let sps = make_len4_nal([0x42u8, 0x01u8, 0x01u8, 0x02u8])
+    let pps = make_len4_nal([0x44u8, 0x01u8, 0xC0u8, 0xF3u8])
+    let idr = make_len4_nal([0x26u8, 0x01u8, 0xAAu8, 0xBBu8])
+    let s0 = concat_vecs([vps, sps, pps, idr.clone()])
+    let s1 = make_len4_nal([0x02u8, 0x01u8, 0xCCu8, 0xDDu8])
+    let a0: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+
+    let mdat_payload = concat_vecs([s0.clone(), s1.clone(), a0.clone()])
+    let mdat = wrap_mp4_box("mdat", mdat_payload.view_of())
+    let v_chunk_off = ftyp.len() + 8u64
+    let a_chunk_off = v_chunk_off + s0.len() + s1.len()
+
+    // Build minimal moov placed AFTER mdat (non-faststart!)
+    let mvhd_b = std.bytes.Bytes.new()
+    mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(0u32); mvhd_b.push_u32_be(1000u32); mvhd_b.push_u32_be(1000u32)
+    for _ in 0u64..80u64 { mvhd_b.push_byte(0u8) }
+    let mvhd = wrap_mp4_fullbox("mvhd", 0u8, 0u32, mvhd_b.view_of())
+
+    // Video trak with hev1 + empty hvcC + colr HDR10 + co64
+    let tkhd_v = std.bytes.Bytes.new()
+    tkhd_v.push_u32_be(0u32); tkhd_v.push_u32_be(0u32); tkhd_v.push_u32_be(1u32); tkhd_v.push_u32_be(0u32); tkhd_v.push_u32_be(1000u32)
+    for _ in 0u64..52u64 { tkhd_v.push_byte(0u8) }
+    tkhd_v.push_u32_be(3840u32 << 16u32); tkhd_v.push_u32_be(2160u32 << 16u32)
+
+    let mdhd_v = std.bytes.Bytes.new()
+    mdhd_v.push_u32_be(0u32); mdhd_v.push_u32_be(0u32); mdhd_v.push_u32_be(24_000u32); mdhd_v.push_u32_be(2002u32)
+    mdhd_v.push_u16_be(0x55C4u16); mdhd_v.push_u16_be(0u16)
+
+    let hdlr_v = std.bytes.Bytes.new()
+    hdlr_v.push_u32_be(0u32); hdlr_v.push_str("vide"); for _ in 0u64..13u64 { hdlr_v.push_byte(0u8) }
+
+    let hev1_b = std.bytes.Bytes.new()
+    for _ in 0u64..6u64 { hev1_b.push_byte(0u8) }
+    hev1_b.push_u16_be(1u16)
+    for _ in 0u64..16u64 { hev1_b.push_byte(0u8) }
+    hev1_b.push_u16_be(3840u16); hev1_b.push_u16_be(2160u16)
+    for _ in 0u64..50u64 { hev1_b.push_byte(0u8) }
+    let empty_hvcc_box = wrap_mp4_box("hvcC", make_sample_hvcc(false).view_of())
+    let colr_b = std.bytes.Bytes.new()
+    colr_b.push_str("nclx"); colr_b.push_u16_be(9u16); colr_b.push_u16_be(16u16); colr_b.push_u16_be(9u16); colr_b.push_byte(0u8)
+    let colr_box = wrap_mp4_box("colr", colr_b.view_of())
+    hev1_b.push_bytes(empty_hvcc_box.view_of())
+    hev1_b.push_bytes(colr_box.view_of())
+    let hev1_box = wrap_mp4_box("hev1", hev1_b.view_of())
+    let stsd_v_b = std.bytes.Bytes.new()
+    stsd_v_b.push_u32_be(1u32); stsd_v_b.push_bytes(hev1_box.view_of())
+
+    let stts_v_b = std.bytes.Bytes.new()
+    stts_v_b.push_u32_be(1u32); stts_v_b.push_u32_be(2u32); stts_v_b.push_u32_be(1001u32)
+    let stss_v_b = std.bytes.Bytes.new()
+    stss_v_b.push_u32_be(1u32); stss_v_b.push_u32_be(1u32)
+    let stsc_v_b = std.bytes.Bytes.new()
+    stsc_v_b.push_u32_be(1u32); stsc_v_b.push_u32_be(1u32); stsc_v_b.push_u32_be(2u32); stsc_v_b.push_u32_be(1u32)
+    let stsz_v_b = std.bytes.Bytes.new()
+    stsz_v_b.push_u32_be(0u32); stsz_v_b.push_u32_be(2u32); stsz_v_b.push_u32_be(s0.len().to_u32()); stsz_v_b.push_u32_be(s1.len().to_u32())
+    let co64_v_b = std.bytes.Bytes.new()
+    co64_v_b.push_u32_be(1u32); co64_v_b.push_u64_be(v_chunk_off)
+
+    let stbl_v = wrap_mp4_box("stbl", concat_vecs([
+        wrap_mp4_fullbox("stsd", 0u8, 0u32, stsd_v_b.view_of()),
+        wrap_mp4_fullbox("stts", 0u8, 0u32, stts_v_b.view_of()),
+        wrap_mp4_fullbox("stss", 0u8, 0u32, stss_v_b.view_of()),
+        wrap_mp4_fullbox("stsc", 0u8, 0u32, stsc_v_b.view_of()),
+        wrap_mp4_fullbox("stsz", 0u8, 0u32, stsz_v_b.view_of()),
+        wrap_mp4_fullbox("co64", 0u8, 0u32, co64_v_b.view_of()),
+    ]).view_of())
+    let minf_v = wrap_mp4_box("minf", stbl_v.view_of())
+    let mdia_v = wrap_mp4_box("mdia", concat_vecs([
+        wrap_mp4_fullbox("mdhd", 0u8, 0u32, mdhd_v.view_of()),
+        wrap_mp4_fullbox("hdlr", 0u8, 0u32, hdlr_v.view_of()),
+        minf_v,
+    ]).view_of())
+    let trak_v = wrap_mp4_box("trak", concat_vecs([
+        wrap_mp4_fullbox("tkhd", 0u8, 3u32, tkhd_v.view_of()),
+        mdia_v,
+    ]).view_of())
+
+    // Audio trak (mp4a + esds)
+    let tkhd_a = std.bytes.Bytes.new()
+    tkhd_a.push_u32_be(0u32); tkhd_a.push_u32_be(0u32); tkhd_a.push_u32_be(2u32); tkhd_a.push_u32_be(0u32); tkhd_a.push_u32_be(1000u32)
+    for _ in 0u64..60u64 { tkhd_a.push_byte(0u8) }
+    let mdhd_a = std.bytes.Bytes.new()
+    mdhd_a.push_u32_be(0u32); mdhd_a.push_u32_be(0u32); mdhd_a.push_u32_be(48_000u32); mdhd_a.push_u32_be(1024u32)
+    mdhd_a.push_u16_be(0x15C7u16); mdhd_a.push_u16_be(0u16) // "eng"
+    let hdlr_a = std.bytes.Bytes.new()
+    hdlr_a.push_u32_be(0u32); hdlr_a.push_str("soun"); for _ in 0u64..13u64 { hdlr_a.push_byte(0u8) }
+    let mp4a_b = std.bytes.Bytes.new()
+    for _ in 0u64..6u64 { mp4a_b.push_byte(0u8) }
+    mp4a_b.push_u16_be(1u16)
+    for _ in 0u64..8u64 { mp4a_b.push_byte(0u8) }
+    mp4a_b.push_u16_be(2u16); mp4a_b.push_u16_be(16u16); mp4a_b.push_u32_be(0u32); mp4a_b.push_u32_be(48_000u32 << 16u32)
+    let stsd_a_b = std.bytes.Bytes.new()
+    stsd_a_b.push_u32_be(1u32); stsd_a_b.push_bytes(wrap_mp4_box("mp4a", mp4a_b.view_of()).view_of())
+    let stts_a_b = std.bytes.Bytes.new()
+    stts_a_b.push_u32_be(1u32); stts_a_b.push_u32_be(1u32); stts_a_b.push_u32_be(1024u32)
+    let stsc_a_b = std.bytes.Bytes.new()
+    stsc_a_b.push_u32_be(1u32); stsc_a_b.push_u32_be(1u32); stsc_a_b.push_u32_be(1u32); stsc_a_b.push_u32_be(1u32)
+    let stsz_a_b = std.bytes.Bytes.new()
+    stsz_a_b.push_u32_be(0u32); stsz_a_b.push_u32_be(1u32); stsz_a_b.push_u32_be(a0.len().to_u32())
+    let stco_a_b = std.bytes.Bytes.new()
+    stco_a_b.push_u32_be(1u32); stco_a_b.push_u32_be(a_chunk_off.to_u32())
+    let stbl_a = wrap_mp4_box("stbl", concat_vecs([
+        wrap_mp4_fullbox("stsd", 0u8, 0u32, stsd_a_b.view_of()),
+        wrap_mp4_fullbox("stts", 0u8, 0u32, stts_a_b.view_of()),
+        wrap_mp4_fullbox("stsc", 0u8, 0u32, stsc_a_b.view_of()),
+        wrap_mp4_fullbox("stsz", 0u8, 0u32, stsz_a_b.view_of()),
+        wrap_mp4_fullbox("stco", 0u8, 0u32, stco_a_b.view_of()),
+    ]).view_of())
+    let trak_a = wrap_mp4_box("trak", concat_vecs([
+        wrap_mp4_fullbox("tkhd", 0u8, 3u32, tkhd_a.view_of()),
+        wrap_mp4_box("mdia", concat_vecs([
+            wrap_mp4_fullbox("mdhd", 0u8, 0u32, mdhd_a.view_of()),
+            wrap_mp4_fullbox("hdlr", 0u8, 0u32, hdlr_a.view_of()),
+            wrap_mp4_box("minf", stbl_a.view_of()),
+        ]).view_of()),
+    ]).view_of())
+
+    let moov = wrap_mp4_box("moov", concat_vecs([mvhd, trak_v, trak_a]).view_of())
+    let mp4 = concat_vecs([ftyp, mdat, moov])
+
+    let plan = probe_from_bytes(mp4.view_of())?
+    assert plan.container == .IsoBmff
+    assert plan.video.codec == .Hevc
+    assert plan.video.strip_inband_param_sets
+    // ProbeSession MUST have fetched keyframe 0 and populated the empty hvcC!
+    assert hevc_hvcc_has_param_sets(plan.video.codec_config.view_of())
+    assert plan.video.codec_string == "hvc1.2.4.L150.B0"
+    assert plan.video.color.is_some()
+
+    // Init segment MUST emit hvc1 (never hev1) and preserve colr!
+    let init = build_init_segment(plan)?
+    let init_s = std.bytes.Bytes.from_vec(init.clone()).into_str_lossy()
+    assert init_s.contains("hvc1")
+    assert !init_s.contains("hev1")
+    assert init_s.contains("colr")
+
+    // Segment 0 MUST strip in-band VPS/SPS/PPS from sample 0, leaving only IDR + s1 + a0 inside mdat!
+    let seg0 = build_media_segment_from_bytes(plan, 0u64, mp4.view_of())?
+    let .Some((mdat_off, mdat_sz)) = find_box_in_bytes(seg0.view_of(), fourcc('m', 'd', 'a', 't')) else {
+        assert false
+        return
+    }
+    let expected_mdat_payload = idr.len() + s1.len() + a0.len()
+    assert mdat_sz == 8u64 + expected_mdat_payload
+    assert seg0[mdat_off + 8u64..mdat_off + 8u64 + idr.len()] == idr.view_of()
+}
+
+test "MKV ContentCompression header stripping restores AC-3 syncword and rejects DTS-only tracks" {
+    // Track with ContentCompression algo=3 stripping [0x0B, 0x77]
+    let stripped_ac3_body: Vec<u8> = [0x00u8, 0x00u8, 0x1Cu8, 0x40u8, 0xE1u8, 0x00u8]
+    let enc_elem = ebml_elem(0x6D80u32, ebml_elem(0x6240u32, concat_vecs([
+        ebml_uint(0x5033u32, 0u64),
+        ebml_elem(0x5034u32, concat_vecs([
+            ebml_uint(0x4254u32, 3u64),
+            ebml_elem(0x4255u32, [0x0Bu8, 0x77u8]),
+        ]).view_of()),
+    ]).view_of()).view_of())
+
+    let v_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 1u64),
+        ebml_uint(0x83u32, 1u64),
+        ebml_str(0x86u32, "V_MPEG4/ISO/AVC"),
+        ebml_elem(0x63A2u32, make_sample_avcc().view_of()),
+        ebml_elem(0xE0u32, concat_vecs([ebml_uint(0xB0u32, 1280u64), ebml_uint(0xBAu32, 720u64)]).view_of()),
+    ]).view_of())
+    let a_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 2u64),
+        ebml_uint(0x83u32, 2u64),
+        ebml_str(0x86u32, "A_AC3"),
+        ebml_elem(0xE1u32, concat_vecs([ebml_f64(0xB5u32, 48_000.0), ebml_uint(0x9Fu32, 6u64)]).view_of()),
+        enc_elem,
+    ]).view_of())
+    let parsed = parse_mkv_tracks(concat_vecs([v_track.clone(), a_track]).view_of())
+    let sel = select_mkv_tracks(parsed.view_of())?
+    assert sel.needs_audio_frame_probe
+    let .Some(aud) = sel.audio else { assert false; return }
+    assert aud.header_strip == [0x0Bu8, 0x77u8]
+
+    // Cluster containing the header-stripped AC-3 frame -> probe_mkv_first_audio_frame MUST prepend 0x0B 0x77!
+    let cl = ebml_elem(EBML_ID_CLUSTER, concat_vecs([
+        ebml_uint(0xE7u32, 0u64),
+        make_simple_block(2u8, 0i16, 0x80u8, stripped_ac3_body.view_of()),
+    ]).view_of())
+    let .Some((restored, _)) = probe_mkv_first_audio_frame(cl.view_of(), aud, 1_000_000u64)? else {
+        assert false
+        return
+    }
+    assert restored[0u64] == 0x0Bu8 && restored[1u64] == 0x77u8
+    let .Some(dac3) = parse_ac3_dac3(restored.view_of()) else { assert false; return }
+    assert dac3 == [0x10u8, 0x3Du8, 0xC0u8]
+
+    // DTS-only MKV marks had_unsupported_audio_only = true
+    let dts_only_track = ebml_elem(0xAEu32, concat_vecs([
+        ebml_uint(0xD7u32, 2u64),
+        ebml_uint(0x83u32, 2u64),
+        ebml_str(0x86u32, "A_DTS"),
+    ]).view_of())
+    let parsed2 = parse_mkv_tracks(concat_vecs([v_track, dts_only_track]).view_of())
+    let sel2 = select_mkv_tracks(parsed2.view_of())?
+    assert sel2.had_unsupported_audio_only
+    assert sel2.audio.is_none()
+}
+
+
+test "hevc_ensure_hvcc_completeness sets array_completeness=1 on VPS/SPS/PPS arrays only" {
+    let hvcc: Vec<u8> = []
+    for _ in 0u64..22u64 { hvcc.push(0u8) }
+    hvcc.push(4u8) // 4 arrays: VPS(0x20), SPS(0x21), PPS(0x22), SEI(0x27)
+    hvcc.push(0x20u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x40u8)
+    hvcc.push(0x21u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x42u8)
+    hvcc.push(0x22u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x44u8)
+    hvcc.push(0x27u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0u8); hvcc.push(1u8); hvcc.push(0x4Eu8)
+    let out = hevc_ensure_hvcc_completeness(hvcc.view_of())
+    assert out[23u64] == 0xA0u8
+    assert out[29u64] == 0xA1u8
+    assert out[35u64] == 0xA2u8
+    assert out[41u64] == 0x27u8 // SEI stays unchanged
+}

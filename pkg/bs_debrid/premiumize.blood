@@ -304,6 +304,108 @@ pub fn premiumize_delete_transfer(source: DebridSource, id: str) needs { http.Cl
     let _ = pm_post_form_json(url, form)?
 }
 
+/// Resolves ordered audio files (M4B/MP3 single file or multi-file chapter set) from a Premiumize
+/// release. Prefers a cached single-file audio release, falling back to the first cached multi-file set.
+pub fn premiumize_resolve_audio(
+    source: DebridSource,
+    releases: Vec<bs_core.Release>,
+    queue_if_uncached: bool = false,
+) -> ResolvedAudio needs { http.Client } fails { bs_core.StreamError } {
+    let _ = validated_base_and_key(source)?
+    if releases.is_empty() {
+        fail .NotFound("no candidate releases to resolve")
+    }
+    let unique = bs_core.dedup_releases(releases)
+    let keys: Vec<str> = []
+    let key_indices: Vec<u64> = []
+    for i in 0..unique.len() {
+        let k = release_cache_key(unique[i])
+        if !k.is_empty() {
+            keys.push(k)
+            key_indices.push(i)
+        }
+    }
+    let annotated: Vec<bs_core.Release> = []
+    for rel in unique {
+        let copy = rel.clone()
+        copy.cached = .Some(false)
+        annotated.push(copy)
+    }
+    if !keys.is_empty() {
+        let entries = premiumize_check_cache(source, keys)?
+        for j in 0..entries.len() {
+            let idx = key_indices[j]
+            annotated[idx].cached = .Some(entries[j].cached)
+        }
+    }
+    let audio_profile = bs_core.DeviceProfile.dlna_4k()
+    audio_profile.allow_cam = true
+    let ranked = bs_core.rank_releases(annotated, .None, audio_profile)
+    let attempts: u64 = 0
+    let last_err: Option<bs_core.StreamError> = .None
+    let first_multi: Option<ResolvedAudio> = .None
+    for rel in ranked {
+        if rel.cached != .Some(true) { continue }
+        if attempts >= MAX_RESOLVE_ATTEMPTS { break }
+        let src = release_transfer_src(rel)
+        if src.is_empty() { continue }
+        attempts += 1
+        let dl_res = try { premiumize_directdl(source, src)? }
+        let dl: DirectDlResult = match dl_res {
+            .Ok(r) => r,
+            .Err(.Auth(m)) => fail .Auth(m),
+            .Err(e) => {
+                last_err = .Some(e)
+                continue
+            }
+        }
+        let tfiles: Vec<bs_core.TorrentFile> = []
+        for f in dl.files {
+            tfiles.push(bs_core.TorrentFile {
+                index: f.index,
+                path: f.path.clone(),
+                size: f.size,
+                link: f.link.clone(),
+                stream_link: f.stream_link.clone(),
+            })
+        }
+        let audio_files = bs_core.pick_audio_files(tfiles)
+        if audio_files.is_empty() { continue }
+        let resolved = ResolvedAudio {
+            source_id: source.effective_id(),
+            provider: source.provider,
+            release: rel.clone(),
+            files: audio_files.clone(),
+            cached: true,
+        }
+        if audio_files.len() == 1 {
+            return resolved
+        }
+        if first_multi.is_none() {
+            first_multi = .Some(resolved)
+        }
+    }
+    if first_multi is .Some(resolved) {
+        return resolved
+    }
+    if queue_if_uncached {
+        for rel in ranked {
+            let src = release_transfer_src(rel)
+            if !src.is_empty() {
+                let tid = premiumize_create_transfer(source, src)?
+                fail .NotCached("no cached release matched; queued transfer $tid for '${rel.name}'")
+            }
+        }
+    }
+    if attempts == 0 {
+        fail .NotCached("none of ${ranked.len()} candidate releases are cached on Premiumize")
+    }
+    if last_err is .Some(err) {
+        fail err
+    }
+    fail .NotFound("cached releases did not contain any audio files")
+}
+
 /// Checks Premiumize cache status across `releases`, re-ranks cached hits first for `profile`,
 /// calls `directdl` on up to 6 top cached releases, runs `bs_core.pick_for_video`, and returns
 /// the resolved direct stream with companion subtitles.
@@ -316,11 +418,9 @@ pub fn premiumize_resolve_cached(
     queue_if_uncached: bool = false,
 ) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
     let _ = validated_base_and_key(source)?
-    if releases.is_empty() {
-        fail .NotFound("no candidate releases to resolve")
-    }
+    let allowed = filter_allowed_releases(releases, profile, "Premiumize")?
 
-    let unique = bs_core.dedup_releases(releases)
+    let unique = bs_core.dedup_releases(allowed)
     let keys: Vec<str> = []
     let key_indices: Vec<u64> = []
     for i in 0..unique.len() {
@@ -350,6 +450,7 @@ pub fn premiumize_resolve_cached(
 
     let attempts: u64 = 0
     let last_err: Option<bs_core.StreamError> = .None
+    let fallback_stream: Option<ResolvedStream> = .None
     for rel in ranked {
         if rel.cached != .Some(true) { continue }
         if attempts >= MAX_RESOLVE_ATTEMPTS { break }
@@ -391,9 +492,18 @@ pub fn premiumize_resolve_cached(
                 }
             }
         }
+        let compatible = is_compatible_video_file(video_file, profile)
         if make_resolved_stream(source, rel, video_file, subtitles, true) is .Some(stream) {
-            return stream
+            if compatible {
+                return stream
+            }
+            if fallback_stream.is_none() {
+                fallback_stream = .Some(stream)
+            }
         }
+    }
+    if fallback_stream is .Some(stream) {
+        return stream
     }
 
     if queue_if_uncached {

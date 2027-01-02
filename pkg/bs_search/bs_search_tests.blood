@@ -657,12 +657,63 @@ test "search_for_title handles film year queries and filters wrong year or title
 
     provide { http.Client.Stub(move stub) } {
         let ranked = search_for_title(details, .None, icfg, bs_core.DeviceProfile.dlna_4k())?
-        assert ranked.len() == 2
-        // 2021 remake filtered out; 2160p HDR beats HDCAM despite lower seeders.
+        assert ranked.len() == 1
+        // 2021 remake and HDCAM filtered out by default.
         assert ranked[0].info_hash == "6666666666666666666666666666666666666666"
         assert ranked[0].span == .Some(.Film)
-        assert ranked[1].info_hash == "8888888888888888888888888888888888888888"
-        assert ranked[1].quality.cam
+
+        let allow_cam = bs_core.DeviceProfile.dlna_4k()
+        allow_cam.allow_cam = true
+        let with_cam = search_for_title(details, .None, icfg, allow_cam)?
+        assert with_cam.len() == 2
+        assert with_cam[0].info_hash == "6666666666666666666666666666666666666666"
+        assert with_cam[1].info_hash == "8888888888888888888888888888888888888888"
+        assert with_cam[1].quality.cam
+    }
+}
+
+test "search_for_title rejects camrip-only results unless allow_cam is enabled" {
+    let cam_only_json = """
+    [
+      {
+        "id": "201",
+        "name": "The.Matrix.1999.1080p.HD-TS.x264-CAM",
+        "info_hash": "8888888888888888888888888888888888888888",
+        "seeders": "500",
+        "leechers": "50",
+        "size": "1200000000"
+      }
+    ]
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/q.php?q=The%20Matrix%201999" },
+            200u16,
+            cam_only_json,
+        ))
+    let details = bs_core.TitleDetails {
+        card: bs_core.TitleCard {
+            id: bs_core.TitleId { id: "tt0133093" },
+            kind: .Film,
+            name: "The Matrix",
+            year: .Some(1999u16),
+        },
+    }
+    let icfg = IndexerConfig {
+        enable_apibay: true,
+        enable_knaben: false,
+        enable_nyaa: false,
+        enable_archive_org: false,
+    }
+    provide { http.Client.Stub(move stub) } {
+        let res = try { search_for_title(details, .None, icfg, bs_core.DeviceProfile.dlna_4k())? }
+        assert res is .Err(.NotFound(_))
+        let allow_cam = bs_core.DeviceProfile.dlna_4k()
+        allow_cam.allow_cam = true
+        let ok = search_for_title(details, .None, icfg, allow_cam)?
+        assert ok.len() == 1
+        assert ok[0].quality.cam
     }
 }
 

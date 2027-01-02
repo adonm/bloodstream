@@ -53,6 +53,17 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
         score -= 6_000
     }
 
+    // Audio codec preference when target device cannot decode DTS/TrueHD/Opus (e.g. Apple TV).
+    if !profile.allow_dts {
+        if rel.quality.audio is .Some(ac) {
+            if ac.is_apple_native() {
+                score += 700
+            } else {
+                score -= 4_500
+            }
+        }
+    }
+
     // Span specificity: exact episode > single season pack > multi-season > complete.
     if want_episode is .Some(ep) {
         match rel.span {
@@ -74,16 +85,33 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
     }
     score += res_pts
 
+    // Source-tier preference so verified BluRay/WEB-DL/WEBRip/HDTV releases beat untagged rips.
+    let src_pts: i64 = match rel.quality.source {
+        .Some(.BluRay) => 550,
+        .Some(.WebDl) => 480,
+        .Some(.WebRip) => 360,
+        .Some(.Hdtv) => 260,
+        .Some(.Dvd) => 120,
+        .None => 0,
+    }
+    score += src_pts
+
     // HDR bonus only when receiver supports HDR.
     if rel.quality.hdr {
         if profile.allow_hdr { score += 120 } else { score -= 250 }
     }
 
-    // Prefer MP4/H264 slightly when receiver prefers MP4 (e.g. AirPlay).
+    // Strongly prefer MP4/H264 when receiver requires MP4/HLS (e.g. AirPlay cannot play MKV).
     if profile.prefer_mp4 {
         let lower = ascii_lower(rel.name)
-        if lower.contains("mp4") { score += 150 }
-        if rel.quality.codec == .Some(.H264) { score += 100 }
+        if lower.contains("mp4") || lower.contains("m4v") || lower.contains("mov") {
+            score += 1_500
+        } else if !profile.supports_container(.Mkv) && (lower.contains("yify") || lower.contains("yts")) {
+            score += 700
+        } else if !profile.supports_container(.Mkv) && lower.contains("mkv") {
+            score -= 1_200
+        }
+        if rel.quality.codec == .Some(.H264) { score += 150 }
     }
 
     // Avoid ultra-bloated remuxes over Wi-Fi unless requested, still keep high quality high.
@@ -108,10 +136,22 @@ pub fn score_release(rel: Release, want_episode: Option<Episode>, profile: Devic
     score
 }
 
-/// Deduplicates and sorts candidate releases best-first for streaming on `profile`.
+/// Deduplicates, filters disallowed camrips (unless `profile.allow_cam`), and sorts candidate
+/// releases best-first for streaming on `profile`.
 pub fn rank_releases(releases: Vec<Release>, want_episode: Option<Episode>, profile: DeviceProfile) -> Vec<Release> {
     let unique = dedup_releases(releases)
-    unique.sort_by { a, b =>
+    let filtered: Vec<Release> = if profile.allow_cam {
+        unique
+    } else {
+        let kept: Vec<Release> = []
+        for rel in unique {
+            if !rel.quality.cam {
+                kept.push(rel.clone())
+            }
+        }
+        kept
+    }
+    filtered.sort_by { a, b =>
         let sa = score_release(a, want_episode, profile)
         let sb = score_release(b, want_episode, profile)
         if sb > sa {
@@ -126,5 +166,5 @@ pub fn rank_releases(releases: Vec<Release>, want_episode: Option<Episode>, prof
             std.text.cmp(a.name, b.name)
         }
     }
-    unique
+    filtered
 }

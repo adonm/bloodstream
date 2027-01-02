@@ -76,6 +76,25 @@ pub fn json_ping() -> str {
     w.finish()
 }
 
+/// Builds a `getMdxSessionStatus` message for `NS_YOUTUBE_MDX`.
+pub fn json_youtube_get_mdx_status() -> str {
+    let w = std.json.Writer.with_capacity(40)
+    w.begin_object()
+    w.field_str("type", "getMdxSessionStatus")
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `mdxSessionStatus` from `NS_YOUTUBE_MDX` and extracts `data.screenId`.
+pub fn parse_youtube_mdx_screen_id(payload: str) -> Option<str> {
+    let root = (try std.json.Value.parse(payload)).ok()?
+    let ty = match root.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ty != "mdxSessionStatus" { return .None }
+    let data = root.get_view("data")?
+    let sid = match data.get_view("screenId") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if sid.is_empty() { .None } else { .Some(sid) }
+}
+
 /// Builds a `PONG` message for `NS_HEARTBEAT`.
 pub fn json_pong() -> str {
     let w = std.json.Writer.with_capacity(24)

@@ -325,3 +325,14 @@ test "play skips Seek when start_position_secs <= 1.0 and describe_renderer tole
         assert reqs[1].headers.get("SOAPAction") == .Some("\"urn:schemas-upnp-org:service:AVTransport:1#Play\"")
     }
 }
+
+test "build_didl_lite uses audioItem.musicTrack for audio MIME types" {
+    let item = bs_core.MediaItem {
+        url: "http://192.168.8.155:8767/audio.mp3",
+        title: "Podcast Episode",
+        content_type: "audio/mpeg",
+        is_film: false,
+    }
+    let didl = build_didl_lite(item, "audio/mpeg")
+    assert didl.contains("<upnp:class>object.item.audioItem.musicTrack</upnp:class>")
+}

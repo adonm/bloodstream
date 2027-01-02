@@ -343,5 +343,9 @@ pub fn search_for_title(
         }
     }
 
-    bs_core.rank_releases(matched, episode, profile)
+    let ranked = bs_core.rank_releases(matched, episode, profile)
+    if !profile.allow_cam && !matched.is_empty() && ranked.is_empty() {
+        fail .NotFound("only camrip/telesync releases found for '${details.card.name}' (camrips are disabled)")
+    }
+    ranked
 }

@@ -1070,3 +1070,115 @@ test "provider auth error mapping, queue_if_uncached on TorBox & AllDebrid, and 
     let decoded_acct = std.json.decode<AccountStatus>(std.json.encode(acct))?
     assert decoded_acct == acct
 }
+test "bs_debrid: is_compatible_video_file rejects raw MKV even when stream_link == link on AirPlay" {
+    let ap = bs_core.DeviceProfile.airplay()
+    let dlna = bs_core.DeviceProfile.dlna_4k()
+
+    let mkv_same = bs_core.TorrentFile {
+        index: 0,
+        path: "Show.S01E01.1080p.mkv",
+        size: 1_000_000,
+        link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+        stream_link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+    }
+    assert !is_compatible_video_file(mkv_same, ap)
+    assert is_compatible_video_file(mkv_same, dlna)
+
+    let mkv_mp4_transcode = bs_core.TorrentFile {
+        index: 0,
+        path: "Show.S01E01.1080p.mkv",
+        size: 1_000_000,
+        link: "https://cdn.pm/Show.S01E01.1080p.mkv",
+        stream_link: "https://cdn.pm/Show.S01E01.1080p.mp4",
+    }
+    assert is_compatible_video_file(mkv_mp4_transcode, ap)
+
+    let native_mp4 = bs_core.TorrentFile {
+        index: 0,
+        path: "The.Matrix.1999.1080p.YIFY.mp4",
+        size: 1_800_000_000,
+        link: "https://cdn.pm/The.Matrix.1999.1080p.YIFY.mp4",
+        stream_link: "https://cdn.pm/The.Matrix.1999.1080p.YIFY.mp4",
+    }
+    assert is_compatible_video_file(native_mp4, ap)
+}
+
+test "Premiumize audio resolution returns ordered chapter files and prefers single-file releases" {
+    let h_multi = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let multi_rel = bs_core.Release {
+        name: "Dune Audiobook MP3",
+        info_hash: h_multi.clone(),
+        magnet: bs_core.build_magnet(h_multi, "Dune Audiobook"),
+        seeders: 10u32,
+    }
+    let cache_json = r#"{"status":"success","response":[true],"filename":["Dune Audiobook"],"filesize":[900000000]}"#
+    let dl_json = """
+    {
+      "status": "success",
+      "filename": "Dune Audiobook",
+      "content": [
+        {"path":"Dune/Chapter 10.mp3","size":100,"link":"https://cdn.pm.test/ch10.mp3","stream_link":""},
+        {"path":"Dune/Chapter 2.mp3","size":100,"link":"https://cdn.pm.test/ch2.mp3","stream_link":""},
+        {"path":"Dune/Chapter 1.mp3","size":100,"link":"https://cdn.pm.test/ch1.mp3","stream_link":""},
+        {"path":"Dune/cover.jpg","size":10,"link":"https://cdn.pm.test/cover.jpg","stream_link":""}
+      ]
+    }
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/cache/check" }, 200u16, cache_json))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/api/transfer/directdl" }, 200u16, dl_json))
+    provide { http.Client.Stub(move stub) } {
+        let audio = resolve_audio_prioritized([pm_source()], [multi_rel], false)?
+        assert audio.files.len() == 3u64
+        assert audio.files[0].path == "Dune/Chapter 1.mp3"
+        assert audio.files[1].path == "Dune/Chapter 2.mp3"
+        assert audio.files[2].path == "Dune/Chapter 10.mp3"
+        assert audio.files[0].link == "https://cdn.pm.test/ch1.mp3"
+    }
+}
+test "debrid and Stremio reject camrip-only streams unless allow_cam is enabled" {
+    let cam_hash = "cccccccccccccccccccccccccccccccccccccccc"
+    let cam_rel = bs_core.Release {
+        name: "New.Movie.2026.1080p.HD-TS.x264-GRP",
+        info_hash: cam_hash.clone(),
+        magnet: bs_core.build_magnet(cam_hash, "New Movie HD-TS"),
+        seeders: 400u32,
+        quality: bs_core.parse_quality("New.Movie.2026.1080p.HD-TS.x264-GRP"),
+    }
+    let stremio_cam_json = """
+    {
+      "streams": [
+        {
+          "name": "Addon 1080p HD-TS",
+          "title": "New.Movie.2026.1080p.HD-TS.x264.mp4",
+          "url": "https://cdn.stremio.test/new-movie-hdts.mp4",
+          "behaviorHints": { "filename": "New.Movie.2026.1080p.HD-TS.x264.mp4", "videoSize": 1200000000 }
+        }
+      ]
+    }
+    """
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/cfg/stream/movie/tt9999998.json" },
+            200u16,
+            stremio_cam_json,
+        ))
+    provide { http.Client.Stub(move stub) } {
+        let pm_res = try {
+            resolve_from_source(pm_source(), [cam_rel], "tt9999998", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert pm_res is .Err(.NotFound(_))
+
+        let st_res = try {
+            resolve_from_source(stremio_source(), [], "tt9999998", .Film, .None, bs_core.DeviceProfile.dlna_4k(), false)?
+        }
+        assert st_res is .Err(.NotFound(_))
+
+        let allow = bs_core.DeviceProfile.dlna_4k()
+        allow.allow_cam = true
+        let ok = resolve_from_source(stremio_source(), [], "tt9999998", .Film, .None, allow, false)?
+        assert ok.url == "https://cdn.stremio.test/new-movie-hdts.mp4"
+        assert ok.release.quality.cam
+    }
+}

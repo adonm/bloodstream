@@ -329,11 +329,9 @@ pub fn torbox_resolve(
     queue_if_uncached: bool = false,
 ) -> ResolvedStream needs { http.Client } fails { bs_core.StreamError } {
     let _ = validated_base_and_key(source)?
-    if candidates.is_empty() {
-        fail .NotFound("no candidate releases to resolve on TorBox")
-    }
+    let allowed = filter_allowed_releases(candidates, profile, "TorBox")?
 
-    let unique = bs_core.dedup_releases(candidates)
+    let unique = bs_core.dedup_releases(allowed)
     let hashes: Vec<str> = []
     let hash_indices: Vec<u64> = []
     for i in 0..unique.len() {

@@ -1,0 +1,217 @@
+/// YouTube TV (`TVHTML5`) OAuth 2.0 limited-input device flow (RFC 8628) and account lookup.
+namespace bs_youtube
+
+/// Public OAuth 2.0 client ID of the YouTube Living-Room TV app (`youtube.com/tv`).
+pub const YOUTUBE_TV_CLIENT_ID: str = "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com"
+/// Public OAuth 2.0 client secret of the YouTube Living-Room TV app.
+pub const YOUTUBE_TV_CLIENT_SECRET: str = "SboVhoG9s0rNafixCSGGKXAT"
+/// OAuth scopes accepted by the YouTube InnerTube `TVHTML5` backend.
+pub const YOUTUBE_TV_SCOPE: str = "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content"
+
+pub const YOUTUBE_OAUTH_DEVICE_CODE_URL: str = "https://www.youtube.com/o/oauth2/device/code"
+pub const YOUTUBE_OAUTH_TOKEN_URL: str = "https://www.youtube.com/o/oauth2/token"
+pub const YOUTUBE_TV_CLIENT_VERSION: str = "7.20251120.13.00"
+pub const YOUTUBE_TV_USER_AGENT: str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
+
+priv fn random_hex_16_bytes() -> str needs { std.sys.Random } fails { bs_core.StreamError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        e => fail .Auth("device_id RNG failed: errno ${e.code}")
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Step 1 of YouTube sign-in: requests a short user code and `google.com/device` URL.
+pub fn start_device_login() -> DeviceLoginStart needs { std.sys.Random, http.Client } fails { bs_core.StreamError } {
+    let device_id = random_hex_16_bytes()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_id", YOUTUBE_TV_CLIENT_ID)
+    w.field_str("scope", YOUTUBE_TV_SCOPE)
+    w.field_str("device_id", device_id)
+    w.field_str("device_model", "ytlr::")
+    w.end_object()
+
+    let resp = yt_post_json(
+        YOUTUBE_OAUTH_DEVICE_CODE_URL,
+        w.finish(),
+        [("User-Agent", YOUTUBE_TV_USER_AGENT)],
+    )?
+    if !resp.is_ok() {
+        fail .Auth("YouTube device login start failed with HTTP ${resp.status}")
+    }
+    let root = decode_json_obj("YouTube OAuth device_code", resp.body.view_of())?
+    let device_code = json_str(root, "device_code")
+    let user_code = json_str(root, "user_code")
+    if device_code.is_empty() || user_code.is_empty() {
+        fail .Protocol("YouTube device_code response missing device_code or user_code")
+    }
+    let verification_url = json_str(root, "verification_url")
+    if verification_url.is_empty() {
+        verification_url = "https://www.google.com/device"
+    }
+    let interval_secs = json_u64_field(root, "interval", 5)
+    let expires_in_secs = json_u64_field(root, "expires_in", 1800)
+    DeviceLoginStart {
+        device_code,
+        user_code,
+        verification_url,
+        interval_secs: if interval_secs == 0 { 5 } else { interval_secs },
+        expires_in_secs: if expires_in_secs == 0 { 1800 } else { expires_in_secs },
+    }
+}
+
+/// Step 2 of YouTube sign-in: polls the token endpoint once for `device_code`.
+///
+/// Returns `.Pending` / `.SlowDown` while awaiting user approval, `.Authorized(creds)`
+/// once approved (with account name/handle populated best-effort), or fails with
+/// `StreamError.Auth` / `StreamError.Timeout` if denied or expired.
+pub fn poll_device_login(
+    device_code: str,
+) -> DeviceLoginPoll needs { std.sys.Clock, http.Client } fails { bs_core.StreamError } {
+    let trimmed = bs_core.trim_ascii(device_code)
+    if trimmed.is_empty() {
+        fail .InvalidInput("device_code cannot be empty")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_id", YOUTUBE_TV_CLIENT_ID)
+    w.field_str("client_secret", YOUTUBE_TV_CLIENT_SECRET)
+    w.field_str("code", trimmed)
+    w.field_str("grant_type", "http://oauth.net/grant_type/device/1.0")
+    w.end_object()
+
+    let resp = yt_post_json(
+        YOUTUBE_OAUTH_TOKEN_URL,
+        w.finish(),
+        [("User-Agent", YOUTUBE_TV_USER_AGENT)],
+    )?
+    let root = decode_json_obj("YouTube OAuth token", resp.body.view_of())?
+    let err_code = json_str(root, "error")
+    if !err_code.is_empty() {
+        if err_code == "authorization_pending" {
+            return .Pending
+        }
+        if err_code == "slow_down" {
+            return .SlowDown
+        }
+        if err_code == "expired_token" {
+            fail .Timeout("YouTube sign-in code expired — start a new login")
+        }
+        if err_code == "access_denied" {
+            fail .Auth("YouTube sign-in was cancelled")
+        }
+        fail .Auth("YouTube sign-in failed: $err_code")
+    }
+
+    let access_token = json_str(root, "access_token")
+    if access_token.is_empty() {
+        fail .Protocol("YouTube OAuth token response missing access_token")
+    }
+    let refresh_token = json_str(root, "refresh_token")
+    let expires_in = json_i64_field(root, "expires_in", 3600)
+    let expires_at_unix = now_unix_secs() + expires_in - 60i64
+
+    let account = (try fetch_account(access_token)).ok() ?? YouTubeAccount { name: "YouTube account" }
+    .Authorized(YouTubeCredentials {
+        access_token,
+        refresh_token,
+        expires_at_unix,
+        account,
+    })
+}
+
+/// Refreshes an expired YouTube OAuth access token using `creds.refresh_token`.
+pub fn refresh_access_token(
+    creds: YouTubeCredentials,
+) -> YouTubeCredentials needs { std.sys.Clock, http.Client } fails { bs_core.StreamError } {
+    let rt = bs_core.trim_ascii(creds.refresh_token)
+    if rt.is_empty() {
+        fail .Auth("YouTube refresh_token is missing — sign in again")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("client_id", YOUTUBE_TV_CLIENT_ID)
+    w.field_str("client_secret", YOUTUBE_TV_CLIENT_SECRET)
+    w.field_str("refresh_token", rt)
+    w.field_str("grant_type", "refresh_token")
+    w.end_object()
+
+    let resp = yt_post_json(
+        YOUTUBE_OAUTH_TOKEN_URL,
+        w.finish(),
+        [("User-Agent", YOUTUBE_TV_USER_AGENT)],
+    )?
+    if resp.status == 400u16 || resp.status == 401u16 {
+        fail .Auth("YouTube OAuth grant expired or revoked — sign in again")
+    }
+    let root = decode_json_obj("YouTube OAuth refresh", resp.body.view_of())?
+    let err_code = json_str(root, "error")
+    if !err_code.is_empty() {
+        fail .Auth("YouTube token refresh failed: $err_code")
+    }
+    let access_token = json_str(root, "access_token")
+    if access_token.is_empty() {
+        fail .Protocol("YouTube refresh response missing access_token")
+    }
+    let expires_in = json_i64_field(root, "expires_in", 3600)
+    let next_rt = json_str(root, "refresh_token")
+    let out = creds.clone()
+    out.access_token = access_token
+    if !next_rt.is_empty() {
+        out.refresh_token = next_rt
+    }
+    out.expires_at_unix = now_unix_secs() + expires_in - 60i64
+    out
+}
+
+/// Ensures `creds.access_token` is valid right now, refreshing via `refresh_token` if needed.
+/// Returns `(credentials, did_refresh)` so callers can persist updated tokens.
+pub fn ensure_fresh_credentials(
+    creds: YouTubeCredentials,
+) -> (YouTubeCredentials, bool) needs { std.sys.Clock, http.Client } fails { bs_core.StreamError } {
+    let now = now_unix_secs()
+    if !creds.access_token.is_empty() && creds.expires_at_unix > now + 30i64 {
+        return (creds.clone(), false)
+    }
+    let refreshed = refresh_access_token(creds)?
+    (refreshed, true)
+}
+
+/// Fetches the signed-in YouTube account name, `@handle`, and avatar via `account/accounts_list`.
+pub fn fetch_account(
+    access_token: str,
+) -> YouTubeAccount needs { http.Client } fails { bs_core.StreamError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("context")
+    write_tv_client_context(mut w)
+    w.key("accountReadMask")
+    w.begin_object()
+    w.field_bool("returnOwner", true)
+    w.end_object()
+    w.end_object()
+
+    let root = innertube_tv_call("account/accounts_list", w.finish(), access_token)?
+    let item_opt: Option<std.json.Value> = match json_find_first_key(root, "accountItem") {
+        .Some(v) => .Some(v),
+        .None => json_find_first_key(root, "accountItemRenderer"),
+    }
+    let item = item_opt ?? root
+    let name = match item.get_view("accountName") {
+        .Some(v) => yt_text(v),
+        .None => "",
+    }
+    let handle = match item.get_view("channelHandle") {
+        .Some(v) => yt_text(v),
+        .None => "",
+    }
+    let avatar_url = match item.get_view("accountPhoto") {
+        .Some(v) => yt_best_thumb(v),
+        .None => "",
+    }
+    YouTubeAccount {
+        name: if !name.is_empty() { name } else { "YouTube account" },
+        handle,
+        avatar_url,
+    }
+}

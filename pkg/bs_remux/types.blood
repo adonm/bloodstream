@@ -1,0 +1,389 @@
+/// Domain model and plan types for the pure-Blood MKV/MP4 -> HLS VOD fMP4 remuxer.
+///
+/// `bs_remux` is strictly sans-I/O and capability-free (`caps: []`): callers feed byte
+/// ranges fetched from any transport (local file, HTTP range cache, memory buffer) and
+/// receive Apple TV / CMAF compliant fMP4 init segments, media segments, and HLS v7
+/// playlists.
+namespace bs_remux
+
+/// Source container format detected during probe.
+@derive(Copy, Eq, Show)
+pub enum ContainerKind {
+    Matroska,
+    IsoBmff,
+}
+
+/// Supported Apple-native remuxable video codecs.
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    Avc,
+    Hevc,
+}
+
+/// Supported Apple-native remuxable audio codecs.
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Aac,
+    Ac3,
+    Eac3,
+    Flac,
+    Alac,
+}
+
+/// Optional HDR / color signaling carried into fMP4 `colr`, `mdcv`, `clli`, and `dvcC` boxes.
+@derive(Eq, Show)
+pub struct ColorInfo {
+    pub colour_primaries: u16 = 0u16
+    pub transfer_characteristics: u16 = 0u16
+    pub matrix_coefficients: u16 = 0u16
+    pub full_range: bool = false
+    pub mdcv: Vec<u8> = []
+    pub clli: Vec<u8> = []
+    pub dvc_box_tag: str = ""
+    pub dvc_payload: Vec<u8> = []
+}
+
+/// Selected video track parameters for fMP4 init and media segment emission.
+@derive(Eq, Show)
+pub struct VideoTrackConfig {
+    pub source_track_id: u32
+    pub codec: VideoCodec
+    pub width: u32
+    pub height: u32
+    pub display_width: u32
+    pub display_height: u32
+    pub timescale: u32
+    pub default_sample_duration: u32
+    pub codec_config: Vec<u8>
+    pub nal_length_size: u8 = 4u8
+    pub strip_inband_param_sets: bool = false
+    pub codec_string: str
+    pub language: str = "und"
+    pub color: Option<ColorInfo> = .None
+    pub header_strip: Vec<u8> = []
+    pub zlib_compressed: bool = false
+}
+
+/// Selected audio track parameters for fMP4 init and media segment emission.
+@derive(Eq, Show)
+pub struct AudioTrackConfig {
+    pub source_track_id: u32
+    pub codec: AudioCodec
+    pub sample_rate: u32
+    pub channels: u16
+    pub sample_size: u16 = 16u16
+    pub timescale: u32
+    pub frame_samples: u32
+    pub codec_config: Vec<u8>
+    pub codec_string: str
+    pub language: str = "und"
+    pub name: str = ""
+    pub header_strip: Vec<u8> = []
+    pub zlib_compressed: bool = false
+    pub base_pts_ticks: i64 = 0i64
+}
+
+/// A contiguous byte range `[offset, offset + length)` inside the source file.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub offset: u64
+    pub length: u64
+}
+
+/// A fetched byte slice beginning at absolute file byte offset `offset`.
+@derive(Eq, Show)
+pub struct ByteSlice {
+    pub offset: u64
+    pub data: Vec<u8>
+}
+
+/// Tuning parameters for HLS segment sizing and range coalescing.
+@derive(Copy, Eq, Show)
+pub struct RemuxConfig {
+    pub target_segment_secs: f64 = 6.0
+    pub min_segment_secs: f64 = 2.0
+    pub max_coalesce_gap_bytes: u64 = 262_144u64
+}
+
+/// Planned HLS media segment backed by one or more source byte spans.
+@derive(Eq, Show)
+pub struct SegmentPlan {
+    pub index: u64
+    pub start_secs: f64
+    pub duration_secs: f64
+    pub start_video_ticks: u64
+    pub end_video_ticks: u64
+    pub byte_spans: Vec<ByteSpan>
+    pub video_sample_start: u64 = 0u64
+    pub video_sample_end: u64 = 0u64
+    pub audio_sample_start: u64 = 0u64
+    pub audio_sample_end: u64 = 0u64
+}
+
+/// Matroska container timing and offset metadata retained on a `RemuxPlan`.
+@derive(Copy, Eq, Show)
+pub struct MkvIndex {
+    pub segment_data_offset: u64
+    pub timestamp_scale_ns: u64
+    pub media_end_offset: u64
+}
+
+/// Compact run-length entry from MP4 `stts` (`sample_count`, `sample_delta`).
+@derive(Copy, Eq, Show)
+pub struct SttsEntry {
+    pub count: u32
+    pub delta: u32
+}
+
+/// Compact run-length entry from MP4 `ctts` (`sample_count`, signed `sample_offset`).
+@derive(Copy, Eq, Show)
+pub struct CttsEntry {
+    pub count: u32
+    pub offset: i32
+}
+
+/// Compact run-length entry from MP4 `stsc` (1-based `first_chunk`, `samples_per_chunk`).
+@derive(Copy, Eq, Show)
+pub struct StscEntry {
+    pub first_chunk: u32
+    pub samples_per_chunk: u32
+}
+
+/// Compact sample table for one MP4 track (keeps memory tiny even for multi-hour movies).
+@derive(Eq, Show)
+pub struct Mp4TrackTable {
+    pub timescale: u32
+    pub edit_media_shift: i64 = 0i64
+    pub sample_count: u64
+    pub fixed_sample_size: u32 = 0u32
+    pub sample_sizes: Vec<u32> = []
+    pub stts: Vec<SttsEntry> = []
+    pub ctts: Vec<CttsEntry> = []
+    pub stss: Vec<u32> = []
+    pub stsc: Vec<StscEntry> = []
+    pub chunk_offsets: Vec<u64> = []
+}
+
+/// Retained MP4 sample tables for on-demand segment extraction.
+@derive(Eq, Show)
+pub struct Mp4Index {
+    pub video: Mp4TrackTable
+    pub audio: Option<Mp4TrackTable> = .None
+}
+
+/// Complete remux plan built from probing an MKV or MP4 header/index.
+@derive(Eq, Show)
+pub struct RemuxPlan {
+    pub container: ContainerKind
+    pub total_size: u64
+    pub duration_secs: f64
+    pub bandwidth_bps: u64
+    pub video: VideoTrackConfig
+    pub audio: Option<AudioTrackConfig> = .None
+    pub segments: Vec<SegmentPlan>
+    pub mkv: Option<MkvIndex> = .None
+    pub mp4: Option<Mp4Index> = .None
+}
+
+/// External WebVTT subtitle rendition advertised in `master.m3u8`.
+@derive(Eq, Show)
+pub struct HlsSubtitleTrack {
+    pub playlist_uri: str
+    pub language: str
+    pub name: str
+    pub is_default: bool = false
+}
+
+/// One demuxed video or audio sample ready for fMP4 muxing.
+@derive(Eq, Show)
+pub struct DemuxedSample {
+    pub dts: i64
+    pub pts: i64
+    pub duration: u32
+    pub is_sync: bool
+    pub data: Vec<u8>
+}
+
+/// Demuxed video and audio sample lists for one HLS segment.
+@derive(Eq, Show)
+pub struct DemuxedSegment {
+    pub video: Vec<DemuxedSample>
+    pub audio: Vec<DemuxedSample>
+    pub video_has_explicit_dts: bool = false
+    pub audio_snap_to_frame_grid: bool = false
+}
+
+/// Next action required by the sans-I/O `ProbeSession`.
+@derive(Eq, Show)
+pub enum ProbeStep {
+    NeedRange(ByteSpan),
+    Ready(RemuxPlan),
+}
+
+/// Returns the byte spans required from the source file to build segment `seg_idx`.
+pub fn RemuxPlan.segment_byte_spans(plan: RemuxPlan, seg_idx: u64) -> Option<Vec<ByteSpan>> {
+    if seg_idx >= plan.segments.len() {
+        return .None
+    }
+    .Some(plan.segments[seg_idx].byte_spans.clone())
+}
+
+/// Returns the number of planned HLS segments.
+pub fn RemuxPlan.segment_count(plan: RemuxPlan) -> u64 {
+    plan.segments.len()
+}
+
+/// Overflow-safe `(a * num) / den` for non-negative `u64` values (rounds down).
+pub fn mul_div_u64(a: u64, num: u64, den: u64) -> u64 {
+    if den == 0u64 || a == 0u64 || num == 0u64 {
+        return 0u64
+    }
+    if a <= std.u64.MAX / num {
+        return (a * num) / den
+    }
+    // Split `a = q * den + r` so `(q * num) + (r * num) / den` avoids overflow.
+    let q = a / den
+    let r = a % den
+    let hi = if q > std.u64.MAX / num { std.u64.MAX } else { q * num }
+    let lo = if r <= std.u64.MAX / num {
+        (r * num) / den
+    } else {
+        ((r.to_f64() * num.to_f64()) / den.to_f64()).to_u64()
+    }
+    if hi > std.u64.MAX - lo { std.u64.MAX } else { hi + lo }
+}
+
+/// Reads a slice `[abs_offset, abs_offset + length)` from a set of fetched `ByteSlice` chunks.
+pub fn read_from_slices(chunks: [ByteSlice], abs_offset: u64, length: u64) -> Option<Vec<u8>> {
+    if length == 0u64 {
+        return .Some([])
+    }
+    let want_end = if abs_offset > std.u64.MAX - length {
+        return .None
+    } else {
+        abs_offset + length
+    }
+    for ch in chunks {
+        let ch_len = ch.data.len()
+        if abs_offset >= ch.offset && ch_len >= (abs_offset - ch.offset) {
+            let rel_start = abs_offset - ch.offset
+            if ch_len - rel_start >= length {
+                let out = std.bytes.Bytes.with_capacity(length)
+                out.push_bytes(ch.data.view_of()[rel_start..rel_start + length])
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+        }
+    }
+    // Fallback: assemble across adjacent/overlapping chunks.
+    let out = std.bytes.Bytes.with_capacity(length)
+    let cur = abs_offset
+    while cur < want_end {
+        let progressed = for ch in chunks {
+            let ch_end = ch.offset + ch.data.len()
+            if cur >= ch.offset && cur < ch_end {
+                let rel = cur - ch.offset
+                let avail = ch_end - cur
+                let take = std.num.min(avail, want_end - cur)
+                out.push_bytes(ch.data.view_of()[rel..rel + take])
+                cur += take
+                break true
+            }
+        } else {
+            false
+        }
+        if !progressed {
+            return .None
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Coalesces overlapping or nearby `ByteSpan`s separated by at most `max_gap` bytes.
+pub fn coalesce_spans(spans: Vec<ByteSpan>, max_gap: u64) -> Vec<ByteSpan> {
+    if spans.is_empty() {
+        return []
+    }
+    let sorted = spans.clone()
+    sorted.sort_by { a, b =>
+        if a.offset < b.offset {
+            .Less
+        } else if a.offset > b.offset {
+            .Greater
+        } else if a.length < b.length {
+            .Less
+        } else if a.length > b.length {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<ByteSpan> = []
+    let cur_start = sorted[0u64].offset
+    let cur_end = sorted[0u64].offset + sorted[0u64].length
+    for i in 1u64..sorted.len() {
+        let s = sorted[i]
+        if s.length == 0u64 { continue }
+        let s_end = s.offset + s.length
+        let merge_limit = if cur_end > std.u64.MAX - max_gap { std.u64.MAX } else { cur_end + max_gap }
+        if s.offset <= merge_limit {
+            if s_end > cur_end {
+                cur_end = s_end
+            }
+        } else {
+            out.push(ByteSpan { offset: cur_start, length: cur_end - cur_start })
+            cur_start = s.offset
+            cur_end = s_end
+        }
+    }
+    if cur_end > cur_start {
+        out.push(ByteSpan { offset: cur_start, length: cur_end - cur_start })
+    }
+    out
+}
+
+/// Normalizes an ISO 639-2 / BCP-47 language tag to a 3-letter lowercase ASCII code (`"und"` fallback).
+pub fn normalize_iso639_2(raw: str) -> str {
+    let trimmed = bs_core.ascii_lower(bs_core.trim_ascii(raw))
+    if trimmed.is_empty() {
+        return "und"
+    }
+    let base = match bs_core.split_byte(trimmed, '-') {
+        .Some(p) => p.0,
+        .None => trimmed,
+    }
+    if base.len() == 3u64 && is_ascii_alpha(base) {
+        return base
+    }
+    match base {
+        "en" => "eng",
+        "es" => "spa",
+        "fr" => "fra",
+        "de" => "deu",
+        "it" => "ita",
+        "pt" => "por",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" => "zho",
+        "ru" => "rus",
+        "nl" => "nld",
+        "sv" => "swe",
+        "no" => "nor",
+        "da" => "dan",
+        "fi" => "fin",
+        "pl" => "pol",
+        "tr" => "tur",
+        "ar" => "ara",
+        "hi" => "hin",
+        _ => "und",
+    }
+}
+
+priv fn is_ascii_alpha(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 'a' || b > 'z' {
+            return false
+        }
+    }
+    true
+}

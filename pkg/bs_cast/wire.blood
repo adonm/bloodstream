@@ -5,8 +5,10 @@ pub const NS_CONNECTION: str = "urn:x-cast:com.google.cast.tp.connection"
 pub const NS_HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
 pub const NS_RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
 pub const NS_MEDIA: str = "urn:x-cast:com.google.cast.media"
+pub const NS_YOUTUBE_MDX: str = "urn:x-cast:com.google.youtube.mdx"
 
 pub const DEFAULT_MEDIA_RECEIVER_APP_ID: str = "CC1AD845"
+pub const YOUTUBE_APP_ID: str = "233637DE"
 pub const SENDER_ID: str = "sender-0"
 pub const RECEIVER_ID: str = "receiver-0"
 

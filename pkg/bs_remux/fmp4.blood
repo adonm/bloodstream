@@ -1,0 +1,718 @@
+/// Pure-Blood ISO/IEC 14496-12 / CMAF / Apple HLS fragmented MP4 (`fMP4`) muxer.
+///
+/// Builds:
+/// - `init.mp4`: `ftyp` + `moov` (`mvhd`, video `trak` with `avc1`/`hvc1` + HDR boxes,
+///   optional audio `trak` with `mp4a`/`ac-3`/`ec-3`/`fLaC`/`alac`, `mvex`/`trex`).
+/// - `seg_N.m4s`: `styp` + `moof` (`mfhd`, video `traf`, optional audio `traf`) + `mdat`,
+///   using `trun` v1 signed composition time offsets for B-frames, in-band parameter set
+///   stripping for `hvc1`, and MKV audio sample-grid snapping.
+namespace bs_remux
+
+priv fn begin_box(mut out: std.bytes.Bytes, tag: str) -> u64 {
+    let start = out.len()
+    out.push_u32_be(0u32)
+    out.push_str(tag)
+    start
+}
+
+priv fn end_box(mut out: std.bytes.Bytes, start: u64) {
+    let size = (out.len() - start).to_u32()
+    out.put_u32_be(start, size)
+}
+
+priv fn begin_fullbox(mut out: std.bytes.Bytes, tag: str, version: u8, flags: u32) -> u64 {
+    let start = begin_box(mut out, tag)
+    out.push_byte(version)
+    out.push_u24_be(flags & 0x00FF_FFFFu32)
+    start
+}
+
+priv fn push_identity_matrix(mut out: std.bytes.Bytes) {
+    out.push_u32_be(0x0001_0000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x0001_0000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x4000_0000u32)
+}
+
+priv fn encode_iso639_packed(lang: str) -> u16 {
+    let norm = normalize_iso639_2(lang)
+    let b0 = (norm.byte(0u64) - 0x60u8).to_u16() & 0x1Fu16
+    let b1 = (norm.byte(1u64) - 0x60u8).to_u16() & 0x1Fu16
+    let b2 = (norm.byte(2u64) - 0x60u8).to_u16() & 0x1Fu16
+    (b0 << 10u16) | (b1 << 5u16) | b2
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(0u8)
+    }
+}
+
+/// Builds the CMAF / Apple HLS initialization segment (`init.mp4`) for `plan`.
+pub fn build_init_segment(plan: RemuxPlan) -> Vec<u8> fails { bs_core.StreamError } {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+
+    // `ftyp`: isom + iso6 + mp41 + cmfc
+    let ftyp = begin_box(mut out, "ftyp")
+    out.push_str("isom")
+    out.push_u32_be(0x0000_0200u32)
+    out.push_str("isom")
+    out.push_str("iso6")
+    out.push_str("mp41")
+    out.push_str("cmfc")
+    end_box(mut out, ftyp)
+
+    let has_audio = plan.audio.is_some()
+    let next_track_id: u32 = if has_audio { 3u32 } else { 2u32 }
+
+    let moov = begin_box(mut out, "moov")
+
+    // `mvhd` v0 (duration = 0 for fMP4 init segment)
+    let mvhd = begin_fullbox(mut out, "mvhd", 0u8, 0u32)
+    out.push_u32_be(0u32) // creation_time
+    out.push_u32_be(0u32) // modification_time
+    out.push_u32_be(1000u32) // timescale
+    out.push_u32_be(0u32) // duration = 0
+    out.push_u32_be(0x0001_0000u32) // rate = 1.0
+    out.push_u16_be(0x0100u16) // volume = 1.0
+    push_zeros(mut out, 10u64) // reserved
+    push_identity_matrix(mut out)
+    push_zeros(mut out, 24u64) // pre_defined
+    out.push_u32_be(next_track_id)
+    end_box(mut out, mvhd)
+
+    // Track 1: Video
+    write_video_trak(mut out, 1u32, plan.video)?
+
+    // Track 2: Audio (optional)
+    if plan.audio is .Some(aud) {
+        write_audio_trak(mut out, 2u32, aud)?
+    }
+
+    // `mvex` with `trex` per track
+    let mvex = begin_box(mut out, "mvex")
+    write_trex(mut out, 1u32)
+    if has_audio {
+        write_trex(mut out, 2u32)
+    }
+    end_box(mut out, mvex)
+
+    end_box(mut out, moov)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_tkhd(mut out: std.bytes.Bytes, track_id: u32, alt_group: u16, volume: u16, width: u32, height: u32) {
+    let tkhd = begin_fullbox(mut out, "tkhd", 0u8, 0x0000_0003u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(track_id)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    push_zeros(mut out, 8u64)
+    out.push_u16_be(0u16)
+    out.push_u16_be(alt_group)
+    out.push_u16_be(volume)
+    out.push_u16_be(0u16)
+    push_identity_matrix(mut out)
+    out.push_u32_be(width << 16u32)
+    out.push_u32_be(height << 16u32)
+    end_box(mut out, tkhd)
+}
+
+priv fn write_trex(mut out: std.bytes.Bytes, track_id: u32) {
+    let trex = begin_fullbox(mut out, "trex", 0u8, 0u32)
+    out.push_u32_be(track_id)
+    out.push_u32_be(1u32) // default_sample_description_index
+    out.push_u32_be(0u32) // default_sample_duration
+    out.push_u32_be(0u32) // default_sample_size
+    out.push_u32_be(0u32) // default_sample_flags
+    end_box(mut out, trex)
+}
+
+priv fn write_dinf_local(mut out: std.bytes.Bytes) {
+    let dinf = begin_box(mut out, "dinf")
+    let dref = begin_fullbox(mut out, "dref", 0u8, 0u32)
+    out.push_u32_be(1u32) // entry_count
+    let url = begin_fullbox(mut out, "url ", 0u8, 1u32) // self-contained flag
+    end_box(mut out, url)
+    end_box(mut out, dref)
+    end_box(mut out, dinf)
+}
+
+priv fn write_empty_sample_tables(mut out: std.bytes.Bytes) {
+    let stts = begin_fullbox(mut out, "stts", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    end_box(mut out, stts)
+
+    let stsc = begin_fullbox(mut out, "stsc", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    end_box(mut out, stsc)
+
+    let stsz = begin_fullbox(mut out, "stsz", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    end_box(mut out, stsz)
+
+    let stco = begin_fullbox(mut out, "stco", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    end_box(mut out, stco)
+}
+
+priv fn write_video_trak(
+    mut out: std.bytes.Bytes,
+    track_id: u32,
+    v: VideoTrackConfig,
+) fails { bs_core.StreamError } {
+    if v.codec_config.is_empty() {
+        fail .Protocol("video track is missing avcC/hvcC codec configuration")
+    }
+    let trak = begin_box(mut out, "trak")
+
+    let dw = if v.display_width > 0u32 { v.display_width } else { v.width }
+    let dh = if v.display_height > 0u32 { v.display_height } else { v.height }
+    write_tkhd(mut out, track_id, 0u16, 0u16, dw, dh)
+
+    let mdia = begin_box(mut out, "mdia")
+
+    let mdhd = begin_fullbox(mut out, "mdhd", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(v.timescale)
+    out.push_u32_be(0u32)
+    out.push_u16_be(encode_iso639_packed(v.language))
+    out.push_u16_be(0u16)
+    end_box(mut out, mdhd)
+
+    let hdlr = begin_fullbox(mut out, "hdlr", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_str("vide")
+    push_zeros(mut out, 12u64)
+    out.push_str("VideoHandler")
+    out.push_byte(0u8)
+    end_box(mut out, hdlr)
+
+    let minf = begin_box(mut out, "minf")
+    let vmhd = begin_fullbox(mut out, "vmhd", 0u8, 1u32)
+    push_zeros(mut out, 8u64)
+    end_box(mut out, vmhd)
+    write_dinf_local(mut out)
+
+    let stbl = begin_box(mut out, "stbl")
+    let stsd = begin_fullbox(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+
+    // Always emit `avc1` or `hvc1` (never `hev1` / `avc3`) for Apple TV AVPlayer!
+    let sample_tag = match v.codec {
+        .Avc => "avc1",
+        .Hevc => "hvc1",
+    }
+    let cfg_tag = match v.codec {
+        .Avc => "avcC",
+        .Hevc => "hvcC",
+    }
+    let entry = begin_box(mut out, sample_tag)
+    push_zeros(mut out, 6u64) // reserved
+    out.push_u16_be(1u16) // data_reference_index
+    push_zeros(mut out, 16u64) // pre_defined + reserved
+    out.push_u16_be(v.width.to_u16())
+    out.push_u16_be(v.height.to_u16())
+    out.push_u32_be(0x0048_0000u32) // 72 dpi horiz
+    out.push_u32_be(0x0048_0000u32) // 72 dpi vert
+    out.push_u32_be(0u32) // reserved
+    out.push_u16_be(1u16) // frame_count
+    push_zeros(mut out, 32u64) // compressorname
+    out.push_u16_be(0x0018u16) // depth = 24
+    out.push_u16_be(0xFFFFu16) // pre_defined = -1
+
+    let cfg_box = begin_box(mut out, cfg_tag)
+    if v.codec == .Hevc {
+        let norm_hvcc = hevc_ensure_hvcc_completeness(v.codec_config.view_of())
+        out.push_bytes(norm_hvcc.view_of())
+    } else {
+        out.push_bytes(v.codec_config.view_of())
+    }
+    end_box(mut out, cfg_box)
+
+    // Emit `pasp` when display aspect ratio differs from coded pixel aspect ratio.
+    if dw > 0u32 && dh > 0u32 && v.width > 0u32 && v.height > 0u32 && (dw != v.width || dh != v.height) {
+        let h_sp = dw * v.height
+        let v_sp = dh * v.width
+        let g = gcd_u32(h_sp, v_sp)
+        let pasp = begin_box(mut out, "pasp")
+        out.push_u32_be(h_sp / g)
+        out.push_u32_be(v_sp / g)
+        end_box(mut out, pasp)
+    }
+
+    // Optional HDR / color boxes (`colr`, `mdcv`, `clli`, `dvcC`/`dvvC`).
+    if v.color is .Some(ci) {
+        if ci.colour_primaries > 0u16 || ci.transfer_characteristics > 0u16 || ci.matrix_coefficients > 0u16 {
+            let colr = begin_box(mut out, "colr")
+            out.push_str("nclx")
+            out.push_u16_be(if ci.colour_primaries > 0u16 { ci.colour_primaries } else { 2u16 })
+            out.push_u16_be(if ci.transfer_characteristics > 0u16 { ci.transfer_characteristics } else { 2u16 })
+            out.push_u16_be(if ci.matrix_coefficients > 0u16 { ci.matrix_coefficients } else { 2u16 })
+            out.push_byte(if ci.full_range { 0x80u8 } else { 0x00u8 })
+            end_box(mut out, colr)
+        }
+        if ci.mdcv.len() == 24u64 {
+            let mdcv = begin_box(mut out, "mdcv")
+            out.push_bytes(ci.mdcv.view_of())
+            end_box(mut out, mdcv)
+        }
+        if ci.clli.len() == 4u64 {
+            let clli = begin_box(mut out, "clli")
+            out.push_bytes(ci.clli.view_of())
+            end_box(mut out, clli)
+        }
+        if (ci.dvc_box_tag == "dvcC" || ci.dvc_box_tag == "dvvC") && !ci.dvc_payload.is_empty() {
+            let dvc = begin_box(mut out, ci.dvc_box_tag)
+            out.push_bytes(ci.dvc_payload.view_of())
+            end_box(mut out, dvc)
+        }
+    }
+
+    end_box(mut out, entry)
+    end_box(mut out, stsd)
+    write_empty_sample_tables(mut out)
+    end_box(mut out, stbl)
+    end_box(mut out, minf)
+    end_box(mut out, mdia)
+    end_box(mut out, trak)
+}
+
+priv fn gcd_u32(a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while y != 0u32 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0u32 { 1u32 } else { x }
+}
+
+priv fn write_audio_trak(
+    mut out: std.bytes.Bytes,
+    track_id: u32,
+    a: AudioTrackConfig,
+) fails { bs_core.StreamError } {
+    let trak = begin_box(mut out, "trak")
+
+    write_tkhd(mut out, track_id, 1u16, 0x0100u16, 0u32, 0u32)
+
+    let mdia = begin_box(mut out, "mdia")
+
+    let mdhd = begin_fullbox(mut out, "mdhd", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(a.timescale)
+    out.push_u32_be(0u32)
+    out.push_u16_be(encode_iso639_packed(a.language))
+    out.push_u16_be(0u16)
+    end_box(mut out, mdhd)
+
+    let hdlr = begin_fullbox(mut out, "hdlr", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_str("soun")
+    push_zeros(mut out, 12u64)
+    out.push_str("SoundHandler")
+    out.push_byte(0u8)
+    end_box(mut out, hdlr)
+
+    let minf = begin_box(mut out, "minf")
+    let smhd = begin_fullbox(mut out, "smhd", 0u8, 0u32)
+    push_zeros(mut out, 4u64)
+    end_box(mut out, smhd)
+    write_dinf_local(mut out)
+
+    let stbl = begin_box(mut out, "stbl")
+    let stsd = begin_fullbox(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+
+    let sample_tag = match a.codec {
+        .Aac => "mp4a",
+        .Ac3 => "ac-3",
+        .Eac3 => "ec-3",
+        .Flac => "fLaC",
+        .Alac => "alac",
+    }
+    let entry = begin_box(mut out, sample_tag)
+    push_zeros(mut out, 6u64)
+    out.push_u16_be(1u16) // data_reference_index
+    push_zeros(mut out, 8u64) // version(0), revision(0), vendor(0)
+    out.push_u16_be(if a.channels > 0u16 { a.channels } else { 2u16 })
+    out.push_u16_be(if a.sample_size > 0u16 { a.sample_size } else { 16u16 })
+    out.push_u16_be(0u16) // pre_defined
+    out.push_u16_be(0u16) // reserved
+    let sr_16 = if a.sample_rate > 65535u32 { 48_000u32 } else if a.sample_rate > 0u32 { a.sample_rate } else { 48_000u32 }
+    out.push_u32_be(sr_16 << 16u32)
+
+    match a.codec {
+        .Aac => write_esds_box(mut out, track_id.to_u16(), a.codec_config),
+        .Ac3 => {
+            if a.codec_config.len() < 3u64 {
+                fail .Protocol("AC-3 track is missing dac3 descriptor")
+            }
+            let dac3 = begin_box(mut out, "dac3")
+            out.push_bytes(a.codec_config.view_of())
+            end_box(mut out, dac3)
+        }
+        .Eac3 => {
+            if a.codec_config.len() < 5u64 {
+                fail .Protocol("E-AC-3 track is missing dec3 descriptor")
+            }
+            let dec3 = begin_box(mut out, "dec3")
+            out.push_bytes(a.codec_config.view_of())
+            end_box(mut out, dec3)
+        }
+        .Flac => {
+            if a.codec_config.len() < 38u64 {
+                fail .Protocol("FLAC track is missing dfLa metadata blocks")
+            }
+            let dfla = begin_fullbox(mut out, "dfLa", 0u8, 0u32)
+            out.push_bytes(a.codec_config.view_of())
+            end_box(mut out, dfla)
+        }
+        .Alac => {
+            if a.codec_config.len() < 24u64 {
+                fail .Protocol("ALAC track is missing 24-byte ALACSpecificConfig")
+            }
+            let alac = begin_fullbox(mut out, "alac", 0u8, 0u32)
+            out.push_bytes(a.codec_config.view_of())
+            end_box(mut out, alac)
+        }
+    }
+
+    end_box(mut out, entry)
+    end_box(mut out, stsd)
+    write_empty_sample_tables(mut out)
+    end_box(mut out, stbl)
+    end_box(mut out, minf)
+    end_box(mut out, mdia)
+    end_box(mut out, trak)
+}
+
+priv fn push_mpeg4_desc_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 128u64 {
+        out.push_byte(len.to_u8())
+    } else {
+        out.push_byte(((len >> 21u64) & 0x7Fu64).to_u8() | 0x80u8)
+        out.push_byte(((len >> 14u64) & 0x7Fu64).to_u8() | 0x80u8)
+        out.push_byte(((len >> 7u64) & 0x7Fu64).to_u8() | 0x80u8)
+        out.push_byte((len & 0x7Fu64).to_u8())
+    }
+}
+
+priv fn write_esds_box(mut out: std.bytes.Bytes, es_id: u16, asc: Vec<u8>) {
+    let asc_len = asc.len()
+    let dsi_size = 1u64 + (if asc_len < 128u64 { 1u64 } else { 4u64 }) + asc_len
+    let dcd_body_len = 13u64 + dsi_size
+    let dcd_size = 1u64 + (if dcd_body_len < 128u64 { 1u64 } else { 4u64 }) + dcd_body_len
+    let sl_size = 3u64
+    let esd_body_len = 3u64 + dcd_size + sl_size
+
+    let esds = begin_fullbox(mut out, "esds", 0u8, 0u32)
+    // ES_Descriptor (0x03)
+    out.push_byte(0x03u8)
+    push_mpeg4_desc_len(mut out, esd_body_len)
+    out.push_u16_be(es_id)
+    out.push_byte(0x00u8) // flags
+
+    // DecoderConfigDescriptor (0x04)
+    out.push_byte(0x04u8)
+    push_mpeg4_desc_len(mut out, dcd_body_len)
+    out.push_byte(0x40u8) // objectTypeIndication = MPEG-4 Audio
+    out.push_byte(0x15u8) // streamType = 5 (AudioStream), upStream = 0, reserved = 1
+    out.push_u24_be(0u32) // bufferSizeDB
+    out.push_u32_be(256_000u32) // maxBitrate
+    out.push_u32_be(192_000u32) // avgBitrate
+
+    // DecoderSpecificInfo (0x05) = AudioSpecificConfig
+    out.push_byte(0x05u8)
+    push_mpeg4_desc_len(mut out, asc_len)
+    out.push_bytes(asc.view_of())
+
+    // SLConfigDescriptor (0x06)
+    out.push_byte(0x06u8)
+    out.push_byte(0x01u8)
+    out.push_byte(0x02u8)
+
+    end_box(mut out, esds)
+}
+
+priv struct MuxSample {
+    duration: u32
+    size: u32
+    flags: u32
+    cts: i32
+    data: Vec<u8>
+}
+
+/// Builds a CMAF / Apple HLS media segment (`styp` + `moof` + `mdat`) from demuxed
+/// video and optional audio samples for `seg_idx`.
+pub fn build_media_segment_from_samples(
+    plan: RemuxPlan,
+    seg_idx: u64,
+    seg: DemuxedSegment,
+) -> Vec<u8> fails { bs_core.StreamError } {
+    if seg_idx >= plan.segments.len() {
+        fail .InvalidInput("segment index ${seg_idx} out of range")
+    }
+    if seg.video.is_empty() {
+        fail .Protocol("segment ${seg_idx} contains zero video frames")
+    }
+    let seg_plan = plan.segments[seg_idx]
+
+    // ---- Prepare video samples (DTS, signed CTS, optional in-band param set strip) ----
+    let v_count = seg.video.len()
+    let v_dts: Vec<i64> = Vec.with_capacity(v_count)
+    let v_cts: Vec<i32> = Vec.with_capacity(v_count)
+    let v_dur: Vec<u32> = Vec.with_capacity(v_count)
+    let has_nonzero_cts = false
+
+    if seg.video_has_explicit_dts {
+        for s in seg.video {
+            v_dts.push(s.dts)
+            let cts64 = s.pts - s.dts
+            let cts32 = clamp_i64_to_i32(cts64)
+            if cts32 != 0i32 { has_nonzero_cts = true }
+            v_cts.push(cts32)
+            v_dur.push(if s.duration > 0u32 { s.duration } else { plan.video.default_sample_duration })
+        }
+    } else {
+        // Matroska stores PTS in decode order. Sort PTSs to recover monotonic DTSs,
+        // then emit signed CTS = PTS - DTS in a `trun` v1 box (Apple/CMAF standard).
+        let sorted_pts: Vec<i64> = Vec.with_capacity(v_count)
+        for s in seg.video {
+            sorted_pts.push(s.pts)
+        }
+        sorted_pts.sort()
+        for k in 1u64..sorted_pts.len() {
+            if sorted_pts[k] <= sorted_pts[k - 1u64] {
+                sorted_pts[k] = sorted_pts[k - 1u64] + 1i64
+            }
+        }
+        for k in 0u64..v_count {
+            let dts_k = sorted_pts[k]
+            let pts_k = seg.video[k].pts
+            let cts32 = clamp_i64_to_i32(pts_k - dts_k)
+            if cts32 != 0i32 { has_nonzero_cts = true }
+            v_dts.push(dts_k)
+            v_cts.push(cts32)
+            let dur_k: u32 = if k + 1u64 < v_count {
+                let diff = sorted_pts[k + 1u64] - dts_k
+                if diff > 0i64 && diff < 900_000i64 { diff.to_u32() } else { plan.video.default_sample_duration }
+            } else {
+                let seg_end_i = seg_plan.end_video_ticks.cast_signed()
+                let tail_diff = seg_end_i - dts_k
+                let max_ok = std.num.max(plan.video.default_sample_duration.to_i64() * 8i64, 45_000i64)
+                if tail_diff > 0i64 && tail_diff <= max_ok {
+                    tail_diff.to_u32()
+                } else {
+                    plan.video.default_sample_duration
+                }
+            }
+            v_dur.push(if dur_k > 0u32 { dur_k } else { plan.video.default_sample_duration })
+        }
+    }
+
+    let video_base_dts: u64 = if v_dts[0u64] > 0i64 { v_dts[0u64].cast_unsigned() } else { 0u64 }
+    let v_mux: Vec<MuxSample> = Vec.with_capacity(v_count)
+    let v_payload_total: u64 = 0u64
+    for k in 0u64..v_count {
+        let s = seg.video[k]
+        let payload = if plan.video.strip_inband_param_sets {
+            match plan.video.codec {
+                .Hevc => strip_inband_hevc_param_sets(s.data.view_of(), plan.video.nal_length_size),
+                .Avc => strip_inband_avc_param_sets(s.data.view_of(), plan.video.nal_length_size),
+            }
+        } else {
+            s.data.clone()
+        }
+        let is_key = s.is_sync || k == 0u64
+        // ISO 14496-12 sample_flags: sync -> depends_on=2 (0x02000000); non-sync -> depends_on=1 + non_sync (0x01010000)
+        let sflags: u32 = if is_key { 0x0200_0000u32 } else { 0x0101_0000u32 }
+        let plen = payload.len()
+        v_payload_total += plen
+        v_mux.push(MuxSample {
+            duration: v_dur[k],
+            size: plen.to_u32(),
+            flags: sflags,
+            cts: v_cts[k],
+            data: payload,
+        })
+    }
+
+    // ---- Prepare audio samples (optional) ----
+    let a_mux: Vec<MuxSample> = []
+    let a_payload_total: u64 = 0u64
+    let audio_base_dts: u64 = 0u64
+    if plan.audio is .Some(aud) && !seg.audio.is_empty() {
+        let fixed_grid = seg.audio_snap_to_frame_grid
+            && aud.frame_samples > 0u32
+            && (aud.codec == .Aac || aud.codec == .Ac3 || aud.codec == .Eac3)
+        let raw_base = seg.audio[0u64].dts
+        let snapped_base = if fixed_grid {
+            snap_to_audio_grid(raw_base, aud.base_pts_ticks, aud.frame_samples, aud.sample_rate)
+        } else {
+            raw_base
+        }
+        audio_base_dts = if snapped_base > 0i64 { snapped_base.cast_unsigned() } else { 0u64 }
+
+        let a_count = seg.audio.len()
+        for k in 0u64..a_count {
+            let s = seg.audio[k]
+            let dur: u32 = if fixed_grid {
+                aud.frame_samples
+            } else if s.duration > 0u32 {
+                s.duration
+            } else if k + 1u64 < a_count && seg.audio[k + 1u64].dts > s.dts {
+                (seg.audio[k + 1u64].dts - s.dts).to_u32()
+            } else {
+                aud.frame_samples
+            }
+            let plen = s.data.len()
+            a_payload_total += plen
+            a_mux.push(MuxSample {
+                duration: if dur > 0u32 { dur } else { 1024u32 },
+                size: plen.to_u32(),
+                flags: 0x0200_0000u32,
+                cts: 0i32,
+                data: s.data.clone(),
+            })
+        }
+    }
+
+    let est_size = 512u64 + v_count * 16u64 + a_mux.len() * 8u64 + v_payload_total + a_payload_total
+    let out = std.bytes.Bytes.with_capacity(est_size)
+
+    // `styp`
+    let styp = begin_box(mut out, "styp")
+    out.push_str("msdh")
+    out.push_u32_be(0u32)
+    out.push_str("msdh")
+    out.push_str("msix")
+    out.push_str("cmfc")
+    end_box(mut out, styp)
+
+    // `moof`
+    let moof_start = begin_box(mut out, "moof")
+
+    let mfhd = begin_fullbox(mut out, "mfhd", 0u8, 0u32)
+    out.push_u32_be((seg_idx + 1u64).to_u32())
+    end_box(mut out, mfhd)
+
+    // Video `traf`
+    let v_traf = begin_box(mut out, "traf")
+    // tfhd: default-base-is-moof (0x020000)
+    let v_tfhd = begin_fullbox(mut out, "tfhd", 0u8, 0x020000u32)
+    out.push_u32_be(1u32) // track_ID = 1
+    end_box(mut out, v_tfhd)
+
+    // tfdt v1 (64-bit baseMediaDecodeTime)
+    let v_tfdt = begin_fullbox(mut out, "tfdt", 1u8, 0u32)
+    out.push_u64_be(video_base_dts)
+    end_box(mut out, v_tfdt)
+
+    // trun: data_offset(0x1) | duration(0x100) | size(0x200) | flags(0x400) | optional cts(0x800)
+    let v_trun_ver: u8 = if has_nonzero_cts { 1u8 } else { 0u8 }
+    let v_trun_flags: u32 = 0x000701u32 | (if has_nonzero_cts { 0x000800u32 } else { 0u32 })
+    let v_trun = begin_fullbox(mut out, "trun", v_trun_ver, v_trun_flags)
+    out.push_u32_be(v_mux.len().to_u32())
+    let v_data_offset_pos = out.len()
+    out.push_u32_be(0u32) // backpatched after moof ends
+    for ms in v_mux {
+        out.push_u32_be(ms.duration)
+        out.push_u32_be(ms.size)
+        out.push_u32_be(ms.flags)
+        if has_nonzero_cts {
+            out.push_u32_be(ms.cts.cast_unsigned())
+        }
+    }
+    end_box(mut out, v_trun)
+    end_box(mut out, v_traf)
+
+    // Audio `traf` (when segment has audio frames)
+    let a_data_offset_pos: Option<u64> = .None
+    if !a_mux.is_empty() {
+        let a_traf = begin_box(mut out, "traf")
+        // tfhd: default-base-is-moof (0x020000) | default-sample-flags-present (0x000020)
+        let a_tfhd = begin_fullbox(mut out, "tfhd", 0u8, 0x020020u32)
+        out.push_u32_be(2u32) // track_ID = 2
+        out.push_u32_be(0x0200_0000u32) // every audio sample is sync
+        end_box(mut out, a_tfhd)
+
+        let a_tfdt = begin_fullbox(mut out, "tfdt", 1u8, 0u32)
+        out.push_u64_be(audio_base_dts)
+        end_box(mut out, a_tfdt)
+
+        // trun: data_offset(0x1) | duration(0x100) | size(0x200)
+        let a_trun = begin_fullbox(mut out, "trun", 0u8, 0x000301u32)
+        out.push_u32_be(a_mux.len().to_u32())
+        a_data_offset_pos = .Some(out.len())
+        out.push_u32_be(0u32) // backpatched after moof ends
+        for ms in a_mux {
+            out.push_u32_be(ms.duration)
+            out.push_u32_be(ms.size)
+        }
+        end_box(mut out, a_trun)
+        end_box(mut out, a_traf)
+    }
+
+    end_box(mut out, moof_start)
+    let moof_size = out.len() - moof_start
+
+    // Backpatch `data_offset` values relative to start of `moof`.
+    out.put_u32_be(v_data_offset_pos, (moof_size + 8u64).to_u32())
+    if a_data_offset_pos is .Some(apos) {
+        out.put_u32_be(apos, (moof_size + 8u64 + v_payload_total).to_u32())
+    }
+
+    // `mdat`
+    let mdat_total = 8u64 + v_payload_total + a_payload_total
+    out.push_u32_be(mdat_total.to_u32())
+    out.push_str("mdat")
+    for ms in v_mux {
+        out.push_bytes(ms.data.view_of())
+    }
+    for ms in a_mux {
+        out.push_bytes(ms.data.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else if v < -2_147_483_648i64 {
+        -2_147_483_648i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn snap_to_audio_grid(raw_pts: i64, origin: i64, frame_samples: u32, sample_rate: u32) -> i64 {
+    if frame_samples == 0u32 || sample_rate == 0u32 {
+        return raw_pts
+    }
+    let fs = frame_samples.to_i64()
+    let rel = raw_pts - origin
+    let half = fs / 2i64
+    let slot = if rel >= 0i64 {
+        (rel + half) / fs
+    } else {
+        (rel - half) / fs
+    }
+    let snapped = origin + slot * fs
+    let diff = if snapped >= raw_pts { snapped - raw_pts } else { raw_pts - snapped }
+    // Snap when within 4 ms (covers MKV's 1 ms timestamp quantization with headroom).
+    let tol = std.num.max((sample_rate / 250u32).to_i64(), 96i64)
+    if diff <= tol { snapped } else { raw_pts }
+}

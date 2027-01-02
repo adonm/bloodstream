@@ -1,0 +1,13 @@
+/// `bs_youtube`: pure-Blood YouTube OAuth 2.0 TV device login, InnerTube search,
+/// personal feeds (Home / Subscriptions / History / Library), HLS/MP4 stream resolution,
+/// and YouTube Lounge TV-code pairing & native TV app casting.
+Package {
+    name: "bs_youtube"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

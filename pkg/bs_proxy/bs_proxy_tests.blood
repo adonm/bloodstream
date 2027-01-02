@@ -12,7 +12,35 @@ test "srt_to_vtt strips BOM and converts comma timestamps to WebVTT" {
 test "parse_route extracts media and subtitle tokens" {
     assert parse_route("/bloodstream/media/m1/Show.S05E03.mkv") == .Some(.Media { token: "m1", filename: "Show.S05E03.mkv" })
     assert parse_route("/bloodstream/sub/s2/Show.en.vtt") == .Some(.Subtitle { token: "s2", filename: "Show.en.vtt" })
+    assert parse_route("/bloodstream/remux/r3/master.m3u8") == .Some(.Remux { token: "r3", resource: "master.m3u8" })
     assert parse_route("/health").is_none()
+}
+
+test "rewrite_media_item_remux_hls registers master.m3u8 and VTT companion subtitles" {
+    let reg = ProxyRegistry.new()
+    defer ProxyRegistry.close(move reg)
+    let item = bs_core.MediaItem {
+        url: "https://cdn.example.test/Movie.2024.2160p.HEVC.mkv",
+        title: "Movie 2024",
+        content_type: "video/x-matroska",
+        size_bytes: 9_000_000_000,
+        subtitles: [
+            bs_core.SubtitleTrack {
+                url: "https://cdn.example.test/Movie.en.srt",
+                language: "en",
+                label: "English",
+                format: "srt",
+            },
+        ],
+    }
+    let out = reg.rewrite_media_item_remux_hls(item, "http://192.168.8.155:8767/s/abc")
+    assert out.url == "http://192.168.8.155:8767/s/abc/bloodstream/remux/r2/master.m3u8"
+    assert out.content_type == "application/x-mpegURL"
+    assert out.subtitles.len() == 1
+    assert out.subtitles[0].format == "vtt"
+    let .Some(entry) = reg.lookup("r2") else { assert false; return }
+    assert entry.remux_hls
+    assert entry.remux_subtitles.len() == 1
 }
 
 test "bound_range_header clamps open-ended ranges to chunk ceiling" {
@@ -115,5 +143,131 @@ test "handle_request proxies media range with DLNA headers and converts SRT subt
         let vtt_body = std.text.from_utf8_slice(resp_s.body.as_bytes())?
         assert vtt_body.starts_with("WEBVTT\n\n")
         assert vtt_body.contains("00:00:01.000 --> 00:00:03.000")
+    }
+}
+test "bs_proxy: filter_hls_master_h264 strips VP9/AV1 variants and keeps audio + H.264" {
+    let master = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:URI=\"https://cdn/a.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=7206106,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"\nhttps://cdn/1080_avc1.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=27993679,CODECS=\"vp09.00.51.08,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"234\"\nhttps://cdn/2160_vp9.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=15000000,CODECS=\"av01.0.12M.08,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"234\"\nhttps://cdn/2160_av1.m3u8\n"
+    let filtered = filter_hls_master_h264(master)
+    assert filtered.contains("https://cdn/a.m3u8")
+    assert filtered.contains("https://cdn/1080_avc1.m3u8")
+    assert !filtered.contains("2160_vp9.m3u8")
+    assert !filtered.contains("2160_av1.m3u8")
+
+    // Safety fallback: never strip everything if a stream is VP9-only
+    let vp9_only = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"vp09.00.40.08\"\nhttps://cdn/only_vp9.m3u8\n"
+    assert filter_hls_master_h264(vp9_only) == vp9_only
+}
+
+test "bs_proxy: register_hls_h264 serves filtered master playlist over HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3800000,CODECS=\"avc1.4D4020,mp4a.40.2\"\nhttps://cdn/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=28000000,CODECS=\"vp09.00.51.08,mp4a.40.2\"\nhttps://cdn/2160.m3u8\n"
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/yt_master.m3u8" }, 200u16, master)
+
+        let reg = ProxyRegistry.new()
+        defer ProxyRegistry.close(move reg)
+        let u = reg.register_hls_h264("https://manifest.test/yt_master.m3u8", "youtube.m3u8", "http://192.168.8.155:8767")
+        assert u == "http://192.168.8.155:8767/bloodstream/media/m1/youtube.m3u8"
+
+        let raw_req = "GET /bloodstream/media/m1/youtube.m3u8 HTTP/1.1\r\nHost: 192.168.8.155:8767\r\n\r\n"
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(raw_req)
+        let scan: u64 = 0u64
+        let wire = match http.next_request(rx.view_of(), mut scan, rx.len()) {
+            .Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req = http.Request.from_wire(wire, move rx)
+        let resp = handle_request(reg, req)
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/x-mpegURL")
+        let body = std.text.from_utf8_slice(resp.body.as_bytes())?
+        assert body.contains("https://cdn/720.m3u8")
+        assert !body.contains("https://cdn/2160.m3u8")
+    }
+}
+
+test "bs_proxy: shape_hls_master sorts highest-first, applies floor/ceiling, and prunes unused audio" {
+    let master = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:URI=\"https://cdn/a_low.m3u8\",TYPE=AUDIO,GROUP-ID=\"233\",DEFAULT=YES\n#EXT-X-MEDIA:URI=\"https://cdn/a_hi.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=310508,CODECS=\"avc1.4D4015,mp4a.40.5\",RESOLUTION=426x240,AUDIO=\"233\"\nhttps://cdn/240_avc.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3801024,CODECS=\"avc1.4D4020,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"234\"\nhttps://cdn/720_avc.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=7206106,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"\nhttps://cdn/1080_avc.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5511180,CODECS=\"vp09.00.41.08,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"\nhttps://cdn/1080_vp9.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=27993679,CODECS=\"vp09.00.51.08,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"234\"\nhttps://cdn/2160_vp9.m3u8\n"
+
+    // AirPlay YouTube: keep VP9/4K, drop < 720p, prune unused group 233, sort highest-first.
+    let ap = shape_hls_master(master, HlsMasterOptions {
+        min_height: 720,
+        max_height: 2160,
+        sort_highest_first: true,
+    })
+    assert !ap.contains("240_avc.m3u8")
+    assert !ap.contains("a_low.m3u8")
+    assert ap.contains("a_hi.m3u8")
+    let i2160 = ap.find("2160_vp9.m3u8")?
+    let i1080a = ap.find("1080_avc.m3u8")?
+    let i1080v = ap.find("1080_vp9.m3u8")?
+    let i720 = ap.find("720_avc.m3u8")?
+    assert i2160 < i1080a && i1080a < i1080v && i1080v < i720
+
+    // Capped to 1080p: drops 2160p and 240p.
+    let capped = shape_hls_master(master, HlsMasterOptions {
+        min_height: 720,
+        max_height: 1080,
+        sort_highest_first: true,
+    })
+    assert !capped.contains("2160_vp9.m3u8")
+    assert !capped.contains("240_avc.m3u8")
+    assert capped.find("1080_avc.m3u8")? < capped.find("720_avc.m3u8")?
+
+    // Fail-safe: never drop every variant when a video tops out below min_height.
+    let sd_only = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360,CODECS=\"avc1.4D401E\"\nhttps://cdn/360.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480,CODECS=\"avc1.4D401F\"\nhttps://cdn/480.m3u8\n"
+    let sd_out = shape_hls_master(sd_only, HlsMasterOptions { min_height: 720, sort_highest_first: true })
+    assert sd_out.find("480.m3u8")? < sd_out.find("360.m3u8")?
+}
+
+test "bs_proxy: register_hls_tuned serves shaped playlist over HTTP" {
+    provide { http.Client.Stub(.empty()) } {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=426x240,CODECS=\"avc1.4D4015\"\nhttps://cdn/240.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3800000,RESOLUTION=1280x720,CODECS=\"avc1.4D4020\"\nhttps://cdn/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=28000000,RESOLUTION=3840x2160,CODECS=\"vp09.00.51.08\"\nhttps://cdn/2160.m3u8\n"
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/yt_tuned.m3u8" }, 200u16, master)
+
+        let reg = ProxyRegistry.new()
+        defer ProxyRegistry.close(move reg)
+        let u = reg.register_hls_tuned(
+            "https://manifest.test/yt_tuned.m3u8",
+            "youtube.m3u8",
+            "http://192.168.8.155:8767",
+            HlsMasterOptions { min_height: 720, max_height: 2160, sort_highest_first: true },
+        )
+        assert u == "http://192.168.8.155:8767/bloodstream/media/m1/youtube.m3u8"
+
+        let raw_req = "GET /bloodstream/media/m1/youtube.m3u8 HTTP/1.1\r\nHost: 192.168.8.155:8767\r\n\r\n"
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(raw_req)
+        let scan: u64 = 0u64
+        let wire = match http.next_request(rx.view_of(), mut scan, rx.len()) {
+            .Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req = http.Request.from_wire(wire, move rx)
+        let resp = handle_request(reg, req)
+        assert resp.status == 200u16
+        let body = std.text.from_utf8_slice(resp.body.as_bytes())?
+        assert !body.contains("240.m3u8")
+        assert body.find("2160.m3u8")? < body.find("720.m3u8")?
+    }
+}
+
+@tag("slow")
+test "bs_proxy: pbt shape_hls_master preserves requested height bounds and H.264 filter" {
+    verify.property(verify.TrialOptions { seed: 0x51a9u64, trials: 128u64 }) { mut t =>
+        let min_h = [0u64, 480u64, 720u64][t.uint_span(0u64, 2u64)]
+        let max_h = [720u64, 1080u64, 2160u64, 0u64][t.uint_span(0u64, 3u64)]
+        let h264_only = t.uint_span(0u64, 1u64) == 1u64
+        let heights = [240u64, 360u64, 720u64, 1080u64, 2160u64]
+        let master = "#EXTM3U\n#EXT-X-MEDIA:URI=\"https://cdn/audio.m3u8\",TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES\n"
+        for h in heights {
+            let vcodec = if h == 2160u64 { "vp09.00.51.08" } else { "avc1.64002A" }
+            master.push("#EXT-X-STREAM-INF:BANDWIDTH=${h * 1000u64},RESOLUTION=${h * 16u64}x${h},AUDIO=\"a\",CODECS=\"${vcodec},mp4a.40.2\"\nhttps://cdn/${h}.m3u8\n")
+        }
+        let out = shape_hls_master(master, HlsMasterOptions { h264_only, min_height: min_h, max_height: max_h, sort_highest_first: true })
+        let ok_h264 = !h264_only || !out.contains("2160.m3u8")
+        let ok_bounds = (min_h == 0u64 || !out.contains("240.m3u8")) && (max_h != 720u64 || !out.contains("1080.m3u8"))
+        let has_audio = out.contains("https://cdn/audio.m3u8")
+        ok_h264 && ok_bounds && has_audio
     }
 }
